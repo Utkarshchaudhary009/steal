@@ -13,6 +13,7 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
+  metadataBase: new URL("https://steal.utkarshchaudhary.space"),
   title: "Steal",
   description: "A personal inspiration library.",
   applicationName: "Steal",
