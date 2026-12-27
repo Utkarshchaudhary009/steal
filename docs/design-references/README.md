@@ -10,6 +10,7 @@ Curated **playful + minimal** references saved directly in the repo for GitHub r
 
 | Ref | Screenshot | URL | What to steal for Steal's public home page |
 | --- | --- | --- | --- |
+| **Dia** | [dia.png](screenshots/dia.png) | https://www.diabrowser.com | Sunlit warm-yellow hero, floating white pill nav, oversized white serif wordmark peeking behind a pastel-sidebar app window, curved cream horizon, and one bold black pill CTA. |
 | **Cosmos** | [cosmos.png](screenshots/cosmos.png) | https://www.cosmos.so | Floating tilted visual cards softly orbiting **one centered search bar** + inline miniature preview right inside the headline. |
 | **Superlist** | [superlist.png](screenshots/superlist.png) | https://www.superlist.com | Warm cream canvas, bold headline with a single lilac marker underline (`"less"`), coral-red pill CTA, and calm 3-column app preview below. |
 | **Family** | [family.png](screenshots/family.png) | https://family.co | Stark white calm + adorable flat geometric characters framing the edges + crisp black/cream pill CTAs. |
