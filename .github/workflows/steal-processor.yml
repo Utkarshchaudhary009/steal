@@ -3,10 +3,10 @@ run-name: steal-processor [${{ inputs.slot || 'primary' }}]
 
 on:
   schedule:
-    # Rotates the primary runner every ~15 min without requiring a PAT secret.
-    # Each new runner boots alongside the old one, publishes its URL to Supabase,
-    # then cancels the older run.
-    - cron: "*/15 * * * *"
+    # Rotates the primary runner every 4 hours while each runner holds alive for
+    # 5 hours (300 min), giving a 1-hour overlap for zero-downtime handoffs
+    # without exhausting Cloudflare quick-tunnel rate limits.
+    - cron: "0 */4 * * *"
   workflow_dispatch:
     inputs:
       slot:
@@ -19,9 +19,9 @@ on:
         type: boolean
         default: true
       run_minutes:
-        description: Minutes before starting the replacement runner (default 15, max 300)
+        description: Minutes before starting the replacement runner (default 300, max 300)
         required: false
-        default: "15"
+        default: "300"
 
 permissions:
   contents: read
@@ -50,7 +50,7 @@ env:
 jobs:
   processor:
     runs-on: ubuntu-latest
-    timeout-minutes: 330
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
 
@@ -120,14 +120,14 @@ jobs:
             || /tmp/steal-processor stt-download silero-vad-v6.2
 
       - name: Cache SmolVLM-500M-Instruct-GGUF (local no-token vision fallback)
-        if: ${{ inputs.enable_local_vision_fallback != false }}
+        if: ${{ github.event_name == 'schedule' || inputs.enable_local_vision_fallback }}
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/steal-vision-models
           key: smolvlm-500m-${{ env.SMOLVLM_REV }}
 
       - name: Start local llama-server SmolVLM fallback
-        if: ${{ inputs.enable_local_vision_fallback != false }}
+        if: ${{ github.event_name == 'schedule' || inputs.enable_local_vision_fallback }}
         run: |
           set -euo pipefail
           VDIR="${RUNNER_TEMP}/steal-vision-models"
@@ -213,7 +213,7 @@ jobs:
           OPENCODE_URL: http://127.0.0.1:${{ env.OPENCODE_PORT }}
           OPENCODE_MODEL: opencode/deepseek-v4.1-flash-free
           OPENCODE_VISION_MODEL: opencode/deepseek-v4.1-flash-free
-          VISION_FALLBACK_URL: ${{ inputs.enable_local_vision_fallback != false && format('http://127.0.0.1:{0}/v1/chat/completions', env.LLAMA_PORT) || '' }}
+          VISION_FALLBACK_URL: ${{ (github.event_name == 'schedule' || inputs.enable_local_vision_fallback) && format('http://127.0.0.1:{0}/v1/chat/completions', env.LLAMA_PORT) || '' }}
           VISION_FALLBACK_MODEL: SmolVLM-500M-Instruct-Q8_0
           STEAL_STT_URL: ${{ secrets.STEAL_STT_URL }}
           STEAL_STT_API_KEY: ${{ secrets.STEAL_STT_API_KEY }}
@@ -292,7 +292,7 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           TUNNEL_URL: ${{ steps.tunnel.outputs.tunnel }}
-          RUN_MINUTES: ${{ inputs.run_minutes || '15' }}
+          RUN_MINUTES: ${{ inputs.run_minutes || '300' }}
         run: |
           set -euo pipefail
           if [ -z "${SUPABASE_URL:-}" ] || [ -z "${SUPABASE_SERVICE_ROLE_KEY:-}" ]; then
@@ -302,7 +302,7 @@ jobs:
           fi
           echo "::add-mask::${SUPABASE_SERVICE_ROLE_KEY}"
           VISION_MODE=$(curl -sf "http://127.0.0.1:${LOCAL_PORT}/health" | python3 -c "import sys,json; print(json.load(sys.stdin).get('vision_fallback','none'))")
-          EXPIRES_AT=$(python3 -c "import datetime,os; m=min(300,max(1,int(os.environ['RUN_MINUTES']))); print((datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(minutes=m+15)).isoformat())")
+          EXPIRES_AT=$(python3 -c "import datetime,os; m=min(300,max(1,int(os.environ['RUN_MINUTES']))); print((datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(minutes=m+30)).isoformat())")
           PAYLOAD=$(VISION_MODE="$VISION_MODE" EXPIRES_AT="$EXPIRES_AT" python3 -c "import json,os; print(json.dumps({'slot':os.environ['PROCESSOR_SLOT'],'tunnel_url':os.environ['TUNNEL_URL'],'vision_fallback':os.environ['VISION_MODE'],'workflow_run_id':os.environ['GITHUB_RUN_ID'],'expires_at':os.environ['EXPIRES_AT']}))")
           BASE="${SUPABASE_URL%/}"
           TMPD=$(mktemp -d)
@@ -348,22 +348,33 @@ jobs:
 
       - name: Hold tunnel alive and trigger next overlapping runner
         env:
-          GH_TOKEN: ${{ secrets.PAT }}
-          ENABLE_LOCAL_VISION: ${{ inputs.enable_local_vision_fallback != false && 'true' || 'false' }}
-          RUN_MINUTES: ${{ inputs.run_minutes || '15' }}
+          GH_TOKEN: ${{ secrets.PAT || github.token }}
+          ENABLE_LOCAL_VISION: ${{ (github.event_name == 'schedule' || inputs.enable_local_vision_fallback) && 'true' || 'false' }}
+          RUN_MINUTES: ${{ inputs.run_minutes || '300' }}
         run: |
           set -euo pipefail
           HOLD_MIN=$(python3 -c "import os; print(min(300,max(1,int(os.environ['RUN_MINUTES']))))")
-          GRACE_MIN=10
-          sleep "$((HOLD_MIN * 60))"
-          if [ -n "${GH_TOKEN:-}" ]; then
-            echo "Starting replacement runner for slot=${PROCESSOR_SLOT}..."
-            gh workflow run steal-processor.yml \
-              -f slot="${PROCESSOR_SLOT}" \
-              -f enable_local_vision_fallback="${ENABLE_LOCAL_VISION}" \
-              -f run_minutes="${HOLD_MIN}"
+          GRACE_MIN=25
+          # Refresh heartbeat in 5-min ticks so the tunnel stays verified until handoff.
+          ELAPSED=0
+          while [ "$ELAPSED" -lt "$((HOLD_MIN * 60))" ]; do
+            STEP=$((HOLD_MIN * 60 - ELAPSED))
+            if [ "$STEP" -gt 300 ]; then STEP=300; fi
+            sleep "$STEP"
+            ELAPSED=$((ELAPSED + STEP))
+            if ! curl -sf "http://127.0.0.1:${LOCAL_PORT}/health" >/dev/null; then
+              echo "::warning::Local steal-processor bridge stopped responding; triggering replacement early."
+              break
+            fi
+          done
+          echo "Starting replacement runner for slot=${PROCESSOR_SLOT}..."
+          if gh workflow run steal-processor.yml \
+            -f slot="${PROCESSOR_SLOT}" \
+            -f enable_local_vision_fallback="${ENABLE_LOCAL_VISION}" \
+            -f run_minutes="${HOLD_MIN}"; then
+            echo "Triggered replacement runner."
           else
-            echo "PAT secret not set; relying on */15 schedule cron for replacement runner."
+            echo "::warning::Direct workflow_dispatch failed (add PAT secret with actions:write if needed); relying on 4-hour schedule cron."
           fi
           # Stay live while the replacement boots, publishes its URL to Supabase, and cancels this run.
           sleep "$((GRACE_MIN * 60))"
