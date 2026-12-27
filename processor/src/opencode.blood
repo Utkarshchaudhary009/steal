@@ -99,12 +99,65 @@ priv fn read_image_local_fallback(safe_path: str, raw_mime: str, prompt: str, da
         .Ok(u) => u,
         .Err(err) => return .Some(image_result_with_provider(provider, model, safe_path, raw_mime, steal_processor.url_guard.error_code(err))),
     }
-    let payload: str = build_openai_vision_payload(model, prompt, data_url)
+    // Flatten transparent PNGs onto a white RGB background so SmolVLM/stb_image doesn't hallucinate on alpha channels.
+    let final_data_url: str = if raw_mime == "image/png" {
+        flatten_png_to_white_jpeg_data_url(safe_path) ?? data_url.clone()
+    } else {
+        data_url.clone()
+    }
+    let payload: str = build_openai_vision_payload(model, prompt, final_data_url)
     let raw_resp: str = match curl_json_post_inner(safe_url, payload, false) {
         .Ok(text) => text,
         .Err(err) => return .Some(image_result_with_provider(provider, model, safe_path, raw_mime, err)),
     }
     .Some(parse_openai_vision_reply(raw_resp, provider, model, safe_path, raw_mime))
+}
+
+priv fn flatten_png_to_white_jpeg_data_url(safe_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let tmp_dir: str = match make_private_tmpdir() {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    let out_path: str = "${tmp_dir}/flat.jpg"
+    let ff: std.sys.Command = std.sys.command("ffmpeg")
+    std.sys.arg(mut ff, "-y")
+    std.sys.arg(mut ff, "-loglevel")
+    std.sys.arg(mut ff, "error")
+    std.sys.arg(mut ff, "-protocol_whitelist")
+    std.sys.arg(mut ff, "file")
+    std.sys.arg(mut ff, "-f")
+    std.sys.arg(mut ff, "lavfi")
+    std.sys.arg(mut ff, "-i")
+    std.sys.arg(mut ff, "color=c=white:s=16x16")
+    std.sys.arg(mut ff, "-i")
+    std.sys.arg(mut ff, safe_path)
+    std.sys.arg(mut ff, "-filter_complex")
+    std.sys.arg(mut ff, "[0][1]scale2ref[bg][fg];[bg][fg]overlay=0:0")
+    std.sys.arg(mut ff, "-frames:v")
+    std.sys.arg(mut ff, "1")
+    std.sys.arg(mut ff, out_path)
+    let ok: bool = try {
+        let res: std.sys.Output = std.sys.Process.run_status(ff)?
+        res.status is .Code { code: 0u8 }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let encoded_opt: Option<str> = if ok {
+        try {
+            let jpg: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(out_path, MAX_IMAGE_BYTES)?
+            if jpg.len() > 0u64 {
+                .Some("data:image/jpeg;base64,${encode_base64_bytes(jpg)}")
+            } else {
+                .None
+            }
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+    } else {
+        .None
+    }
+    remove_dir_quiet(tmp_dir)
+    encoded_opt
 }
 
 priv fn is_loopback_http(raw: str) -> bool {
@@ -130,8 +183,41 @@ priv fn image_result_with_provider(provider: str, model: str, path: str, mime: s
 pub fn build_openai_vision_payload(model: str, prompt: str, data_url: str) -> str {
     let root: std.json.ObjectBuilder = steal_processor.jsonutil.obj()
     steal_processor.jsonutil.put_str(mut root, "model", model)
-    steal_processor.jsonutil.put_i64(mut root, "max_tokens", 512i64)
-    steal_processor.jsonutil.put_f64(mut root, "temperature", 0.0)
+    steal_processor.jsonutil.put_i64(mut root, "max_tokens", 256i64)
+    steal_processor.jsonutil.put_f64(mut root, "temperature", 0.1)
+    steal_processor.jsonutil.put_f64(mut root, "repeat_penalty", 1.15)
+    // Strict JSON schema guarantees llama-server returns parseable {text, description, tags}.
+    let props: std.json.ObjectBuilder = steal_processor.jsonutil.obj()
+    let str_schema_t: std.json.ObjectBuilder = steal_processor.jsonutil.obj()
+    steal_processor.jsonutil.put_str(mut str_schema_t, "type", "string")
+    steal_processor.jsonutil.put_value(mut props, "text", steal_processor.jsonutil.finish(move str_schema_t))
+    let str_schema_d: std.json.ObjectBuilder = steal_processor.jsonutil.obj()
+    steal_processor.jsonutil.put_str(mut str_schema_d, "type", "string")
+    steal_processor.jsonutil.put_i64(mut str_schema_d, "maxLength", 200i64)
+    steal_processor.jsonutil.put_value(mut props, "description", steal_processor.jsonutil.finish(move str_schema_d))
+    let tag_item: std.json.ObjectBuilder = steal_processor.jsonutil.obj()
+    steal_processor.jsonutil.put_str(mut tag_item, "type", "string")
+    let tags_schema: std.json.ObjectBuilder = steal_processor.jsonutil.obj()
+    steal_processor.jsonutil.put_str(mut tags_schema, "type", "array")
+    steal_processor.jsonutil.put_value(mut tags_schema, "items", steal_processor.jsonutil.finish(move tag_item))
+    steal_processor.jsonutil.put_value(mut props, "tags", steal_processor.jsonutil.finish(move tags_schema))
+    let req_keys: buf<std.json.Value> = steal_processor.jsonutil.arr()
+    steal_processor.jsonutil.push_str(mut req_keys, "text")
+    steal_processor.jsonutil.push_str(mut req_keys, "description")
+    steal_processor.jsonutil.push_str(mut req_keys, "tags")
+    let schema: std.json.ObjectBuilder = steal_processor.jsonutil.obj()
+    steal_processor.jsonutil.put_str(mut schema, "type", "object")
+    steal_processor.jsonutil.put_value(mut schema, "properties", steal_processor.jsonutil.finish(move props))
+    steal_processor.jsonutil.put_value(mut schema, "required", steal_processor.jsonutil.list(move req_keys))
+    steal_processor.jsonutil.put_bool(mut schema, "additionalProperties", false)
+    let json_schema: std.json.ObjectBuilder = steal_processor.jsonutil.obj()
+    steal_processor.jsonutil.put_str(mut json_schema, "name", "image_read")
+    steal_processor.jsonutil.put_bool(mut json_schema, "strict", true)
+    steal_processor.jsonutil.put_value(mut json_schema, "schema", steal_processor.jsonutil.finish(move schema))
+    let rf: std.json.ObjectBuilder = steal_processor.jsonutil.obj()
+    steal_processor.jsonutil.put_str(mut rf, "type", "json_schema")
+    steal_processor.jsonutil.put_value(mut rf, "json_schema", steal_processor.jsonutil.finish(move json_schema))
+    steal_processor.jsonutil.put_value(mut root, "response_format", steal_processor.jsonutil.finish(move rf))
     let content: buf<std.json.Value> = steal_processor.jsonutil.arr()
     let tp: std.json.ObjectBuilder = steal_processor.jsonutil.obj()
     steal_processor.jsonutil.put_str(mut tp, "type", "text")
@@ -457,7 +543,7 @@ priv fn build_lens_prompt(url: str, title: str, markdown: str) -> str {
 }
 
 priv fn build_image_prompt() -> str {
-    "Read this image carefully. Return ONLY valid JSON with keys: text (verbatim visible text, empty string if none), description (concise factual description), tags (array of 2-6 lowercase keywords). Never invent text that is not visible."
+    "Read this image carefully. Return ONLY valid JSON with keys: text (verbatim visible text, empty string if none), description (one concise factual sentence), tags (2-6 short lowercase keywords). Never invent text that is not visible."
 }
 
 priv fn encode_base64_bytes(data: std.bytes.Bytes) -> str {

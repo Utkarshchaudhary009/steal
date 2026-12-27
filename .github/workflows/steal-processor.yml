@@ -135,7 +135,7 @@ jobs:
           fi
           curl -fsSL "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_CPP_TAG}/llama-${LLAMA_CPP_TAG}-bin-ubuntu-x64.tar.gz" \
             | tar -xz -C /tmp/llama-bin --strip-components=1
-          nohup /tmp/llama-bin/llama-server \
+          LD_LIBRARY_PATH=/tmp/llama-bin nohup /tmp/llama-bin/llama-server \
             --host 127.0.0.1 \
             --port "$LLAMA_PORT" \
             -m "$VDIR/$SMOLVLM_MODEL" \
