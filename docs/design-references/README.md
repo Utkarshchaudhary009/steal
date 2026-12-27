@@ -31,7 +31,19 @@ Curated **playful + minimal** references saved directly in the repo for GitHub r
 | **Amie** | [amie.png](screenshots/amie.png) | https://amie.so | Minimal white workspace, crisp blue pill CTA, tiny changelog whisper above the app, and *"Our MCP gives Claude or ChatGPT access..."* positioning. |
 | **Hoverstat.es** | [hoverstates.png](screenshots/hoverstates.png) | https://hoverstat.es | Four tiny pill nav buttons centered at the top, one big shadowed preview frame, and a **single one-line caption** explaining what stands out. |
 
-## 3. Additional taste links (icons, motion, sound, anti-slop)
+## 3. Real Playful In-App UI Boards (Shipped Mobile Apps)
+
+Cropped 4-screen App Store boards captured via the inbuilt browser (20 real shipped screens, not marketing pages). Also see **60fps.design** (https://60fps.design/apps) for real iOS motion & micro-interactions across 509 shipped apps.
+
+| App | Board | Source | What to steal for Steal's app UI |
+| --- | --- | --- | --- |
+| **Cal AI** | [cal-ai.png](screenshots/app-ui/cal-ai.png) | https://apps.apple.com/us/app/cal-ai-calorie-tracker/id6480417616 | Pill day-strip calendar, streak pill, crisp circular progress ring, 3 rounded breakdown cards, `"Recently uploaded"` thumbnail list, and **floating white pill callouts pinned directly onto a captured photo**. |
+| **Duolingo** | [duolingo.png](screenshots/app-ui/duolingo.png) | https://apps.apple.com/us/app/duolingo-learn-languages/id570060128 | Chunky 3D-lipped tactile buttons, white illustrated choice tiles, pill progress bar, expressive mascot speech bubble, and tappable word-chip trays. |
+| **Finch** | [finch.png](screenshots/app-ui/finch.png) | https://apps.apple.com/us/app/finch-self-care-pet/id1528595748 | Calm sky-blue canvas, rounded white pill rows with icon + checkmark circles, progress dot path, and friendly reaction bubbles. |
+| **Opal** | [opal.png](screenshots/app-ui/opal.png) | https://apps.apple.com/us/app/opal-screen-time-control/id1497465230 | Bold single-metric radial gauge, playful color-dot focus card, and crisp stacked rule rows. |
+| **Streaks** | [streaks.png](screenshots/app-ui/streaks.png) | https://apps.apple.com/us/app/streaks/id963034692 | Tactile circular icon grid with progress rings, bold 3-stat summary bar, and a zero-chrome daily note composer. |
+
+## 4. Additional taste links (icons, motion, sound, anti-slop)
 
 See also the shared `taste-reference` skill (`~/.agents/skills/taste-reference/SKILL.md`):
 
