@@ -1,0 +1,5 @@
+Package {
+    name: "steal_processor"
+    version: "0.2.0"
+    entry: "steal_processor.main.main"
+}

@@ -1,0 +1,159 @@
+namespace steal_processor.stt_catalog
+
+// Curated subset of T3 Code's @handy-computer/models v0.5.0 catalog (engine v0.6.0).
+// Every revision, byte size, and SHA-256 digest is pinned verbatim from pingdotgg/t3code.
+
+pub struct SttModelSpec {
+    pub id: str
+    pub short_name: str
+    pub display_name: str
+    pub revision: str
+    pub filename: str
+    pub size_bytes: u64
+    pub sha256: str
+    pub supports_streaming: bool
+    pub cpu_sec_per_30s: f64
+    pub en_grade: str
+    pub recommended: bool
+}
+
+pub const DEFAULT_MODEL_SHORT: str = "canary-180m-flash"
+
+pub fn silero_vad_spec() -> SttModelSpec {
+    SttModelSpec {
+        id: "handy-computer/silero-vad-v6.2-gguf",
+        short_name: "silero-vad-v6.2",
+        display_name: "Silero VAD v6.2",
+        revision: "97bbd75179f535e4708bccdf61e9278b8b60dfc7",
+        filename: "silero-vad-v6.2-F32.gguf",
+        size_bytes: 1241056u64,
+        sha256: "0d871a800c420fdd5d1b17a3aea4296d1c39608f0ff4a9295eb76457eb1c88e6",
+        supports_streaming: true,
+        cpu_sec_per_30s: 0.05,
+        en_grade: "vad",
+        recommended: true,
+    }
+}
+
+pub fn models() -> Vec<SttModelSpec> {
+    let list: Vec<SttModelSpec> = Vec.new()
+    // Fast small multilingual default for CPU GitHub Actions runners (218 MB, ~1.38s/30s CPU).
+    list.push(SttModelSpec {
+        id: "handy-computer/canary-180m-flash-gguf",
+        short_name: "canary-180m-flash",
+        display_name: "Canary 180M Flash",
+        revision: "46b86384d1db59108d6e060a0fc00924cb58499f",
+        filename: "canary-180m-flash-Q8_0.gguf",
+        size_bytes: 218447648u64,
+        sha256: "f942ab746040b531a29ab78ca3afc8dc9564efd8e4c942b5541e53644be9c408",
+        supports_streaming: false,
+        cpu_sec_per_30s: 1.38,
+        en_grade: "B+ (5.98%)",
+        recommended: true,
+    })
+    // T3 Code's recommended streaming English model (731 MB, ~2.15s/30s CPU).
+    list.push(SttModelSpec {
+        id: "handy-computer/parakeet-unified-en-0.6b-gguf",
+        short_name: "parakeet-unified-en-0.6b",
+        display_name: "Parakeet Unified EN 0.6B",
+        revision: "7e948f21b7bdbac698d3318db9d350f1096f3b6c",
+        filename: "parakeet-unified-en-0.6b-Q8_0.gguf",
+        size_bytes: 731357568u64,
+        sha256: "4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795",
+        supports_streaming: true,
+        cpu_sec_per_30s: 2.15,
+        en_grade: "A- (3.99%)",
+        recommended: true,
+    })
+    // T3 Code's flagship small multilingual Cohere model (528 MB, ~1.59s/30s CPU).
+    list.push(SttModelSpec {
+        id: "handy-computer/cohere-transcribe-2.0-nano-gguf",
+        short_name: "cohere-transcribe-2.0-nano",
+        display_name: "Cohere Transcribe 2 Nano",
+        revision: "e964315c3683c5c767418452ccce0819f455ac11",
+        filename: "cohere-transcribe-2.0-nano-Q8_0.gguf",
+        size_bytes: 527797280u64,
+        sha256: "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89",
+        supports_streaming: false,
+        cpu_sec_per_30s: 1.59,
+        en_grade: "A- (4.05%)",
+        recommended: true,
+    })
+    // Ultra-fast tiny CPU fallback (135 MB, ~0.60s/30s CPU).
+    list.push(SttModelSpec {
+        id: "handy-computer/parakeet-tdt_ctc-110m-gguf",
+        short_name: "parakeet-tdt-ctc-110m",
+        display_name: "Parakeet TDT/CTC 110M",
+        revision: "9d66d34f9e1594075c5dd72c90c0f4c321b29f21",
+        filename: "parakeet-tdt_ctc-110m-Q8_0.gguf",
+        size_bytes: 135373280u64,
+        sha256: "7dd44c74a331d788a4e5f8b16913b3feb29ced22cf5613aad0e0f6cd30516296",
+        supports_streaming: false,
+        cpu_sec_per_30s: 0.60,
+        en_grade: "B+ (6.11%)",
+        recommended: false,
+    })
+    list
+}
+
+pub fn find_model(query: str) -> Option<SttModelSpec> {
+    let q: str = query.trim().clone()
+    let vad: SttModelSpec = silero_vad_spec()
+    if q == vad.short_name || q == vad.id || q == vad.filename {
+        return .Some(vad)
+    }
+    let all: Vec<SttModelSpec> = models()
+    for i in 0..all.len() {
+        let m: SttModelSpec = all[i].clone()
+        if q == m.short_name || q == m.id || q == m.filename {
+            return .Some(m)
+        }
+    }
+    .None
+}
+
+pub fn download_url(spec: SttModelSpec) -> str {
+    "https://huggingface.co/${spec.id}/resolve/${spec.revision}/${spec.filename}"
+}
+
+pub fn to_json_value(spec: SttModelSpec) -> std.json.Value {
+    let o: std.json.ObjectBuilder = steal_processor.jsonutil.obj()
+    steal_processor.jsonutil.put_str(mut o, "id", spec.id)
+    steal_processor.jsonutil.put_str(mut o, "short_name", spec.short_name)
+    steal_processor.jsonutil.put_str(mut o, "display_name", spec.display_name)
+    steal_processor.jsonutil.put_str(mut o, "revision", spec.revision)
+    steal_processor.jsonutil.put_str(mut o, "filename", spec.filename)
+    steal_processor.jsonutil.put_u64(mut o, "size_bytes", spec.size_bytes)
+    steal_processor.jsonutil.put_str(mut o, "sha256", spec.sha256)
+    steal_processor.jsonutil.put_bool(mut o, "supports_streaming", spec.supports_streaming)
+    steal_processor.jsonutil.put_f64(mut o, "cpu_sec_per_30s", spec.cpu_sec_per_30s)
+    steal_processor.jsonutil.put_str(mut o, "en_grade", spec.en_grade)
+    steal_processor.jsonutil.put_bool(mut o, "recommended", spec.recommended)
+    steal_processor.jsonutil.put_str(mut o, "download_url", download_url(spec))
+    steal_processor.jsonutil.finish(move o)
+}
+
+test "catalog resolves pinned models and silero vad" {
+    let vad: SttModelSpec = silero_vad_spec()
+    assert vad.revision.len() == 40u64
+    assert vad.size_bytes == 1241056u64
+    assert vad.sha256.len() == 64u64
+    assert find_model("silero-vad-v6.2") is .Some(_)
+    let cohere: SttModelSpec = match find_model("cohere-transcribe-2.0-nano") {
+        .Some(m) => m,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert cohere.sha256 == "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89"
+    assert download_url(cohere).starts_with("https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/")
+    assert find_model("unknown-model") is .None
+    let all: Vec<SttModelSpec> = models()
+    for i in 0..all.len() {
+        assert all[i].revision != "main"
+        assert all[i].revision.len() == 40u64
+        assert all[i].size_bytes > 0u64
+        assert all[i].sha256.len() == 64u64
+    }
+}
