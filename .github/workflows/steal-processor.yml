@@ -42,8 +42,6 @@ jobs:
   processor:
     runs-on: ubuntu-latest
     timeout-minutes: 330
-    env:
-      STEAL_STT_MODEL_DIR: ${{ runner.temp }}/steal-stt-models
     steps:
       - uses: actions/checkout@v4
 
@@ -51,13 +49,14 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Validate slot input
+      - name: Validate slot input and configure runner paths
         run: |
           set -euo pipefail
           if ! [[ "$PROCESSOR_SLOT" =~ ^[a-zA-Z0-9_-]{1,64}$ ]]; then
             echo "Invalid slot name (allowed: a-z A-Z 0-9 _ - , max 64 chars)"
             exit 1
           fi
+          echo "STEAL_STT_MODEL_DIR=${RUNNER_TEMP}/steal-stt-models" >> "$GITHUB_ENV"
 
       - name: Install ffmpeg and cloudflared
         run: |
