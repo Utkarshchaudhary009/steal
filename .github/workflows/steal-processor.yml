@@ -302,7 +302,7 @@ jobs:
           fi
           echo "::add-mask::${SUPABASE_SERVICE_ROLE_KEY}"
           VISION_MODE=$(curl -sf "http://127.0.0.1:${LOCAL_PORT}/health" | python3 -c "import sys,json; print(json.load(sys.stdin).get('vision_fallback','none'))")
-          EXPIRES_AT=$(python3 -c "import datetime,os; m=min(300,max(1,int(os.environ['RUN_MINUTES']))); print((datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(minutes=m+30)).isoformat())")
+          EXPIRES_AT=$(python3 -c "import datetime,os; m=min(300,max(1,int(os.environ['RUN_MINUTES']))); print((datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(minutes=m+20)).isoformat())")
           PAYLOAD=$(VISION_MODE="$VISION_MODE" EXPIRES_AT="$EXPIRES_AT" python3 -c "import json,os; print(json.dumps({'slot':os.environ['PROCESSOR_SLOT'],'tunnel_url':os.environ['TUNNEL_URL'],'vision_fallback':os.environ['VISION_MODE'],'workflow_run_id':os.environ['GITHUB_RUN_ID'],'expires_at':os.environ['EXPIRES_AT']}))")
           BASE="${SUPABASE_URL%/}"
           TMPD=$(mktemp -d)
@@ -368,13 +368,20 @@ jobs:
             fi
           done
           echo "Starting replacement runner for slot=${PROCESSOR_SLOT}..."
-          if gh workflow run steal-processor.yml \
-            -f slot="${PROCESSOR_SLOT}" \
-            -f enable_local_vision_fallback="${ENABLE_LOCAL_VISION}" \
-            -f run_minutes="${HOLD_MIN}"; then
-            echo "Triggered replacement runner."
-          else
-            echo "::warning::Direct workflow_dispatch failed (add PAT secret with actions:write if needed); relying on 4-hour schedule cron."
+          DISPATCHED=0
+          for attempt in 1 2 3; do
+            if gh workflow run steal-processor.yml \
+              -f slot="${PROCESSOR_SLOT}" \
+              -f enable_local_vision_fallback="${ENABLE_LOCAL_VISION}" \
+              -f run_minutes="${HOLD_MIN}"; then
+              echo "Triggered replacement runner (attempt ${attempt})."
+              DISPATCHED=1
+              break
+            fi
+            sleep 30
+          done
+          if [ "$DISPATCHED" -eq 0 ]; then
+            echo "::warning::Direct workflow_dispatch failed after 3 attempts (add PAT secret with actions:write if needed); staying alive for 4-hour schedule cron."
           fi
           # Stay live while the replacement boots, publishes its URL to Supabase, and cancels this run.
           sleep "$((GRACE_MIN * 60))"
