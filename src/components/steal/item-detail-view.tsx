@@ -1,0 +1,601 @@
+"use client";
+
+import {
+  ArrowLeft,
+  Check,
+  ChevronDown,
+  Copy,
+  ExternalLink,
+  Files,
+  Link2,
+  Plus,
+  RotateCcw,
+  Trash2,
+  X,
+} from "lucide-react";
+import type React from "react";
+import { useState } from "react";
+import { resolveCollectionColor } from "@/lib/colors";
+import {
+  formatBytes,
+  getDomain,
+  hasWhyChip,
+  toggleWhyChip,
+  WHY_CHIPS,
+} from "@/lib/items";
+import type { Attachment, Collection, SavedItem } from "@/lib/types";
+import { AudioStrip } from "./audio-strip";
+import { KindGlyph } from "./icons";
+import { InlineEditableText } from "./inline-editable-text";
+import { INLINE_FIELD_CLASS, TACTILE_LIGHT } from "./tactile";
+
+export function ItemDetailView({
+  item,
+  collections,
+  collectionMap,
+  saveState,
+  copied,
+  collectionPickerOpen,
+  setCollectionPickerOpen,
+  detailMediaInputRef,
+  onBack,
+  onCopy,
+  onDelete,
+  onUpdateItem,
+  onRemoveAttachment,
+  onScroll,
+  onTick,
+}: {
+  item: SavedItem;
+  collections: Collection[];
+  collectionMap: Record<string, Collection | undefined>;
+  saveState: "idle" | "saving" | "saved";
+  copied: boolean;
+  collectionPickerOpen: boolean;
+  setCollectionPickerOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  detailMediaInputRef: React.RefObject<HTMLInputElement | null>;
+  onBack: () => void;
+  onCopy: () => void;
+  onDelete: () => void;
+  onUpdateItem: (updater: (it: SavedItem) => SavedItem) => void;
+  onRemoveAttachment: (att: Attachment) => void;
+  onScroll: () => void;
+  onTick: () => void;
+}) {
+  const [editingReceiptKey, setEditingReceiptKey] = useState<string | null>(
+    null,
+  );
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={item.title || "Item details"}
+      onScroll={onScroll}
+      className="steal-sheet fixed inset-0 z-40 overflow-y-auto bg-[#f6f2ea]"
+    >
+      <div className="sticky top-0 z-10 flex items-center justify-between gap-2 border-b border-[#ece5d7] bg-[#f6f2ea]/92 px-4 py-3 backdrop-blur-md">
+        <button
+          type="button"
+          onClick={onBack}
+          className={`inline-flex min-h-[42px] items-center gap-1.5 rounded-full px-3.5 text-sm font-medium text-[#181614] ${TACTILE_LIGHT}`}
+        >
+          <ArrowLeft className="h-4 w-4" />
+          Back
+        </button>
+
+        <div className="min-w-[68px] text-center" aria-live="polite">
+          {saveState === "saving" && (
+            <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[#6a6359]">
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#d6b22d]" />
+              Saving…
+            </span>
+          )}
+          {saveState === "saved" && (
+            <span className="steal-pop inline-flex items-center gap-1 text-[11.5px] font-medium text-emerald-700">
+              <Check className="h-3.5 w-3.5" />
+              Saved
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={onCopy}
+            aria-label={copied ? "Copied" : "Copy for agent"}
+            className={`inline-flex min-h-[42px] items-center gap-1.5 rounded-full px-3 text-xs font-semibold ${
+              copied
+                ? "border border-emerald-300 border-b-[2.5px] border-b-emerald-400 bg-emerald-50 text-emerald-800 shadow-[0_3px_8px_-3px_rgba(16,185,129,0.28)]"
+                : `text-[#181614] ${TACTILE_LIGHT}`
+            }`}
+          >
+            {copied ? (
+              <Check className="h-3.5 w-3.5" />
+            ) : (
+              <Copy className="h-3.5 w-3.5" />
+            )}
+            <span className="hidden sm:inline">
+              {copied ? "Copied" : "Copy"}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={onDelete}
+            aria-label="Delete item"
+            className={`flex h-10 w-10 items-center justify-center rounded-full text-[#6a6359] hover:border-rose-200 hover:border-b-rose-300 hover:bg-rose-50 hover:text-rose-700 ${TACTILE_LIGHT}`}
+          >
+            <Trash2 className="h-4 w-4" />
+          </button>
+        </div>
+      </div>
+
+      <div className="mx-auto max-w-2xl space-y-5 px-5 pt-5 pb-24">
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-[#6a6359]">
+            <button
+              type="button"
+              onClick={() => {
+                setCollectionPickerOpen((v) => !v);
+                onTick();
+              }}
+              aria-expanded={collectionPickerOpen}
+              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-semibold text-[#181614] ${TACTILE_LIGHT}`}
+            >
+              <span
+                className="h-2.5 w-2.5 rounded-full"
+                style={{
+                  backgroundColor: resolveCollectionColor(
+                    collectionMap[item.collectionId],
+                  ).front,
+                }}
+              />
+              {collectionMap[item.collectionId]?.name ?? "Unsorted"}
+              <ChevronDown
+                className={`h-3 w-3 text-[#6a6359] transition-transform ${collectionPickerOpen ? "rotate-180" : ""}`}
+              />
+            </button>
+            <span className="inline-flex items-center gap-1 capitalize">
+              <KindGlyph kind={item.kind} className="h-3.5 w-3.5" />
+              {item.kind}
+            </span>
+            <span>· {item.createdAt}</span>
+            <span aria-hidden="true">·</span>
+            <span className="font-mono text-[10.5px] text-[#7a7367]">
+              {item.id}
+            </span>
+          </div>
+
+          {collectionPickerOpen && (
+            <div className="steal-pop flex flex-wrap gap-1.5 rounded-2xl border border-[#e6dfd1] bg-[#fbf8f1] p-2.5">
+              {collections.map((c) => {
+                const active = item.collectionId === c.id;
+                return (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => {
+                      onUpdateItem((it) => ({ ...it, collectionId: c.id }));
+                      setCollectionPickerOpen(false);
+                      onTick();
+                    }}
+                    className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors ${
+                      active
+                        ? "border-[#181614] bg-[#181614] text-white"
+                        : "border-[#e3dbcd] bg-white text-[#2b2722] hover:border-[#c9bda6]"
+                    }`}
+                  >
+                    <span
+                      className="h-2 w-2 rounded-full"
+                      style={{
+                        backgroundColor: resolveCollectionColor(c).front,
+                      }}
+                    />
+                    {c.name}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          <InlineEditableText
+            value={item.title}
+            singleLine
+            ariaLabel="Reference title"
+            placeholder="Untitled"
+            onChange={(next) => onUpdateItem((it) => ({ ...it, title: next }))}
+            className="text-2xl font-semibold leading-snug tracking-tight text-[#181614]"
+          />
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div
+              className={`-mx-1 flex min-w-0 flex-1 items-center gap-2 px-1 focus-within:ring-1 focus-within:ring-[#d6b22d]/40 ${INLINE_FIELD_CLASS}`}
+            >
+              <Link2 className="h-3.5 w-3.5 shrink-0 text-[#6a6359]" />
+              <input
+                type="text"
+                value={item.url ?? ""}
+                placeholder="Add link"
+                aria-label="Source URL"
+                onChange={(e) => {
+                  const val = e.target.value;
+                  const trimmed = val.trim();
+                  onUpdateItem((it) => ({
+                    ...it,
+                    url: val,
+                    domain: /^https?:\/\//i.test(trimmed)
+                      ? getDomain(trimmed)
+                      : it.domain,
+                  }));
+                }}
+                onBlur={() => {
+                  const trimmed = (item.url ?? "").trim();
+                  onUpdateItem((it) => ({
+                    ...it,
+                    domain: /^https?:\/\//i.test(trimmed)
+                      ? getDomain(trimmed)
+                      : undefined,
+                  }));
+                }}
+                className="min-h-[34px] w-full bg-transparent text-xs font-medium text-[#4a443b] placeholder:text-[#968d7f] focus:outline-none"
+              />
+            </div>
+
+            {item.originalUrl && item.url?.trim() !== item.originalUrl && (
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateItem((it) => ({
+                    ...it,
+                    url: it.originalUrl,
+                    domain: it.originalUrl
+                      ? getDomain(it.originalUrl)
+                      : undefined,
+                  }))
+                }
+                className="inline-flex min-h-[34px] items-center gap-1 rounded-full border border-[#e3dbcd] bg-white px-2.5 text-[11px] font-medium text-[#6a6359] hover:text-[#181614]"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Reset
+              </button>
+            )}
+
+            {item.url && /^https?:\/\//i.test(item.url.trim()) && (
+              <a
+                href={item.url.trim()}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-full border-b-2 border-black bg-[#1b1a17] px-3.5 text-xs font-semibold text-white active:translate-y-[1px] active:border-b-0"
+              >
+                Open original
+                <ExternalLink className="h-3 w-3" />
+              </a>
+            )}
+          </div>
+        </div>
+
+        <section className="rounded-[20px] border border-[#e6dfd1] bg-white p-4">
+          <p className="text-[11.5px] font-medium text-[#6a6359]">Your note</p>
+          <InlineEditableText
+            value={item.note}
+            spellCheck
+            ariaLabel="Your note"
+            placeholder="Add a note…"
+            onChange={(next) => onUpdateItem((it) => ({ ...it, note: next }))}
+            className="mt-1.5 min-h-[64px] text-[15px] leading-relaxed text-[#24211d]"
+          />
+        </section>
+
+        <section className="rounded-[20px] border border-[#e6dfd1] bg-[#fbf8f1] p-4">
+          <p className="flex items-center gap-1.5 text-[11.5px] font-medium text-[#6a6359]">
+            <span className="h-1.5 w-1.5 rounded-full bg-[#d6b22d]" />
+            Why you stole this
+          </p>
+          <InlineEditableText
+            value={item.why ?? ""}
+            spellCheck
+            ariaLabel="Why you stole this"
+            placeholder="Why this caught your eye…"
+            onChange={(next) => onUpdateItem((it) => ({ ...it, why: next }))}
+            className="mt-1.5 text-[14.5px] leading-relaxed text-[#24211d]"
+          />
+          <div className="mt-2.5 flex flex-wrap gap-1.5">
+            {WHY_CHIPS.map((chip) => {
+              const active = hasWhyChip(item.why ?? "", chip);
+              return (
+                <button
+                  key={chip}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => {
+                    onUpdateItem((it) => ({
+                      ...it,
+                      why: toggleWhyChip(it.why ?? "", chip),
+                    }));
+                    onTick();
+                  }}
+                  className={`rounded-full px-2.5 py-1 text-[11px] font-medium transition-all duration-100 active:translate-y-[1px] active:border-b active:shadow-none ${
+                    active
+                      ? "border border-[#d6b22d] border-b-2 border-b-[#b89515] bg-[#f6e8ae]/85 text-[#181614] shadow-[0_2px_6px_-2px_rgba(184,149,21,0.3)]"
+                      : `text-[#575045] ${TACTILE_LIGHT}`
+                  }`}
+                >
+                  {chip}
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
+        <section className="space-y-2.5">
+          <div className="flex items-center justify-between">
+            <p className="text-[11.5px] font-medium text-[#6a6359]">
+              Media ({item.attachments?.length ?? 0})
+            </p>
+            <button
+              type="button"
+              onClick={() => detailMediaInputRef.current?.click()}
+              className={`inline-flex min-h-[32px] items-center gap-1 rounded-full px-2.5 text-[11px] font-medium text-[#4a443b] ${TACTILE_LIGHT}`}
+            >
+              <Plus className="h-3 w-3" />
+              Add
+            </button>
+          </div>
+
+          {item.attachments && item.attachments.length > 0 && (
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              {item.attachments.map((att) =>
+                att.kind === "image" && att.previewUrl ? (
+                  <figure
+                    key={att.id}
+                    className="group relative overflow-hidden rounded-[20px] border border-[#e6dfd1] bg-white"
+                  >
+                    <img
+                      src={att.previewUrl}
+                      alt={att.name}
+                      className="h-44 w-full object-cover"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => onRemoveAttachment(att)}
+                      aria-label={`Remove ${att.name}`}
+                      className={`absolute top-2.5 right-2.5 flex h-8 w-8 items-center justify-center rounded-full text-[#181614] opacity-85 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 focus:opacity-100 sm:opacity-0 sm:group-hover:opacity-100 ${TACTILE_LIGHT}`}
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                    <figcaption className="flex items-center justify-between gap-2 px-3 py-2 text-[11.5px]">
+                      <InlineEditableText
+                        value={att.name}
+                        singleLine
+                        ariaLabel="Attachment caption"
+                        onChange={(next) =>
+                          onUpdateItem((it) => ({
+                            ...it,
+                            attachments: it.attachments?.map((a) =>
+                              a.id === att.id ? { ...a, name: next } : a,
+                            ),
+                          }))
+                        }
+                        className="min-w-0 flex-1 text-[11.5px] font-medium text-[#2b2722]"
+                      />
+                      <span className="shrink-0 text-[10.5px] text-[#7a7367] tabular-nums">
+                        {formatBytes(att.size)}
+                      </span>
+                    </figcaption>
+                  </figure>
+                ) : (
+                  <div
+                    key={att.id}
+                    className="flex items-center gap-3 rounded-2xl border border-[#e6dfd1] bg-white p-3.5"
+                  >
+                    <Files className="h-5 w-5 shrink-0 text-[#5c554a]" />
+                    <div className="min-w-0 flex-1">
+                      <InlineEditableText
+                        value={att.name}
+                        singleLine
+                        ariaLabel="File name"
+                        onChange={(next) =>
+                          onUpdateItem((it) => ({
+                            ...it,
+                            attachments: it.attachments?.map((a) =>
+                              a.id === att.id ? { ...a, name: next } : a,
+                            ),
+                          }))
+                        }
+                        className="text-sm font-medium text-[#181614]"
+                      />
+                      <p className="text-xs text-[#6a6359] tabular-nums">
+                        {formatBytes(att.size)}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onRemoveAttachment(att)}
+                      aria-label={`Remove ${att.name}`}
+                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#6a6359] hover:bg-rose-50 hover:text-rose-700"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ),
+              )}
+            </div>
+          )}
+        </section>
+
+        {item.voiceMemo && (
+          <section className="space-y-2.5 rounded-[20px] border border-[#e6dfd1] bg-white p-4">
+            <p className="text-[11.5px] font-medium text-[#6a6359]">
+              Voice memo
+            </p>
+            <AudioStrip memo={item.voiceMemo} />
+            <InlineEditableText
+              value={item.voiceMemo.note ?? ""}
+              ariaLabel="Voice memo notes"
+              placeholder="Add a note…"
+              onChange={(next) =>
+                onUpdateItem((it) =>
+                  it.voiceMemo
+                    ? { ...it, voiceMemo: { ...it.voiceMemo, note: next } }
+                    : it,
+                )
+              }
+              className="text-[13.5px] leading-relaxed text-[#3a342c]"
+            />
+          </section>
+        )}
+
+        {item.lenses && item.lenses.length > 0 && (
+          <section className="space-y-3">
+            {item.lenses
+              .filter((l) => l.kind === "evidence")
+              .map((ev) => {
+                const edited =
+                  ev.originalBody !== undefined && ev.body !== ev.originalBody;
+                const isEditing = editingReceiptKey === ev.key;
+                return (
+                  <div
+                    key={ev.key}
+                    className="rounded-[20px] border border-[#dce6dd] bg-[#f7faf7] p-4"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-[11.5px] font-medium text-emerald-800">
+                        {ev.label} · Source quote
+                      </p>
+                      <div className="flex items-center gap-1.5">
+                        {edited && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onUpdateItem((it) => ({
+                                ...it,
+                                lenses: it.lenses?.map((l) =>
+                                  l.key === ev.key
+                                    ? { ...l, body: l.originalBody ?? l.body }
+                                    : l,
+                                ),
+                              }))
+                            }
+                            className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium text-emerald-800 hover:bg-emerald-100"
+                          >
+                            <RotateCcw className="h-2.5 w-2.5" />
+                            Reset
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEditingReceiptKey(isEditing ? null : ev.key)
+                          }
+                          className="rounded-full px-2 py-0.5 text-[10.5px] font-medium text-emerald-800 hover:bg-emerald-100"
+                        >
+                          {isEditing ? "Done" : "Edit"}
+                        </button>
+                      </div>
+                    </div>
+                    <div className="mt-2 border-l-2 border-emerald-400 pl-3">
+                      {isEditing ? (
+                        <InlineEditableText
+                          value={ev.body}
+                          ariaLabel={ev.label}
+                          onChange={(next) =>
+                            onUpdateItem((it) => ({
+                              ...it,
+                              lenses: it.lenses?.map((l) =>
+                                l.key === ev.key ? { ...l, body: next } : l,
+                              ),
+                            }))
+                          }
+                          className="font-mono text-[13px] leading-relaxed text-[#24211d]"
+                        />
+                      ) : (
+                        <blockquote className="font-mono text-[13px] leading-relaxed text-[#24211d]">
+                          {ev.body}
+                        </blockquote>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+
+            {item.lenses.some((l) => l.kind === "ai") && (
+              <div className="rounded-[20px] border border-[#e6dfd1] bg-white p-4">
+                <div className="flex items-center justify-between gap-2 pb-2">
+                  <p className="text-[12px] font-semibold text-[#181614]">
+                    Steal lenses
+                  </p>
+                  <span className="rounded-full bg-[#f4eee2] px-2 py-0.5 text-[10px] font-medium text-[#5c5344]">
+                    AI interpretation
+                  </span>
+                </div>
+                <div className="divide-y divide-[#f2ede3]">
+                  {item.lenses
+                    .filter((l) => l.kind === "ai")
+                    .map((lens) => {
+                      const edited =
+                        lens.originalBody !== undefined &&
+                        lens.body !== lens.originalBody;
+                      return (
+                        <div
+                          key={lens.key}
+                          className="flex items-start gap-2.5 py-2.5"
+                        >
+                          <span
+                            className={`mt-2 h-2 w-2 shrink-0 rounded-full ${lens.dot}`}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[12.5px] font-semibold text-[#181614]">
+                                {lens.label}
+                              </span>
+                              {edited && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onUpdateItem((it) => ({
+                                      ...it,
+                                      lenses: it.lenses?.map((l) =>
+                                        l.key === lens.key
+                                          ? {
+                                              ...l,
+                                              body: l.originalBody ?? l.body,
+                                            }
+                                          : l,
+                                      ),
+                                    }))
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium text-[#6a6359] hover:bg-[#f2ece0] hover:text-[#181614]"
+                                >
+                                  <RotateCcw className="h-2.5 w-2.5" />
+                                  Reset
+                                </button>
+                              )}
+                            </div>
+                            <InlineEditableText
+                              value={lens.body}
+                              ariaLabel={lens.label}
+                              onChange={(next) =>
+                                onUpdateItem((it) => ({
+                                  ...it,
+                                  lenses: it.lenses?.map((l) =>
+                                    l.key === lens.key
+                                      ? { ...l, body: next }
+                                      : l,
+                                  ),
+                                }))
+                              }
+                              className="mt-0.5 text-sm leading-relaxed text-[#453f37]"
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                </div>
+              </div>
+            )}
+          </section>
+        )}
+      </div>
+    </div>
+  );
+}
