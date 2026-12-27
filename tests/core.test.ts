@@ -41,6 +41,8 @@ describe("colors & spectrum picker math", () => {
     const right = xyToSpectrumHex(1, 0.5);
     assert.notEqual(left, right);
     assert.match(right, /^#[0-9a-f]{6}$/);
+    const rightXy = hexToSpectrumXY(right);
+    assert.ok(rightXy.x > 0.99);
   });
 
   it("round-trips spectrum XY coordinates cleanly", () => {
@@ -80,7 +82,6 @@ describe("item helpers & search evidence", () => {
       "Check this hero https://www.diabrowser.com/pricing, super calm.";
     const url = extractFirstUrl(raw);
     assert.equal(url, "https://www.diabrowser.com/pricing");
-    assert.ok(url);
     assert.equal(getDomain(url), "diabrowser.com");
     assert.equal(stripFirstUrl(raw, url), "Check this hero , super calm.");
   });
@@ -141,6 +142,11 @@ describe("validation & SSRF URL guard", () => {
     assert.equal(validateSafeHttpUrl("http://[::ffff:127.0.0.1]/"), null);
     assert.equal(validateSafeHttpUrl("http://[fd00:ec2::254]/"), null);
     assert.equal(validateSafeHttpUrl("http://[fe80::1]/"), null);
+    assert.equal(validateSafeHttpUrl("http://0.0.0.0/"), null);
+    assert.equal(validateSafeHttpUrl("http://0177.0.0.1/"), null);
+    assert.equal(validateSafeHttpUrl("http://2130706433/"), null);
+    assert.equal(validateSafeHttpUrl("http://127.1/"), null);
+    assert.equal(validateSafeHttpUrl("http://[::ffff:7f00:1]/"), null);
   });
 
   it("validates UUIDs, hex colors, collections, references, and preferences", () => {
@@ -183,6 +189,7 @@ describe("validation & SSRF URL guard", () => {
     assert.equal(refPatch.ok, true);
     if (refPatch.ok) assert.equal(refPatch.data.collectionId, null);
 
+    assert.equal(parsePreferencesPatch({}).ok, false);
     assert.equal(parsePreferencesPatch({ avatarPack: "unknown" }).ok, false);
     assert.equal(
       parsePreferencesPatch({ soundEnabled: true, avatarPack: "stamps" }).ok,

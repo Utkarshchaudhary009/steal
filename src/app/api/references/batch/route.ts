@@ -17,14 +17,20 @@ export async function POST(request: Request) {
   const b = body as Record<string, unknown>;
   const action = b?.action;
   const rawIds = Array.isArray(b?.ids) ? b.ids : [];
-  const ids = rawIds.filter((id): id is string => isUuid(id)).slice(0, 100);
-
-  if (action !== "delete" || ids.length === 0) {
+  if (action !== "delete" || rawIds.length === 0 || rawIds.length > 100) {
     return NextResponse.json(
-      { error: "Provide action='delete' and valid UUID ids" },
+      { error: "Provide action='delete' and 1–100 valid UUID ids" },
       { status: 400 },
     );
   }
+  const uniqueIds = [...new Set(rawIds)];
+  if (!uniqueIds.every((id): id is string => isUuid(id))) {
+    return NextResponse.json(
+      { error: "All ids must be valid UUIDs" },
+      { status: 400 },
+    );
+  }
+  const ids = uniqueIds;
 
   try {
     await deleteReferences(auth.supabase, auth.user.id, ids);

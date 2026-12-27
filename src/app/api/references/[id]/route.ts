@@ -40,12 +40,6 @@ export async function GET(
     return NextResponse.json({ item });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Database error";
-    if (message === "NOT_FOUND") {
-      return NextResponse.json(
-        { error: "Reference not found" },
-        { status: 404 },
-      );
-    }
     return NextResponse.json({ error: message }, { status: 500 });
   }
 }
@@ -92,6 +86,12 @@ export async function PATCH(
     return NextResponse.json({ item });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Database error";
+    if (message === "NOT_FOUND") {
+      return NextResponse.json(
+        { error: "Reference not found" },
+        { status: 404 },
+      );
+    }
     return NextResponse.json({ error: message }, { status: 500 });
   }
 }

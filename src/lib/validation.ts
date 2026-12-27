@@ -386,5 +386,8 @@ export function parsePreferencesPatch(body: unknown):
     }
     out.avatarPack = b.avatarPack as WinkfoldPack;
   }
+  if (Object.keys(out).length === 0) {
+    return { ok: false, error: "No valid preference fields provided" };
+  }
   return { ok: true, data: out };
 }

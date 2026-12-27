@@ -40,36 +40,24 @@ export async function ensureUnsortedCollection(
     return mapCollectionRow(existing as CollectionRow);
   }
 
-  const { data: inserted, error } = await supabase
-    .from("collections")
-    .insert({
-      user_id: userId,
-      name: "Unsorted",
-      color_id: "stone",
-      icon: "Inbox",
-      is_system: true,
-      system_key: "unsorted",
-      sort_order: 0,
-    })
-    .select("*")
-    .single();
-
-  if (error || !inserted) {
-    // Handle concurrent creation race by re-selecting.
-    const { data: retry, error: retryErr } = await supabase
-      .from("collections")
-      .select("*")
-      .eq("user_id", userId)
-      .eq("system_key", "unsorted")
-      .single();
-    if (retryErr || !retry) {
-      throw new Error(
-        error?.message || "Failed to initialize Unsorted collection",
-      );
-    }
-    return mapCollectionRow(retry as CollectionRow);
+  const { data: rpcId, error: rpcErr } = await supabase.rpc(
+    "ensure_unsorted_collection",
+  );
+  if (rpcErr || !rpcId) {
+    throw new Error(
+      rpcErr?.message || "Failed to initialize Unsorted collection",
+    );
   }
-  return mapCollectionRow(inserted as CollectionRow);
+  const { data: created, error: fetchErr } = await supabase
+    .from("collections")
+    .select("*")
+    .eq("id", rpcId)
+    .eq("user_id", userId)
+    .single();
+  if (fetchErr || !created) {
+    throw new Error(fetchErr?.message || "Failed to load Unsorted collection");
+  }
+  return mapCollectionRow(created as CollectionRow);
 }
 
 export async function listCollections(

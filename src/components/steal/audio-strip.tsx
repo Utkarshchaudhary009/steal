@@ -34,6 +34,7 @@ export function AudioStrip({ memo }: { memo: VoiceMemo }) {
           ref={audioRef}
           src={memo.audioUrl}
           onEnded={() => setPlaying(false)}
+          onError={() => setPlaying(false)}
           className="hidden"
         >
           <track kind="captions" />

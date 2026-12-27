@@ -28,11 +28,26 @@ export async function requireAuthenticatedSupabase(): Promise<AuthContext> {
       ),
     };
   }
-  const {
-    data: { user },
-    error,
-  } = await supabase.auth.getUser();
-  if (error || !user) {
+  let user = null;
+  try {
+    const res = await supabase.auth.getUser();
+    if (res.error) {
+      return {
+        ok: false,
+        response: NextResponse.json({ error: "Unauthorized" }, { status: 401 }),
+      };
+    }
+    user = res.data.user;
+  } catch {
+    return {
+      ok: false,
+      response: NextResponse.json(
+        { error: "Authentication service unavailable" },
+        { status: 503 },
+      ),
+    };
+  }
+  if (!user) {
     return {
       ok: false,
       response: NextResponse.json({ error: "Unauthorized" }, { status: 401 }),

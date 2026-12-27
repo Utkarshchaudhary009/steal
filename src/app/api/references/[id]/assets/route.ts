@@ -42,6 +42,20 @@ export async function POST(
     return NextResponse.json({ error: "Reference not found" }, { status: 404 });
   }
 
+  const contentLength = Number.parseInt(
+    request.headers.get("content-length") ?? "0",
+    10,
+  );
+  if (
+    Number.isFinite(contentLength) &&
+    contentLength > MAX_BYTES + 1024 * 1024
+  ) {
+    return NextResponse.json(
+      { error: "Upload exceeds 25 MB limit" },
+      { status: 413 },
+    );
+  }
+
   let formData: FormData;
   try {
     formData = await request.formData();
@@ -113,7 +127,11 @@ export async function POST(
     .single();
 
   if (insertErr || !asset) {
-    await auth.supabase.storage.from(BUCKET).remove([storagePath]);
+    try {
+      await auth.supabase.storage.from(BUCKET).remove([storagePath]);
+    } catch {
+      // Best-effort cleanup; preserve original insert error response.
+    }
     return NextResponse.json(
       { error: insertErr?.message || "Failed to record asset" },
       { status: 500 },

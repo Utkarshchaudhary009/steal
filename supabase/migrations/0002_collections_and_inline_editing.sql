@@ -124,7 +124,7 @@ drop policy if exists "collections_owner_delete" on public.collections;
 create policy "collections_owner_select" on public.collections
     for select using (auth.uid() = user_id);
 create policy "collections_owner_insert" on public.collections
-    for insert with check (auth.uid() = user_id);
+    for insert with check (auth.uid() = user_id and is_system = false and system_key is null);
 create policy "collections_owner_update" on public.collections
     for update using (auth.uid() = user_id and is_system = false) with check (auth.uid() = user_id and is_system = false);
 create policy "collections_owner_delete" on public.collections
@@ -149,7 +149,7 @@ create trigger set_user_preferences_updated_at
 create or replace function public.ensure_unsorted_collection()
 returns uuid
 language plpgsql
-security invoker
+security definer
 set search_path = ''
 as $$
 declare

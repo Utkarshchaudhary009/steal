@@ -1258,6 +1258,12 @@ export function StealApp() {
             const { attachment } = (await audioUp.json()) as {
               attachment: Attachment & { audioUrl?: string };
             };
+            if (
+              attachment.audioUrl &&
+              capturedMemo.audioUrl?.startsWith("blob:")
+            ) {
+              URL.revokeObjectURL(capturedMemo.audioUrl);
+            }
             setItems((prev) =>
               prev.map((it) =>
                 it.id !== created.id || !it.voiceMemo
