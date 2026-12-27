@@ -1,8 +1,11 @@
 # Supabase setup
 
-Migration [0001_initial_schema.sql](migrations/0001_initial_schema.sql) defines Steal's core tables, private `steal-assets` Storage bucket, Row Level Security (RLS), FTS indexes, and the service-role-only `public.processor_runtime` table where `.github/workflows/steal-processor.yml` saves the active `cloudflared` tunnel URL.
+Migrations define Steal's database schema, private `steal-assets` Storage bucket, Row Level Security (RLS), FTS indexes, and the service-role-only `public.processor_runtime` table where `.github/workflows/steal-processor.yml` saves the active `cloudflared` tunnel URL:
 
-## Apply migration
+- [0001_initial_schema.sql](migrations/0001_initial_schema.sql) — `references`, `reference_assets`, `extracted_content`, `transcripts`, `reference_lenses`, `processing_jobs`, `processor_runtime`, and private `steal-assets` bucket.
+- [0002_collections_and_inline_editing.sql](migrations/0002_collections_and_inline_editing.sql) — `collections` (with per-user `Unsorted` system collection), `references.collection_id` (`ON DELETE SET NULL`), `original_url`, `why`, `source_quote`, `references.search_tsv`, `reference_assets.display_name` / `duration_sec`, `user_preferences`, `ensure_unsorted_collection()`, and RLS-enforced `search_references()` RPC.
+
+## Apply migrations
 
 Run against your Steal Supabase project (e.g., via Supabase SQL Editor or Supabase CLI once linked):
 

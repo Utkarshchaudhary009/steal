@@ -1,0 +1,269 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import {
+  darkenHex,
+  hexToSpectrumXY,
+  resolveCollectionColor,
+  xyToSpectrumHex,
+} from "../src/lib/colors.ts";
+import {
+  mapCollectionRow,
+  mapPreferencesRow,
+  mapReferenceRow,
+} from "../src/lib/db/mappers.ts";
+import {
+  deriveTitle,
+  extractFirstUrl,
+  formatBytes,
+  formatTimer,
+  generateSparks,
+  getDomain,
+  hasWhyChip,
+  searchItemsLocal,
+  stripFirstUrl,
+  toggleWhyChip,
+} from "../src/lib/items.ts";
+import { SEED_COLLECTIONS, SEED_ITEMS } from "../src/lib/seed-data.ts";
+import {
+  isHexColor,
+  isUuid,
+  parseCollectionCreate,
+  parseCollectionPatch,
+  parsePreferencesPatch,
+  parseReferenceCreate,
+  parseReferencePatch,
+  validateSafeHttpUrl,
+} from "../src/lib/validation.ts";
+
+describe("colors & spectrum picker math", () => {
+  it("clamps far-right hue to 359 instead of wrapping to 0", () => {
+    const left = xyToSpectrumHex(0, 0.5);
+    const right = xyToSpectrumHex(1, 0.5);
+    assert.notEqual(left, right);
+    assert.match(right, /^#[0-9a-f]{6}$/);
+    const rightXy = hexToSpectrumXY(right);
+    assert.ok(rightXy.x > 0.99);
+  });
+
+  it("round-trips spectrum XY coordinates cleanly", () => {
+    const hex = xyToSpectrumHex(0.55, 0.45);
+    const xy = hexToSpectrumXY(hex);
+    assert.ok(xy.x > 0.5 && xy.x < 0.6);
+    assert.ok(xy.y > 0.38 && xy.y < 0.52);
+  });
+
+  it("derives readable contrast ink for light and dark custom hexes", () => {
+    const lime = resolveCollectionColor({
+      colorId: "stone",
+      customHex: "#d9f46c",
+    });
+    assert.equal(lime.textInk, "#181614");
+    assert.equal(lime.back, darkenHex("#d9f46c", 0.2));
+
+    const indigo = resolveCollectionColor({
+      colorId: "stone",
+      customHex: "#5b17ee",
+    });
+    assert.equal(indigo.textInk, "#ffffff");
+  });
+
+  it("falls back to preset palette when customHex is missing or invalid", () => {
+    const yellow = resolveCollectionColor({
+      colorId: "yellow",
+      customHex: "bad",
+    });
+    assert.equal(yellow.front, "#ffd428");
+  });
+});
+
+describe("item helpers & search evidence", () => {
+  it("extracts and strips the first URL without dropping surrounding prose", () => {
+    const raw =
+      "Check this hero https://www.diabrowser.com/pricing, super calm.";
+    const url = extractFirstUrl(raw);
+    assert.equal(url, "https://www.diabrowser.com/pricing");
+    assert.equal(getDomain(url), "diabrowser.com");
+    assert.equal(stripFirstUrl(raw, url), "Check this hero , super calm.");
+  });
+
+  it("toggles Why chips with word boundaries", () => {
+    let why = toggleWhyChip("", "Layout");
+    assert.equal(why, "Layout");
+    assert.equal(hasWhyChip(why, "Layout"), true);
+    assert.equal(hasWhyChip("relayout test", "Layout"), false);
+    why = toggleWhyChip(why, "Motion");
+    assert.equal(why, "Layout, Motion");
+    why = toggleWhyChip(why, "Layout");
+    assert.equal(why, "Motion");
+  });
+
+  it("derives concise titles and formats bytes/timers", () => {
+    assert.equal(
+      deriveTitle("", "https://60fps.design/apps", "link"),
+      "60fps.design",
+    );
+    assert.equal(
+      deriveTitle("First line\nSecond line", undefined, "note"),
+      "First line",
+    );
+    assert.equal(deriveTitle("", undefined, "image", 3), "3 saved images");
+    assert.equal(formatBytes(512), "512 B");
+    assert.equal(formatBytes(2048), "2 KB");
+    assert.equal(formatTimer(75), "01:15");
+  });
+
+  it("mines sparks and produces evidence tags for local search", () => {
+    const sparks = generateSparks(SEED_ITEMS, 6);
+    assert.ok(sparks.length > 0);
+    const colMap = Object.fromEntries(SEED_COLLECTIONS.map((c) => [c.id, c]));
+    const hits = searchItemsLocal(SEED_ITEMS, colMap, "dia", "all");
+    assert.ok(hits.length >= 1);
+    assert.equal(hits[0].item.id, "ref-dia-01");
+    assert.ok(hits[0].evidence.includes("Title"));
+    assert.ok(hits[0].evidence.includes("Link"));
+  });
+});
+
+describe("validation & SSRF URL guard", () => {
+  it("accepts public http/https URLs and blocks private/unsafe URLs", () => {
+    assert.equal(
+      validateSafeHttpUrl("https://diabrowser.com"),
+      "https://diabrowser.com/",
+    );
+    assert.equal(validateSafeHttpUrl("javascript:alert(1)"), null);
+    assert.equal(validateSafeHttpUrl("data:text/html,hi"), null);
+    assert.equal(validateSafeHttpUrl("http://127.0.0.1:8080"), null);
+    assert.equal(validateSafeHttpUrl("http://localhost:3000"), null);
+    assert.equal(validateSafeHttpUrl("http://169.254.169.254/latest"), null);
+    assert.equal(validateSafeHttpUrl("http://192.168.1.1"), null);
+    assert.equal(validateSafeHttpUrl("http://10.0.0.5"), null);
+    assert.equal(validateSafeHttpUrl("https://user:pass@example.com"), null);
+    assert.equal(validateSafeHttpUrl("http://[::ffff:169.254.169.254]/"), null);
+    assert.equal(validateSafeHttpUrl("http://[::ffff:127.0.0.1]/"), null);
+    assert.equal(validateSafeHttpUrl("http://[fd00:ec2::254]/"), null);
+    assert.equal(validateSafeHttpUrl("http://[fe80::1]/"), null);
+    assert.equal(validateSafeHttpUrl("http://0.0.0.0/"), null);
+    assert.equal(validateSafeHttpUrl("http://0177.0.0.1/"), null);
+    assert.equal(validateSafeHttpUrl("http://2130706433/"), null);
+    assert.equal(validateSafeHttpUrl("http://127.1/"), null);
+    assert.equal(validateSafeHttpUrl("http://[::ffff:7f00:1]/"), null);
+  });
+
+  it("validates UUIDs, hex colors, collections, references, and preferences", () => {
+    assert.equal(isUuid("550e8400-e29b-41d4-a716-446655440000"), true);
+    assert.equal(isUuid("ref-dia-01"), false);
+    assert.equal(isHexColor("#D9F46C"), true);
+    assert.equal(isHexColor("#fff"), false);
+
+    assert.equal(parseCollectionCreate({ name: "   " }).ok, false);
+    const colOk = parseCollectionCreate({
+      name: "Shaders",
+      colorId: "coral",
+      customHex: "#46B2F1",
+      icon: "Rocket",
+    });
+    assert.equal(colOk.ok, true);
+    if (colOk.ok) assert.equal(colOk.data.customHex, "#46b2f1");
+
+    const colPatch = parseCollectionPatch({ customHex: null, name: "GLSL" });
+    assert.equal(colPatch.ok, true);
+    assert.equal(parseCollectionPatch({}).ok, false);
+    assert.equal(parseReferencePatch({}).ok, false);
+
+    assert.equal(
+      parseReferenceCreate({ kind: "link", url: "http://127.0.0.1" }).ok,
+      false,
+    );
+    const refOk = parseReferenceCreate({
+      kind: "link",
+      url: "https://60fps.design/apps",
+      title: "60fps",
+      collectionId: "550e8400-e29b-41d4-a716-446655440000",
+    });
+    assert.equal(refOk.ok, true);
+
+    const refPatch = parseReferencePatch({
+      collectionId: "unsorted",
+      why: "Motion, Layout",
+    });
+    assert.equal(refPatch.ok, true);
+    if (refPatch.ok) assert.equal(refPatch.data.collectionId, null);
+
+    assert.equal(parsePreferencesPatch({}).ok, false);
+    assert.equal(parsePreferencesPatch({ avatarPack: "unknown" }).ok, false);
+    assert.equal(
+      parsePreferencesPatch({ soundEnabled: true, avatarPack: "stamps" }).ok,
+      true,
+    );
+  });
+});
+
+describe("database row mappers", () => {
+  it("preserves originalUrl, routes null collection_id to Unsorted, and separates evidence vs AI lenses", () => {
+    const unsortedCol = mapCollectionRow({
+      id: "550e8400-e29b-41d4-a716-446655440001",
+      user_id: "550e8400-e29b-41d4-a716-446655440099",
+      name: "Unsorted",
+      color_id: "stone",
+      custom_hex: null,
+      icon: "Inbox",
+      is_system: true,
+      system_key: "unsorted",
+      sort_order: 0,
+    });
+    assert.equal(unsortedCol.isSystem, true);
+    assert.equal(unsortedCol.systemKey, "unsorted");
+
+    const ref = mapReferenceRow(
+      {
+        id: "550e8400-e29b-41d4-a716-446655440002",
+        user_id: "550e8400-e29b-41d4-a716-446655440099",
+        collection_id: null,
+        source_type: "link",
+        source_url: "https://edited.example.com",
+        original_url: "https://original.example.com",
+        canonical_url: null,
+        title: "Example",
+        description: null,
+        site_name: null,
+        preview_image_url: null,
+        user_note: "Saved note",
+        why: "Layout",
+        source_quote: "Exact quoted text",
+        status: "pending",
+        last_error: null,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+      {
+        unsortedCollectionId: unsortedCol.id,
+        lenses: {
+          reference_id: "550e8400-e29b-41d4-a716-446655440002",
+          brief: "AI brief summary",
+          steal_masterclass: [],
+          receipts: [],
+          angles: [],
+          catch_items: [],
+        },
+      },
+    );
+
+    assert.equal(ref.collectionId, unsortedCol.id);
+    assert.equal(ref.url, "https://edited.example.com");
+    assert.equal(ref.originalUrl, "https://original.example.com");
+    assert.equal(ref.status, "queued");
+    assert.equal(
+      ref.lenses?.find((l) => l.kind === "evidence")?.body,
+      "Exact quoted text",
+    );
+    assert.equal(
+      ref.lenses?.find((l) => l.kind === "ai")?.body,
+      "AI brief summary",
+    );
+
+    assert.deepEqual(mapPreferencesRow(null), {
+      soundEnabled: false,
+      avatarPack: "blots",
+    });
+  });
+});
