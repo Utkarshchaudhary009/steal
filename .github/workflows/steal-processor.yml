@@ -1,6 +1,12 @@
 name: steal-processor
+run-name: steal-processor [${{ inputs.slot || 'primary' }}]
 
 on:
+  schedule:
+    # Rotates the primary runner every ~15 min without requiring a PAT secret.
+    # Each new runner boots alongside the old one, publishes its URL to Supabase,
+    # then cancels the older run.
+    - cron: "*/15 * * * *"
   workflow_dispatch:
     inputs:
       slot:
@@ -13,15 +19,18 @@ on:
         type: boolean
         default: true
       run_minutes:
-        description: How long to keep the tunnel alive before handoff (max 300)
+        description: Minutes before starting the replacement runner (default 15, max 300)
         required: false
-        default: "285"
+        default: "15"
 
 permissions:
   contents: read
+  actions: write
 
+# Per-run concurrency keeps overlapping handoffs possible: a new runner starts
+# beside the old one, saves its tunnel URL to Supabase, then cancels the old run.
 concurrency:
-  group: steal-processor-${{ inputs.slot || 'primary' }}
+  group: steal-processor-run-${{ github.run_id }}
   cancel-in-progress: false
 
 env:
@@ -278,20 +287,22 @@ jobs:
           retention-days: 1
 
       - name: Save active tunnel URL to Supabase processor_runtime
+        id: publish
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           TUNNEL_URL: ${{ steps.tunnel.outputs.tunnel }}
-          RUN_MINUTES: ${{ inputs.run_minutes || '285' }}
+          RUN_MINUTES: ${{ inputs.run_minutes || '15' }}
         run: |
           set -euo pipefail
           if [ -z "${SUPABASE_URL:-}" ] || [ -z "${SUPABASE_SERVICE_ROLE_KEY:-}" ]; then
             echo "::warning::SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY not set; skipping Supabase URL publish (artifact uploaded)."
+            echo "published=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "::add-mask::${SUPABASE_SERVICE_ROLE_KEY}"
           VISION_MODE=$(curl -sf "http://127.0.0.1:${LOCAL_PORT}/health" | python3 -c "import sys,json; print(json.load(sys.stdin).get('vision_fallback','none'))")
-          EXPIRES_AT=$(python3 -c "import datetime,os; m=min(300,max(10,int(os.environ['RUN_MINUTES']))); print((datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(minutes=m+15)).isoformat())")
+          EXPIRES_AT=$(python3 -c "import datetime,os; m=min(300,max(1,int(os.environ['RUN_MINUTES']))); print((datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(minutes=m+15)).isoformat())")
           PAYLOAD=$(VISION_MODE="$VISION_MODE" EXPIRES_AT="$EXPIRES_AT" python3 -c "import json,os; print(json.dumps({'slot':os.environ['PROCESSOR_SLOT'],'tunnel_url':os.environ['TUNNEL_URL'],'vision_fallback':os.environ['VISION_MODE'],'workflow_run_id':os.environ['GITHUB_RUN_ID'],'expires_at':os.environ['EXPIRES_AT']}))")
           BASE="${SUPABASE_URL%/}"
           TMPD=$(mktemp -d)
@@ -305,27 +316,54 @@ jobs:
             -H "Prefer: resolution=merge-duplicates,return=minimal" \
             --data-binary "$PAYLOAD" \
             "${BASE}/rest/v1/processor_runtime?on_conflict=slot"
+          echo "published=true" >> "$GITHUB_OUTPUT"
           echo "Saved active tunnel URL to Supabase slot=${PROCESSOR_SLOT} vision_fallback=${VISION_MODE}"
 
-      - name: Hold tunnel alive and trigger overlapping handoff
+      - name: Cancel older runners for this slot after handoff
+        if: ${{ steps.publish.outputs.published == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.PAT || github.token }}
+        run: |
+          set -euo pipefail
+          # Brief drain grace so any in-flight request to the previous tunnel can finish.
+          sleep 10
+          TARGET_TITLE="steal-processor [${PROCESSOR_SLOT}]"
+          CURRENT_ID="${GITHUB_RUN_ID}"
+          OLD_IDS=""
+          for st in in_progress queued waiting; do
+            FOUND=$(gh api \
+              "repos/${GITHUB_REPOSITORY}/actions/workflows/steal-processor.yml/runs?status=${st}&per_page=50" \
+              --jq ".workflow_runs[] | select(.display_title == \"${TARGET_TITLE}\" and (.id < (${CURRENT_ID} | tonumber))) | .id" || true)
+            OLD_IDS="${OLD_IDS} ${FOUND}"
+          done
+          OLD_IDS=$(echo "${OLD_IDS}" | xargs)
+          if [ -z "${OLD_IDS}" ]; then
+            echo "No older active runs found for ${TARGET_TITLE}."
+            exit 0
+          fi
+          for old_id in ${OLD_IDS}; do
+            echo "Cancelling older run ${old_id} for ${TARGET_TITLE} (replaced by ${CURRENT_ID})"
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/runs/${old_id}/cancel" >/dev/null || true
+          done
+
+      - name: Hold tunnel alive and trigger next overlapping runner
         env:
           GH_TOKEN: ${{ secrets.PAT }}
           ENABLE_LOCAL_VISION: ${{ inputs.enable_local_vision_fallback != false && 'true' || 'false' }}
-          RUN_MINUTES: ${{ inputs.run_minutes || '285' }}
+          RUN_MINUTES: ${{ inputs.run_minutes || '15' }}
         run: |
           set -euo pipefail
-          MINUTES=$(python3 -c "import os; print(min(300,max(10,int(os.environ['RUN_MINUTES']))))")
-          OVERLAP=5
-          if [ -n "${GH_TOKEN:-}" ] && [ "$MINUTES" -gt "$OVERLAP" ]; then
-            sleep "$(((MINUTES - OVERLAP) * 60))"
+          HOLD_MIN=$(python3 -c "import os; print(min(300,max(1,int(os.environ['RUN_MINUTES']))))")
+          GRACE_MIN=10
+          sleep "$((HOLD_MIN * 60))"
+          if [ -n "${GH_TOKEN:-}" ]; then
+            echo "Starting replacement runner for slot=${PROCESSOR_SLOT}..."
             gh workflow run steal-processor.yml \
               -f slot="${PROCESSOR_SLOT}" \
               -f enable_local_vision_fallback="${ENABLE_LOCAL_VISION}" \
-              -f run_minutes="${MINUTES}"
-            sleep "$((OVERLAP * 60))"
+              -f run_minutes="${HOLD_MIN}"
           else
-            if [ -z "${GH_TOKEN:-}" ]; then
-              echo "PAT secret not set; skipping automatic handoff."
-            fi
-            sleep "$((MINUTES * 60))"
+            echo "PAT secret not set; relying on */15 schedule cron for replacement runner."
           fi
+          # Stay live while the replacement boots, publishes its URL to Supabase, and cancels this run.
+          sleep "$((GRACE_MIN * 60))"
