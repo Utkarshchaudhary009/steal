@@ -57,6 +57,8 @@ import { SearchStudio } from "./search-studio";
 import { TACTILE_LIGHT, TACTILE_ROSE, TACTILE_STONE } from "./tactile";
 
 const LOCAL_STORAGE_KEY = "steal.library.v1";
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+const SIGNED_URL_REFRESH_MS = 12 * 60 * 1000;
 
 type PendingFileUpload = {
   tempId: string;
@@ -207,6 +209,11 @@ export function StealApp() {
   const undoTimerRef = useRef<number | null>(null);
   const pendingUndoCommitRef = useRef<(() => void) | null>(null);
   const remotePatchRef = useRef<Map<string, number>>(new Map());
+  const pendingCollectionPromisesRef = useRef<
+    Map<string, Promise<string | null>>
+  >(new Map());
+  const allowLocalPersistRef = useRef(false);
+  const lastRefreshAtRef = useRef(0);
   const timersRef = useRef<Set<number>>(new Set());
   const longPressTimerRef = useRef<number | null>(null);
   const longPressOriginRef = useRef<{ x: number; y: number } | null>(null);
@@ -304,16 +311,20 @@ export function StealApp() {
             setAvatarPack(payload.preferences?.avatarPack ?? "blots");
             const unsorted = payload.collections.find((c) => c.isSystem);
             if (unsorted) setComposerCollectionId(unsorted.id);
+            allowLocalPersistRef.current = false;
+            lastRefreshAtRef.current = Date.now();
             setHydrated(true);
             return;
           }
         }
         loadLocalFallback();
+        allowLocalPersistRef.current = true;
         setHydrated(true);
       })
       .catch(() => {
         if (cancelled) return;
         loadLocalFallback();
+        allowLocalPersistRef.current = true;
         setHydrated(true);
       });
 
@@ -322,9 +333,9 @@ export function StealApp() {
     };
   }, []);
 
-  // Persist local mode changes to localStorage ONLY when Supabase is not configured.
+  // Persist local changes when browsing unauthenticated or in local mode (never writes signed-out Supabase data).
   useEffect(() => {
-    if (!hydrated || dataMode !== "local") return;
+    if (!hydrated || !allowLocalPersistRef.current) return;
     try {
       const snapshot: LocalSnapshot = {
         collections,
@@ -336,7 +347,47 @@ export function StealApp() {
     } catch {
       // Ignore quota errors (e.g. large data URLs).
     }
-  }, [hydrated, dataMode, collections, items, soundOn, avatarPack]);
+  }, [hydrated, collections, items, soundOn, avatarPack]);
+
+  // Refresh short-lived signed Storage URLs for active authenticated sessions.
+  useEffect(() => {
+    if (!isRemoteSynced) return;
+    const refresh = () => {
+      if (document.visibilityState !== "visible") return;
+      if (Date.now() - lastRefreshAtRef.current < 10 * 60 * 1000) return;
+      lastRefreshAtRef.current = Date.now();
+      void fetch("/api/references", { cache: "no-store" })
+        .then((res) =>
+          res.ok ? (res.json() as Promise<{ items?: SavedItem[] }>) : null,
+        )
+        .then((data) => {
+          if (!data?.items) return;
+          const freshById = new Map(data.items.map((it) => [it.id, it]));
+          setItems((prev) =>
+            prev.map((it) => {
+              const fresh = freshById.get(it.id);
+              if (!fresh) return it;
+              return {
+                ...it,
+                attachments: fresh.attachments ?? it.attachments,
+                voiceMemo: fresh.voiceMemo
+                  ? { ...it.voiceMemo, ...fresh.voiceMemo }
+                  : it.voiceMemo,
+              };
+            }),
+          );
+        })
+        .catch(() => {
+          // Next cycle or visibility change will retry.
+        });
+    };
+    const interval = window.setInterval(refresh, SIGNED_URL_REFRESH_MS);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [isRemoteSynced]);
 
   // Subtle living mascot blink loop.
   useEffect(() => {
@@ -829,30 +880,80 @@ export function StealApp() {
       forcedKind,
     );
     if (next.length === 0) return;
-    for (const f of files) pendingUploadsRef.current.set(f.tempId, f.file);
-    setAttachments((prev) => [...prev, ...next]);
+    const validIds = new Set<string>();
+    let rejected = 0;
+    for (const f of files) {
+      if (isRemoteSynced && f.file.size > MAX_UPLOAD_BYTES) {
+        rejected += 1;
+        continue;
+      }
+      validIds.add(f.tempId);
+      pendingUploadsRef.current.set(f.tempId, f.file);
+    }
+    const accepted = next.filter((a) => {
+      if (validIds.has(a.id)) return true;
+      revokeAttachmentUrl(a);
+      return false;
+    });
+    if (rejected > 0) {
+      showToast(
+        `${rejected} file${rejected === 1 ? "" : "s"} exceeded 25 MB limit`,
+        true,
+      );
+    }
+    if (accepted.length === 0) return;
+    setAttachments((prev) => [...prev, ...accepted]);
     playSound(soundOn, "tick");
   };
 
   const handleAddMediaToItem = (itemId: string, fileList: FileList | null) => {
     const { attachments: next, files } = filesToAttachments(fileList);
     if (next.length === 0) return;
+    const validIds = new Set<string>();
+    let rejected = 0;
+    for (const f of files) {
+      if (isRemoteSynced && f.file.size > MAX_UPLOAD_BYTES) {
+        rejected += 1;
+        continue;
+      }
+      validIds.add(f.tempId);
+    }
+    const accepted = next.filter((a) => {
+      if (validIds.has(a.id)) return true;
+      revokeAttachmentUrl(a);
+      return false;
+    });
+    if (rejected > 0) {
+      showToast(
+        `${rejected} file${rejected === 1 ? "" : "s"} exceeded 25 MB limit`,
+        true,
+      );
+    }
+    if (accepted.length === 0) return;
     updateItem(itemId, (it) => ({
       ...it,
-      attachments: [...(it.attachments ?? []), ...next],
+      attachments: [...(it.attachments ?? []), ...accepted],
     }));
     if (isRemoteSynced && isUuid(itemId)) {
-      for (const f of files) {
+      for (const f of files.filter((x) => validIds.has(x.tempId))) {
         const fd = new FormData();
         fd.append("file", f.file);
         void fetch(`/api/references/${itemId}/assets`, {
           method: "POST",
           body: fd,
         })
-          .then((res) => (res.ok ? res.json() : null))
-          .then((data: { attachment?: Attachment } | null) => {
+          .then(async (res) => {
+            if (!res.ok) {
+              const errBody = (await res.json().catch(() => null)) as {
+                error?: string;
+              } | null;
+              throw new Error(errBody?.error || "Upload failed");
+            }
+            return res.json() as Promise<{ attachment?: Attachment }>;
+          })
+          .then((data) => {
             const uploaded = data?.attachment;
-            if (!uploaded) return;
+            if (!uploaded) throw new Error("Upload failed");
             setItems((prev) =>
               prev.map((it) =>
                 it.id !== itemId
@@ -866,7 +967,24 @@ export function StealApp() {
               ),
             );
           })
-          .catch(() => showToast("Upload failed", true));
+          .catch((err) => {
+            setItems((prev) =>
+              prev.map((it) =>
+                it.id !== itemId
+                  ? it
+                  : {
+                      ...it,
+                      attachments: it.attachments?.filter(
+                        (a) => a.id !== f.tempId,
+                      ),
+                    },
+              ),
+            );
+            showToast(
+              err instanceof Error ? err.message : "Upload failed",
+              true,
+            );
+          });
       }
     }
     playSound(soundOn, "save");
@@ -1031,115 +1149,140 @@ export function StealApp() {
     schedule(() => setFlashId((prev) => (prev === tempId ? null : prev)), 950);
 
     if (isRemoteSynced) {
-      void fetch("/api/references", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          kind,
-          collectionId: targetColId,
-          title: derivedTitle,
-          note: cleanNote,
-          url: url ?? undefined,
-        }),
-      })
-        .then(async (res) => {
-          if (!res.ok) {
-            const errBody = (await res.json().catch(() => null)) as {
-              error?: string;
-            } | null;
-            throw new Error(errBody?.error || "Save failed");
+      void (async () => {
+        // If the selected collection was just created and still has a temp ID, wait for its canonical UUID.
+        let resolvedCollectionId = targetColId;
+        const pendingCol =
+          pendingCollectionPromisesRef.current.get(targetColId);
+        if (pendingCol) {
+          const realColId = await pendingCol;
+          if (!realColId) {
+            throw new Error("Collection failed to save — please retry");
           }
-          return res.json() as Promise<{ item: SavedItem }>;
-        })
-        .then(async ({ item: created }) => {
-          setItems((prev) =>
-            prev.map((it) =>
-              it.id === tempId
-                ? {
-                    ...created,
-                    attachments: capturedAttachments.length
-                      ? capturedAttachments
-                      : created.attachments,
-                    voiceMemo: capturedMemo ?? created.voiceMemo,
-                  }
-                : it,
-            ),
-          );
+          resolvedCollectionId = realColId;
+        }
 
-          // Upload attachments to private Storage bucket after canonical reference exists.
-          for (const { att, file } of capturedFiles) {
-            const fd = new FormData();
-            fd.append("file", file);
-            const up = await fetch(`/api/references/${created.id}/assets`, {
-              method: "POST",
-              body: fd,
-            });
-            if (up.ok) {
-              const { attachment } = (await up.json()) as {
-                attachment: Attachment;
-              };
-              setItems((prev) =>
-                prev.map((it) =>
-                  it.id !== created.id
-                    ? it
-                    : {
-                        ...it,
-                        attachments: it.attachments?.map((a) =>
-                          a.id === att.id ? attachment : a,
-                        ),
-                      },
-                ),
-              );
-            }
-          }
-
-          if (capturedAudio && capturedMemo) {
-            const fd = new FormData();
-            fd.append(
-              "file",
-              new File([capturedAudio], "voice-memo.webm", {
-                type: capturedAudio.type || "audio/webm",
-              }),
-            );
-            fd.append("durationSec", String(capturedMemo.durationSec));
-            const audioUp = await fetch(
-              `/api/references/${created.id}/assets`,
-              {
-                method: "POST",
-                body: fd,
-              },
-            );
-            if (audioUp.ok) {
-              const { attachment } = (await audioUp.json()) as {
-                attachment: Attachment & { audioUrl?: string };
-              };
-              setItems((prev) =>
-                prev.map((it) =>
-                  it.id !== created.id || !it.voiceMemo
-                    ? it
-                    : {
-                        ...it,
-                        voiceMemo: {
-                          ...it.voiceMemo,
-                          audioUrl:
-                            attachment.audioUrl ?? it.voiceMemo.audioUrl,
-                          assetId: attachment.id,
-                        },
-                      },
-                ),
-              );
-            } else {
-              showToast("Voice memo upload failed", true);
-            }
-          }
-        })
-        .catch((err) => {
-          setItems((prev) => prev.filter((it) => it.id !== tempId));
-          showToast(
-            err instanceof Error ? err.message : "Could not save item",
-            true,
-          );
+        const res = await fetch("/api/references", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            kind,
+            collectionId: resolvedCollectionId,
+            title: derivedTitle,
+            note: cleanNote,
+            url: url ?? undefined,
+          }),
         });
+        if (!res.ok) {
+          const errBody = (await res.json().catch(() => null)) as {
+            error?: string;
+          } | null;
+          throw new Error(errBody?.error || "Save failed");
+        }
+        const { item: created } = (await res.json()) as { item: SavedItem };
+
+        setItems((prev) =>
+          prev.map((it) =>
+            it.id === tempId
+              ? {
+                  ...created,
+                  attachments: capturedAttachments.length
+                    ? capturedAttachments
+                    : created.attachments,
+                  voiceMemo: capturedMemo ?? created.voiceMemo,
+                }
+              : it,
+          ),
+        );
+
+        // Upload attachments to private Storage bucket after canonical reference exists.
+        const failedUploads: string[] = [];
+        for (const { att, file } of capturedFiles) {
+          const fd = new FormData();
+          fd.append("file", file);
+          const up = await fetch(`/api/references/${created.id}/assets`, {
+            method: "POST",
+            body: fd,
+          });
+          if (up.ok) {
+            const { attachment } = (await up.json()) as {
+              attachment: Attachment;
+            };
+            setItems((prev) =>
+              prev.map((it) =>
+                it.id !== created.id
+                  ? it
+                  : {
+                      ...it,
+                      attachments: it.attachments?.map((a) =>
+                        a.id === att.id ? attachment : a,
+                      ),
+                    },
+              ),
+            );
+          } else {
+            failedUploads.push(att.name);
+            revokeAttachmentUrl(att);
+            setItems((prev) =>
+              prev.map((it) =>
+                it.id !== created.id
+                  ? it
+                  : {
+                      ...it,
+                      attachments: it.attachments?.filter(
+                        (a) => a.id !== att.id,
+                      ),
+                    },
+              ),
+            );
+          }
+        }
+        if (failedUploads.length > 0) {
+          showToast(`Upload failed for ${failedUploads.join(", ")}`, true);
+        }
+
+        if (capturedAudio && capturedMemo) {
+          const fd = new FormData();
+          fd.append(
+            "file",
+            new File([capturedAudio], "voice-memo.webm", {
+              type: capturedAudio.type || "audio/webm",
+            }),
+          );
+          fd.append("durationSec", String(capturedMemo.durationSec));
+          const audioUp = await fetch(`/api/references/${created.id}/assets`, {
+            method: "POST",
+            body: fd,
+          });
+          if (audioUp.ok) {
+            const { attachment } = (await audioUp.json()) as {
+              attachment: Attachment & { audioUrl?: string };
+            };
+            setItems((prev) =>
+              prev.map((it) =>
+                it.id !== created.id || !it.voiceMemo
+                  ? it
+                  : {
+                      ...it,
+                      voiceMemo: {
+                        ...it.voiceMemo,
+                        audioUrl: attachment.audioUrl ?? it.voiceMemo.audioUrl,
+                        assetId: attachment.id,
+                      },
+                    },
+              ),
+            );
+          } else {
+            showToast("Voice memo upload failed", true);
+          }
+        }
+      })().catch((err) => {
+        setItems((prev) => prev.filter((it) => it.id !== tempId));
+        showToast(
+          err instanceof Error ? err.message : "Could not save item",
+          true,
+        );
+      });
     }
   };
 
@@ -1177,7 +1320,7 @@ export function StealApp() {
     showToast(`Created ${name}`);
 
     if (isRemoteSynced) {
-      void fetch("/api/collections", {
+      const colPromise = fetch("/api/collections", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name, colorId, customHex, icon }),
@@ -1191,11 +1334,17 @@ export function StealApp() {
             prev.map((c) => (c.id === tempId ? collection : c)),
           );
           if (selectInComposer) setComposerCollectionId(collection.id);
+          return collection.id;
         })
         .catch(() => {
           setCollections((prev) => prev.filter((c) => c.id !== tempId));
           showToast("Could not create collection", true);
+          return null;
+        })
+        .finally(() => {
+          pendingCollectionPromisesRef.current.delete(tempId);
         });
+      pendingCollectionPromisesRef.current.set(tempId, colPromise);
     }
   };
 
@@ -1449,7 +1598,8 @@ export function StealApp() {
   const handleSignOut = async () => {
     const supabase = createSupabaseBrowserClient();
     if (supabase) await supabase.auth.signOut();
-    // Flush any pending undo timers and wipe private in-memory state immediately.
+    // Disable local persistence and wipe private in-memory state immediately.
+    allowLocalPersistRef.current = false;
     if (undoTimerRef.current) window.clearTimeout(undoTimerRef.current);
     pendingUndoCommitRef.current = null;
     setUndoState(null);
