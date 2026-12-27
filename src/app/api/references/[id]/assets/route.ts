@@ -31,12 +31,24 @@ export async function POST(
   }
 
   // Verify ownership before writing to Storage.
-  const { data: refRow } = await auth.supabase
-    .from("references")
-    .select("id")
-    .eq("id", id)
-    .eq("user_id", auth.user.id)
-    .maybeSingle();
+  let refRow: { id: string } | null = null;
+  try {
+    const { data, error: ownErr } = await auth.supabase
+      .from("references")
+      .select("id")
+      .eq("id", id)
+      .eq("user_id", auth.user.id)
+      .maybeSingle();
+    if (ownErr) {
+      return NextResponse.json({ error: ownErr.message }, { status: 500 });
+    }
+    refRow = data as { id: string } | null;
+  } catch {
+    return NextResponse.json(
+      { error: "Database unavailable" },
+      { status: 503 },
+    );
+  }
 
   if (!refRow) {
     return NextResponse.json({ error: "Reference not found" }, { status: 404 });

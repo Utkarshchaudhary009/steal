@@ -30,7 +30,7 @@ export async function GET() {
   let user = null;
   try {
     const res = await supabase.auth.getUser();
-    user = res.data.user;
+    user = res.error ? null : res.data.user;
   } catch {
     return NextResponse.json(
       { error: "Authentication service unavailable" },

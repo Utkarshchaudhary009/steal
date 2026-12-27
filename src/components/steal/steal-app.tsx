@@ -1040,7 +1040,11 @@ export function StealApp() {
             void fetch(
               `/api/references/${itemId}/assets?assetId=${encodeURIComponent(att.id)}`,
               { method: "DELETE" },
-            );
+            )
+              .then((res) => {
+                if (!res.ok) showToast("Failed to delete attachment", true);
+              })
+              .catch(() => showToast("Failed to delete attachment", true));
           }
         : undefined,
     );
@@ -1365,7 +1369,11 @@ export function StealApp() {
       collections,
       isRemoteSynced && isUuid(col.id)
         ? () => {
-            void fetch(`/api/collections/${col.id}`, { method: "DELETE" });
+            void fetch(`/api/collections/${col.id}`, { method: "DELETE" })
+              .then((res) => {
+                if (!res.ok) showToast("Failed to delete collection", true);
+              })
+              .catch(() => showToast("Failed to delete collection", true));
           }
         : undefined,
     );
@@ -1429,7 +1437,11 @@ export function StealApp() {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ action: "delete", ids: chunk }),
-              });
+              })
+                .then((res) => {
+                  if (!res.ok) showToast("Failed to delete items", true);
+                })
+                .catch(() => showToast("Failed to delete items", true));
             }
           }
         : undefined,
@@ -1449,7 +1461,11 @@ export function StealApp() {
       collections,
       isRemoteSynced && isUuid(item.id)
         ? () => {
-            void fetch(`/api/references/${item.id}`, { method: "DELETE" });
+            void fetch(`/api/references/${item.id}`, { method: "DELETE" })
+              .then((res) => {
+                if (!res.ok) showToast("Failed to delete item", true);
+              })
+              .catch(() => showToast("Failed to delete item", true));
           }
         : undefined,
     );
@@ -1470,11 +1486,18 @@ export function StealApp() {
       collections,
       isRemoteSynced && deleteIds.length > 0
         ? () => {
-            void fetch("/api/references/batch", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ action: "delete", ids: deleteIds }),
-            });
+            for (let i = 0; i < deleteIds.length; i += 100) {
+              const chunk = deleteIds.slice(i, i + 100);
+              void fetch("/api/references/batch", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ action: "delete", ids: chunk }),
+              })
+                .then((res) => {
+                  if (!res.ok) showToast("Failed to delete items", true);
+                })
+                .catch(() => showToast("Failed to delete items", true));
+            }
           }
         : undefined,
     );
