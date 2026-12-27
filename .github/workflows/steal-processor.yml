@@ -351,12 +351,14 @@ jobs:
           GH_TOKEN: ${{ secrets.PAT || github.token }}
           ENABLE_LOCAL_VISION: ${{ (github.event_name == 'schedule' || inputs.enable_local_vision_fallback) && 'true' || 'false' }}
           RUN_MINUTES: ${{ inputs.run_minutes || '30' }}
+          TUNNEL_URL: ${{ steps.tunnel.outputs.tunnel }}
         run: |
           set -euo pipefail
           HOLD_MIN=$(python3 -c "import os; print(min(300,max(1,int(os.environ['RUN_MINUTES']))))")
           GRACE_MIN=25
           # Refresh heartbeat in 5-min ticks so the tunnel stays verified until handoff.
           ELAPSED=0
+          PUB_FAILS=0
           while [ "$ELAPSED" -lt "$((HOLD_MIN * 60))" ]; do
             STEP=$((HOLD_MIN * 60 - ELAPSED))
             if [ "$STEP" -gt 300 ]; then STEP=300; fi
@@ -365,6 +367,16 @@ jobs:
             if ! curl -sf "http://127.0.0.1:${LOCAL_PORT}/health" >/dev/null; then
               echo "::warning::Local steal-processor bridge stopped responding; triggering replacement early."
               break
+            fi
+            if [ -n "${TUNNEL_URL:-}" ] && ! curl -sf --max-time 10 "${TUNNEL_URL}/health" >/dev/null; then
+              PUB_FAILS=$((PUB_FAILS + 1))
+              echo "::warning::Public tunnel health check failed (${PUB_FAILS}/2)."
+              if [ "$PUB_FAILS" -ge 2 ]; then
+                echo "::warning::Public tunnel stayed unreachable; triggering replacement early."
+                break
+              fi
+            else
+              PUB_FAILS=0
             fi
           done
           echo "Starting replacement runner for slot=${PROCESSOR_SLOT}..."
