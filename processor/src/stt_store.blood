@@ -1,0 +1,245 @@
+namespace steal_processor.stt_store
+
+// Mirrors T3 Code's apps/server/src/speech/SpeechModelStore.ts in Blood:
+// safe cache path resolution, fast byte-size check, native SHA-256 verification
+// via std.crypto.Sha256 (zero external sha256sum), and atomic .part downloads.
+
+pub const MAX_MODEL_BYTES: u64 = 4000000000u64
+
+@derive(Copy)
+pub enum StoreError {
+    NoCacheDir,
+    UnsafeFilename,
+    MissingFile,
+    SizeMismatch,
+    DigestMismatch,
+    IoFailed,
+    DownloadFailed,
+}
+
+pub fn error_code(err: StoreError) -> str {
+    match err {
+        .NoCacheDir => "stt_no_cache_dir",
+        .UnsafeFilename => "stt_unsafe_filename",
+        .MissingFile => "stt_model_missing",
+        .SizeMismatch => "stt_size_mismatch",
+        .DigestMismatch => "stt_digest_mismatch",
+        .IoFailed => "stt_io_failed",
+        .DownloadFailed => "stt_download_failed",
+    }
+}
+
+pub fn safe_filename(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > 200u64 { return false }
+    if name == "." || name == ".." { return false }
+    for i in 0..name.len() {
+        let b: u8 = name.byte(i)
+        if b == 47u8 || b == 92u8 || b < 0x20u8 || b == 0x7fu8 { return false }
+    }
+    true
+}
+
+pub fn safe_dir(dir: str) -> bool {
+    if dir.len() == 0u64 || dir.len() > 1024u64 { return false }
+    if dir.byte(0u64) == 45u8 { return false }
+    for i in 0..dir.len() {
+        let b: u8 = dir.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return false }
+    }
+    true
+}
+
+pub fn resolve_model_dir() -> Result<str, StoreError> needs { std.sys.Env } {
+    match std.sys.Env.var("STEAL_STT_MODEL_DIR") {
+        .Some(dir) => {
+            let trimmed: str = dir.trim().clone()
+            if trimmed.len() > 0u64 {
+                return if safe_dir(trimmed) { .Ok(trimmed) } else { .Err(.UnsafeFilename) }
+            }
+        },
+        .None => (),
+    }
+    match std.sys.Env.var("XDG_CACHE_HOME") {
+        .Some(xdg) => {
+            let trimmed: str = xdg.trim().clone()
+            if trimmed.len() > 0u64 {
+                let candidate: str = "${trimmed}/steal/stt"
+                return if safe_dir(candidate) { .Ok(candidate) } else { .Err(.UnsafeFilename) }
+            }
+        },
+        .None => (),
+    }
+    match std.sys.Env.var("HOME") {
+        .Some(home) => {
+            let trimmed: str = home.trim().clone()
+            if trimmed.len() > 0u64 {
+                let candidate: str = "${trimmed}/.cache/steal/stt"
+                return if safe_dir(candidate) { .Ok(candidate) } else { .Err(.UnsafeFilename) }
+            }
+        },
+        .None => (),
+    }
+    .Err(.NoCacheDir)
+}
+
+pub fn model_path(dir: str, spec: steal_processor.stt_catalog.SttModelSpec) -> Result<str, StoreError> {
+    if !safe_dir(dir) || !safe_filename(spec.filename) { return .Err(.UnsafeFilename) }
+    .Ok("${dir}/${spec.filename}")
+}
+
+pub fn sha256_bytes_hex(data: std.bytes.Bytes) -> str {
+    let hasher: std.crypto.Sha256 = std.crypto.Sha256.new()
+    std.crypto.Sha256.update(mut hasher, data.view_of())
+    let digest: [u8; 32] = std.crypto.Sha256.finish(mut hasher)
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    for i in 0..32u64 {
+        raw.push_byte(digest[i])
+    }
+    std.enc.hex_str(raw.view_of())
+}
+
+pub fn verify_model_file(path: str, spec: steal_processor.stt_catalog.SttModelSpec) -> Result<str, StoreError> needs { std.sys.Fs } {
+    if !safe_filename(spec.filename) { return .Err(.UnsafeFilename) }
+    // Check file size via lstat before reading into RAM to avoid OOM on corrupt/oversized files.
+    let stat = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err(.MissingFile),
+    }
+    if spec.size_bytes > 0u64 && stat.len != spec.size_bytes {
+        return .Err(.SizeMismatch)
+    }
+    let read_cap: u64 = if spec.size_bytes > 0u64 { spec.size_bytes } else { MAX_MODEL_BYTES }
+    let bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(path, read_cap)?
+    } catch {
+        std.sys.IoError { .. } => return .Err(.IoFailed),
+    }
+    if spec.size_bytes > 0u64 && bytes.len() != spec.size_bytes {
+        return .Err(.SizeMismatch)
+    }
+    let digest: str = sha256_bytes_hex(bytes)
+    if spec.sha256.len() > 0u64 && digest != spec.sha256 {
+        return .Err(.DigestMismatch)
+    }
+    .Ok(digest)
+}
+
+pub fn is_model_ready(dir: str, spec: steal_processor.stt_catalog.SttModelSpec) -> bool needs { std.sys.Fs } {
+    let path: str = match model_path(dir, spec) {
+        .Ok(p) => p,
+        .Err(_) => return false,
+    }
+    try {
+        let stat = std.sys.Fs.lstat(path)?
+        if spec.size_bytes == 0u64 {
+            stat.len > 0u64
+        } else {
+            stat.len == spec.size_bytes
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn remove_file_quiet(path: str) needs { std.sys.Process } {
+    let rm_cmd: std.sys.Command = std.sys.command("rm")
+    std.sys.arg(mut rm_cmd, "-f")
+    std.sys.arg(mut rm_cmd, "--")
+    std.sys.arg(mut rm_cmd, path)
+    let _ok: bool = try {
+        let out: std.sys.Output = std.sys.Process.run_status(rm_cmd)?
+        out.status is .Code { code: 0u8 }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn download_model(dir: str, spec: steal_processor.stt_catalog.SttModelSpec) -> Result<str, StoreError> needs { std.sys.Fs, std.sys.Process } {
+    let dest: str = model_path(dir, spec)?
+    let pid: u64 = std.sys.Process.pid().to_u64()
+    let part: str = "${dest}.part.${pid}"
+    let url: str = steal_processor.stt_catalog.download_url(spec)
+    let mk: std.sys.Command = std.sys.command("mkdir")
+    std.sys.arg(mut mk, "-p")
+    std.sys.arg(mut mk, "--")
+    std.sys.arg(mut mk, dir)
+    let mk_out: std.sys.Output = try {
+        std.sys.Process.run_status(mk)?
+    } catch {
+        std.sys.IoError { .. } => return .Err(.IoFailed),
+    }
+    if !(mk_out.status is .Code { code: 0u8 }) {
+        return .Err(.IoFailed)
+    }
+    // Atomic download via curl into a PID-scoped .part file with HTTPS-only redirects,
+    // bounded timeout/size, then native Blood SHA-256 + size check before atomic rename.
+    let cmd: std.sys.Command = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-fsSL")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "600")
+    std.sys.arg(mut cmd, "--proto")
+    std.sys.arg(mut cmd, "=https")
+    std.sys.arg(mut cmd, "--proto-redir")
+    std.sys.arg(mut cmd, "=https")
+    if spec.size_bytes > 0u64 {
+        std.sys.arg(mut cmd, "--max-filesize")
+        std.sys.arg(mut cmd, "${spec.size_bytes + 1u64}")
+    }
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, part)
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, url)
+    let out: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            remove_file_quiet(part)
+            return .Err(.DownloadFailed)
+        },
+    }
+    if !(out.status is .Code { code: 0u8 }) {
+        remove_file_quiet(part)
+        return .Err(.DownloadFailed)
+    }
+    let digest: str = match verify_model_file(part, spec) {
+        .Ok(d) => d,
+        .Err(err) => {
+            remove_file_quiet(part)
+            return .Err(err)
+        },
+    }
+    let mv_cmd: std.sys.Command = std.sys.command("mv")
+    std.sys.arg(mut mv_cmd, "-f")
+    std.sys.arg(mut mv_cmd, "--")
+    std.sys.arg(mut mv_cmd, part)
+    std.sys.arg(mut mv_cmd, dest)
+    let mv_out: std.sys.Output = try {
+        std.sys.Process.run_status(mv_cmd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            remove_file_quiet(part)
+            return .Err(.IoFailed)
+        },
+    }
+    if !(mv_out.status is .Code { code: 0u8 }) {
+        remove_file_quiet(part)
+        return .Err(.IoFailed)
+    }
+    .Ok(digest)
+}
+
+test "safe_filename rejects traversal and separators" {
+    assert safe_filename("silero-vad-v6.2-F32.gguf")
+    assert !safe_filename("")
+    assert !safe_filename("..")
+    assert !safe_filename("../bad.gguf")
+    assert !safe_filename("a/b.gguf")
+    assert !safe_filename("bad\n.gguf")
+}
+
+test "sha256_bytes_hex matches standard vector for abc" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("abc")
+    assert sha256_bytes_hex(b) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}

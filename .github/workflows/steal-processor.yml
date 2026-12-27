@@ -1,0 +1,331 @@
+name: steal-processor
+
+on:
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: Supabase processor_runtime slot name
+        required: false
+        default: primary
+      enable_local_vision_fallback:
+        description: Run local SmolVLM-500M-Instruct-GGUF via llama-server (no token or credits)
+        required: false
+        type: boolean
+        default: true
+      run_minutes:
+        description: How long to keep the tunnel alive before handoff (max 300)
+        required: false
+        default: "285"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: steal-processor-${{ inputs.slot || 'primary' }}
+  cancel-in-progress: false
+
+env:
+  BLOOD_VERSION: v0.0.24
+  BLOOD_BROWSER_VERSION: v0.1.3
+  OPENCODE_VERSION: 1.19.6
+  LLAMA_CPP_TAG: b13728
+  SMOLVLM_REPO: ggml-org/SmolVLM-500M-Instruct-GGUF
+  SMOLVLM_REV: 72e986006ef53e37cdd3f6d4241c90b0f01df376
+  SMOLVLM_MODEL: SmolVLM-500M-Instruct-Q8_0.gguf
+  SMOLVLM_MMPROJ: mmproj-SmolVLM-500M-Instruct-Q8_0.gguf
+  LOCAL_PORT: "8787"
+  OPENCODE_PORT: "4096"
+  LLAMA_PORT: "8081"
+  PROCESSOR_SLOT: ${{ inputs.slot || 'primary' }}
+  STEAL_STT_MODEL_DIR: ${{ runner.temp }}/steal-stt-models
+
+jobs:
+  processor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Validate slot input
+        run: |
+          set -euo pipefail
+          if ! [[ "$PROCESSOR_SLOT" =~ ^[a-zA-Z0-9_-]{1,64}$ ]]; then
+            echo "Invalid slot name (allowed: a-z A-Z 0-9 _ - , max 64 chars)"
+            exit 1
+          fi
+
+      - name: Install ffmpeg and cloudflared
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          curl -fsSL -o /tmp/cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
+          sudo dpkg -i /tmp/cloudflared.deb
+          rm -f /tmp/cloudflared.deb
+          cloudflared --version
+
+      - name: Install Blood toolchain (${{ env.BLOOD_VERSION }})
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.blood/toolchains/${BLOOD_VERSION}" "$HOME/.blood/bin"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}/blood-${BLOOD_VERSION#v}-linux-x86_64.tar.gz" \
+            | tar -xz -C "$HOME/.blood/toolchains/${BLOOD_VERSION}" --strip-components=1
+          ln -sfn "$HOME/.blood/toolchains/${BLOOD_VERSION}/blood" "$HOME/.blood/bin/blood"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Install blood-browser (${{ env.BLOOD_BROWSER_VERSION }}) and agent-browser
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/context-dot-dev/blood-browser/releases/download/${BLOOD_BROWSER_VERSION}/blood-browser-linux-x64.gz" \
+            | gunzip > "$HOME/.blood/bin/blood-browser"
+          chmod +x "$HOME/.blood/bin/blood-browser"
+          npm install --global agent-browser opencode-ai@"${OPENCODE_VERSION}"
+          echo "$(npm prefix --global)/bin" >> "$GITHUB_PATH"
+          opencode --version
+
+      - name: Build and verify steal-processor
+        run: |
+          set -euo pipefail
+          cd processor
+          blood check
+          blood lint
+          blood test
+          blood build -o /tmp/steal-processor
+          /tmp/steal-processor capabilities
+
+      - name: Cache and verify Silero VAD model
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/steal-stt-models
+          key: steal-stt-silero-v6.2
+
+      - name: Ensure Silero VAD model is downloaded and SHA-256 verified
+        run: |
+          set -euo pipefail
+          /tmp/steal-processor stt-verify silero-vad-v6.2 >/dev/null 2>&1 \
+            || /tmp/steal-processor stt-download silero-vad-v6.2
+
+      - name: Cache SmolVLM-500M-Instruct-GGUF (local no-token vision fallback)
+        if: ${{ inputs.enable_local_vision_fallback != false }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/steal-vision-models
+          key: smolvlm-500m-${{ env.SMOLVLM_REV }}
+
+      - name: Start local llama-server SmolVLM fallback
+        if: ${{ inputs.enable_local_vision_fallback != false }}
+        run: |
+          set -euo pipefail
+          VDIR="${RUNNER_TEMP}/steal-vision-models"
+          mkdir -p "$VDIR" /tmp/llama-bin
+          if [ ! -f "$VDIR/$SMOLVLM_MODEL" ]; then
+            curl -fsSL --proto '=https' --proto-redir '=https' \
+              -o "$VDIR/$SMOLVLM_MODEL" \
+              "https://huggingface.co/${SMOLVLM_REPO}/resolve/${SMOLVLM_REV}/${SMOLVLM_MODEL}"
+          fi
+          if [ ! -f "$VDIR/$SMOLVLM_MMPROJ" ]; then
+            curl -fsSL --proto '=https' --proto-redir '=https' \
+              -o "$VDIR/$SMOLVLM_MMPROJ" \
+              "https://huggingface.co/${SMOLVLM_REPO}/resolve/${SMOLVLM_REV}/${SMOLVLM_MMPROJ}"
+          fi
+          curl -fsSL "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_CPP_TAG}/llama-${LLAMA_CPP_TAG}-bin-ubuntu-x64.tar.gz" \
+            | tar -xz -C /tmp/llama-bin --strip-components=1
+          LD_LIBRARY_PATH=/tmp/llama-bin nohup /tmp/llama-bin/llama-server \
+            --host 127.0.0.1 \
+            --port "$LLAMA_PORT" \
+            -m "$VDIR/$SMOLVLM_MODEL" \
+            --mmproj "$VDIR/$SMOLVLM_MMPROJ" \
+            -c 2048 \
+            > /tmp/llama-server.log 2>&1 &
+          for i in $(seq 1 60); do
+            if curl -sf "http://127.0.0.1:${LLAMA_PORT}/health" >/dev/null; then
+              echo "llama-server SmolVLM fallback ready"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "llama-server failed to start"
+          tail -n 50 /tmp/llama-server.log || true
+          exit 1
+
+      - name: Start locked-down local OpenCode server
+        env:
+          OPENCODE_CONFIG: /tmp/opencode-steal.json
+        run: |
+          set -euo pipefail
+          cat > "$OPENCODE_CONFIG" <<'EOF'
+          {
+            "$schema": "https://opencode.ai/config.json",
+            "model": "opencode/deepseek-v4.1-flash-free",
+            "permission": {
+              "*": "deny",
+              "bash": "deny",
+              "edit": "deny",
+              "read": "deny",
+              "glob": "deny",
+              "grep": "deny",
+              "list": "deny",
+              "lsp": "deny",
+              "external_directory": "deny",
+              "webfetch": "deny",
+              "websearch": "deny",
+              "task": "deny",
+              "skill": "deny",
+              "apply_patch": "deny",
+              "todowrite": "deny",
+              "question": "deny",
+              "doom_loop": "deny"
+            }
+          }
+          EOF
+          mkdir -p /tmp/opencode-steal
+          (cd /tmp/opencode-steal && nohup opencode serve \
+            --hostname 127.0.0.1 --port "$OPENCODE_PORT" \
+            > /tmp/opencode-serve.log 2>&1 &)
+          for i in $(seq 1 60); do
+            if curl -sf "http://127.0.0.1:${OPENCODE_PORT}/config" >/dev/null; then
+              echo "OpenCode server ready"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "OpenCode server failed to start"
+          tail -n 50 /tmp/opencode-serve.log || true
+          exit 1
+
+      - name: Start authed steal-processor HTTP bridge
+        env:
+          PROCESSOR_SHARED_SECRET: ${{ secrets.PROCESSOR_SHARED_SECRET }}
+          OPENCODE_URL: http://127.0.0.1:${{ env.OPENCODE_PORT }}
+          OPENCODE_MODEL: opencode/deepseek-v4.1-flash-free
+          OPENCODE_VISION_MODEL: opencode/deepseek-v4.1-flash-free
+          VISION_FALLBACK_URL: ${{ inputs.enable_local_vision_fallback != false && format('http://127.0.0.1:{0}/v1/chat/completions', env.LLAMA_PORT) || '' }}
+          VISION_FALLBACK_MODEL: SmolVLM-500M-Instruct-Q8_0
+          STEAL_STT_URL: ${{ secrets.STEAL_STT_URL }}
+          STEAL_STT_API_KEY: ${{ secrets.STEAL_STT_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PROCESSOR_SHARED_SECRET:-}" ]; then
+            echo "::warning::PROCESSOR_SHARED_SECRET secret is missing; refusing to expose an unauthenticated tunnel."
+            exit 1
+          fi
+          echo "::add-mask::${PROCESSOR_SHARED_SECRET}"
+          nohup python3 processor/worker_server.py > /tmp/steal-worker.log 2>&1 &
+          for i in $(seq 1 30); do
+            if curl -sf "http://127.0.0.1:${LOCAL_PORT}/health" >/dev/null; then
+              echo "steal-processor bridge ready"
+              curl -sf "http://127.0.0.1:${LOCAL_PORT}/health"; echo ""
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "steal-processor bridge failed to start"
+          tail -n 50 /tmp/steal-worker.log || true
+          exit 1
+
+      - name: Start Cloudflare quick tunnel
+        id: tunnel
+        run: |
+          set -euo pipefail
+          TUNNEL_URL=""
+          for attempt in $(seq 1 6); do
+            : > /tmp/cloudflared.log
+            nohup cloudflared tunnel --url "http://127.0.0.1:${LOCAL_PORT}" --no-autoupdate > /tmp/cloudflared.log 2>&1 &
+            CF_PID=$!
+            for i in $(seq 1 45); do
+              TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n 1 || true)
+              if [ -n "$TUNNEL_URL" ]; then break; fi
+              if grep -q 'status 429' /tmp/cloudflared.log 2>/dev/null; then break; fi
+              sleep 2
+            done
+            if [ -n "$TUNNEL_URL" ]; then break; fi
+            kill "$CF_PID" 2>/dev/null || true
+            wait "$CF_PID" 2>/dev/null || true
+            sleep $((attempt * 20))
+          done
+          if [ -z "$TUNNEL_URL" ]; then
+            echo "Failed to allocate Cloudflare quick tunnel"
+            tail -n 50 /tmp/cloudflared.log || true
+            exit 1
+          fi
+          echo "tunnel=$TUNNEL_URL" >> "$GITHUB_OUTPUT"
+          printf '%s' "$TUNNEL_URL" > "$GITHUB_WORKSPACE/tunnel-url.txt"
+          HEALTHY=0
+          for i in $(seq 1 20); do
+            if curl -sf "$TUNNEL_URL/health" >/dev/null; then
+              echo "tunnel health verified"
+              HEALTHY=1
+              break
+            fi
+            sleep 5
+          done
+          if [ "$HEALTHY" -ne 1 ]; then
+            echo "Tunnel never passed /health verification; aborting before publishing URL."
+            exit 1
+          fi
+
+      - name: Upload tunnel URL artifact (fallback)
+        uses: actions/upload-artifact@v4
+        with:
+          name: steal-processor-url-${{ env.PROCESSOR_SLOT }}
+          path: tunnel-url.txt
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Save active tunnel URL to Supabase processor_runtime
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          TUNNEL_URL: ${{ steps.tunnel.outputs.tunnel }}
+          RUN_MINUTES: ${{ inputs.run_minutes || '285' }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SUPABASE_URL:-}" ] || [ -z "${SUPABASE_SERVICE_ROLE_KEY:-}" ]; then
+            echo "::warning::SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY not set; skipping Supabase URL publish (artifact uploaded)."
+            exit 0
+          fi
+          echo "::add-mask::${SUPABASE_SERVICE_ROLE_KEY}"
+          VISION_MODE=$(curl -sf "http://127.0.0.1:${LOCAL_PORT}/health" | python3 -c "import sys,json; print(json.load(sys.stdin).get('vision_fallback','none'))")
+          EXPIRES_AT=$(python3 -c "import datetime,os; m=min(300,max(10,int(os.environ['RUN_MINUTES']))); print((datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(minutes=m+15)).isoformat())")
+          PAYLOAD=$(VISION_MODE="$VISION_MODE" EXPIRES_AT="$EXPIRES_AT" python3 -c "import json,os; print(json.dumps({'slot':os.environ['PROCESSOR_SLOT'],'tunnel_url':os.environ['TUNNEL_URL'],'vision_fallback':os.environ['VISION_MODE'],'workflow_run_id':os.environ['GITHUB_RUN_ID'],'expires_at':os.environ['EXPIRES_AT']}))")
+          BASE="${SUPABASE_URL%/}"
+          TMPD=$(mktemp -d)
+          trap 'rm -rf -- "$TMPD"' EXIT
+          chmod 700 "$TMPD"
+          SUPABASE_SERVICE_ROLE_KEY="$SUPABASE_SERVICE_ROLE_KEY" python3 -c 'import os,sys; k="".join(ch for ch in os.environ["SUPABASE_SERVICE_ROLE_KEY"] if ord(ch)>=32 and ord(ch)!=127).replace("\\","\\\\").replace("\"","\\\""); sys.stdout.write(f"header = \"apikey: {k}\"\nheader = \"Authorization: Bearer {k}\"\n")' > "$TMPD/curl.cfg"
+          chmod 600 "$TMPD/curl.cfg"
+          curl -fsS --max-redirs 0 -X POST \
+            --config "$TMPD/curl.cfg" \
+            -H "Content-Type: application/json" \
+            -H "Prefer: resolution=merge-duplicates,return=minimal" \
+            --data-binary "$PAYLOAD" \
+            "${BASE}/rest/v1/processor_runtime?on_conflict=slot"
+          echo "Saved active tunnel URL to Supabase slot=${PROCESSOR_SLOT} vision_fallback=${VISION_MODE}"
+
+      - name: Hold tunnel alive and trigger overlapping handoff
+        env:
+          GH_TOKEN: ${{ secrets.PAT }}
+          ENABLE_LOCAL_VISION: ${{ inputs.enable_local_vision_fallback != false && 'true' || 'false' }}
+          RUN_MINUTES: ${{ inputs.run_minutes || '285' }}
+        run: |
+          set -euo pipefail
+          MINUTES=$(python3 -c "import os; print(min(300,max(10,int(os.environ['RUN_MINUTES']))))")
+          OVERLAP=5
+          if [ -n "${GH_TOKEN:-}" ] && [ "$MINUTES" -gt "$OVERLAP" ]; then
+            sleep "$(((MINUTES - OVERLAP) * 60))"
+            gh workflow run steal-processor.yml \
+              -f slot="${PROCESSOR_SLOT}" \
+              -f enable_local_vision_fallback="${ENABLE_LOCAL_VISION}" \
+              -f run_minutes="${MINUTES}"
+            sleep "$((OVERLAP * 60))"
+          else
+            if [ -z "${GH_TOKEN:-}" ]; then
+              echo "PAT secret not set; skipping automatic handoff."
+            fi
+            sleep "$((MINUTES * 60))"
+          fi

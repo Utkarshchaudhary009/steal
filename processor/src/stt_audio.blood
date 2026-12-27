@@ -1,0 +1,411 @@
+namespace steal_processor.stt_audio
+
+// Mirrors T3 Code's apps/server/src/speech/audio.ts and SpeechService.decodeSpeechPcm
+// in pure Blood: 16 kHz mono PCM validation, Silero-compatible hysteresis VAD filtering,
+// pause-boundary chunking, and recursive bisection planning for oversized chunks.
+
+pub const SAMPLE_RATE: u64 = 16000u64
+pub const FRAME_SAMPLES: u64 = 512u64
+
+pub const PREFILL_FRAMES: u64 = 15u64   // ceil(450ms * 16000 / 1000 / 512)
+pub const ONSET_FRAMES: u64 = 2u64      // ceil(60ms * 16000 / 1000 / 512)
+pub const TAIL_FRAMES_OFFLINE: u64 = 15u64 // ceil(450ms * 16000 / 1000 / 512)
+pub const MIN_SPEECH_SAMPLES: u64 = 4000u64   // 250ms
+pub const MIN_SILENCE_SAMPLES: u64 = 1600u64  // 100ms
+pub const MIN_CHUNK_SAMPLES: u64 = 80000u64   // 5s
+pub const TARGET_CHUNK_SAMPLES: u64 = 480000u64 // 30s
+pub const MAX_CHUNK_SAMPLES: u64 = 640000u64    // 40s
+
+@derive(Copy)
+pub struct AudioChunkPlan {
+    pub start_sample: u64
+    pub end_sample: u64
+}
+
+@derive(Copy, std.Eq)
+pub enum AudioError {
+    InvalidLength,
+    InvalidHeader,
+    UnsupportedFormat,
+    InvalidSample,
+    UnsafePath,
+}
+
+pub fn error_code(err: AudioError) -> str {
+    match err {
+        .InvalidLength => "audio_invalid_length",
+        .InvalidHeader => "audio_invalid_wav_header",
+        .UnsupportedFormat => "audio_unsupported_format",
+        .InvalidSample => "audio_invalid_pcm_sample",
+        .UnsafePath => "audio_unsafe_path",
+    }
+}
+
+pub fn sample_to_ms(sample: u64) -> i64 {
+    ((sample * 1000u64) / SAMPLE_RATE).to_i64()
+}
+
+pub fn validate_pcm16_len(byte_len: u64) -> Result<u64, AudioError> {
+    if byte_len == 0u64 || (byte_len % 2u64) != 0u64 {
+        return .Err(.InvalidLength)
+    }
+    .Ok(byte_len / 2u64)
+}
+
+pub fn validate_f32_len(byte_len: u64) -> Result<u64, AudioError> {
+    if byte_len == 0u64 || (byte_len % 4u64) != 0u64 {
+        return .Err(.InvalidLength)
+    }
+    .Ok(byte_len / 4u64)
+}
+
+pub fn validate_media_path(raw: str) -> Result<str, AudioError> {
+    let p: str = raw.trim().clone()
+    if p.len() == 0u64 || p.len() > 1024u64 { return .Err(.UnsafePath) }
+    if p.byte(0u64) == 45u8 { return .Err(.UnsafePath) }
+    // Block ffmpeg protocol prefixes (http://, concat:, subfile:, etc.) and curl -F delimiters (;).
+    for i in 0..p.len() {
+        let b: u8 = p.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 || b == 58u8 || b == 59u8 { return .Err(.UnsafePath) }
+    }
+    .Ok(p)
+}
+
+// Compute frame keep-mask using T3 Code's capture filter hysteresis (prob > 0.3,
+// onset 2 frames / 60ms, prefill 15 frames / 450ms, hangover tail 15 frames / 450ms).
+pub fn vad_keep_mask(probs: Vec<f64>) -> Vec<bool> {
+    let keep: Vec<bool> = Vec.new()
+    for _i in 0..probs.len() {
+        keep.push(false)
+    }
+    let in_speech: bool = false
+    let onset_count: u64 = 0u64
+    let hangover: u64 = 0u64
+    let i: u64 = 0u64
+    while i < probs.len() {
+        let voiced: bool = probs[i] > 0.3
+        if !in_speech && voiced {
+            onset_count += 1u64
+            if onset_count >= ONSET_FRAMES {
+                in_speech = true
+                hangover = TAIL_FRAMES_OFFLINE
+                onset_count = 0u64
+                let start: u64 = if i > PREFILL_FRAMES { i - PREFILL_FRAMES } else { 0u64 }
+                let j: u64 = start
+                while j <= i {
+                    keep[j] = true
+                    j += 1u64
+                }
+            }
+        } else if in_speech && voiced {
+            hangover = TAIL_FRAMES_OFFLINE
+            keep[i] = true
+        } else if in_speech && hangover > 0u64 {
+            hangover -= 1u64
+            keep[i] = true
+            if hangover == 0u64 {
+                in_speech = false
+            }
+        } else {
+            onset_count = 0u64
+        }
+        i += 1u64
+    }
+    keep
+}
+
+// Split a recording into bounded [start_sample, end_sample) chunks on pause midpoints.
+// Uses T3 Code's separate pause hysteresis: >= 0.5 starts speech, < 0.35 starts silence.
+pub fn plan_chunks(probs: Vec<f64>, total_samples: u64) -> Vec<AudioChunkPlan> {
+    let plans: Vec<AudioChunkPlan> = Vec.new()
+    if total_samples == 0u64 { return plans }
+    let pauses: Vec<u64> = Vec.new()
+    let has_speech: bool = false
+    let speech_start: u64 = 0u64
+    let has_silence: bool = false
+    let silence_start: u64 = 0u64
+    let last_end: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < probs.len() {
+        let at: u64 = i * FRAME_SAMPLES
+        let p: f64 = probs[i]
+        if p >= 0.5 {
+            has_silence = false
+            if !has_speech {
+                has_speech = true
+                speech_start = at
+            }
+        } else if p < 0.35 && has_speech {
+            if !has_silence {
+                has_silence = true
+                silence_start = at
+            }
+            if at >= silence_start + MIN_SILENCE_SAMPLES {
+                if silence_start > speech_start + MIN_SPEECH_SAMPLES {
+                    if speech_start > last_end {
+                        pauses.push((last_end + speech_start) / 2u64)
+                    }
+                    last_end = silence_start
+                }
+                has_speech = false
+                has_silence = false
+            }
+        }
+        i += 1u64
+    }
+    if has_speech && total_samples > speech_start + MIN_SPEECH_SAMPLES {
+        if speech_start > last_end {
+            pauses.push((last_end + speech_start) / 2u64)
+        }
+        last_end = total_samples
+    }
+    if total_samples > last_end {
+        pauses.push((last_end + total_samples) / 2u64)
+    }
+
+    let cursor: u64 = 0u64
+    while cursor < total_samples {
+        let remaining: u64 = total_samples - cursor
+        if remaining <= MAX_CHUNK_SAMPLES {
+            plans.push(AudioChunkPlan { start_sample: cursor, end_sample: total_samples })
+            break
+        }
+        let target_end: u64 = cursor + TARGET_CHUNK_SAMPLES
+        let max_end: u64 = cursor + MAX_CHUNK_SAMPLES
+        let min_end: u64 = cursor + MIN_CHUNK_SAMPLES
+        let best_cut: u64 = 0u64
+        let best_dist: u64 = MAX_CHUNK_SAMPLES + 1u64
+        for k in 0..pauses.len() {
+            let cut: u64 = pauses[k]
+            if cut >= min_end && cut <= max_end {
+                let dist: u64 = if cut > target_end { cut - target_end } else { target_end - cut }
+                if dist < best_dist {
+                    best_dist = dist
+                    best_cut = cut
+                }
+            }
+        }
+        let next_end: u64 = if best_cut > cursor { best_cut } else { target_end }
+        plans.push(AudioChunkPlan { start_sample: cursor, end_sample: next_end })
+        cursor = next_end
+    }
+    plans
+}
+
+@derive(Copy)
+pub struct WavLayout {
+    pub data_offset: u64
+    pub data_len: u64
+}
+
+// Walks RIFF chunks properly so LIST/INFO/JUNK chunks (e.g. from ffmpeg) are skipped
+// instead of feeding header bytes into RMS/VAD as audio samples.
+pub fn parse_wav_16k_mono_pcm16(wav: std.bytes.Bytes) -> Option<WavLayout> {
+    if wav.len() < 12u64 { return .None }
+    if wav.byte(0u64) != 82u8 || wav.byte(1u64) != 73u8 || wav.byte(2u64) != 70u8 || wav.byte(3u64) != 70u8 {
+        return .None
+    }
+    if wav.byte(8u64) != 87u8 || wav.byte(9u64) != 65u8 || wav.byte(10u64) != 86u8 || wav.byte(11u64) != 69u8 {
+        return .None
+    }
+    let fmt_ok: bool = false
+    let pos: u64 = 12u64
+    while pos + 8u64 <= wav.len() {
+        let c0: u8 = wav.byte(pos)
+        let c1: u8 = wav.byte(pos + 1u64)
+        let c2: u8 = wav.byte(pos + 2u64)
+        let c3: u8 = wav.byte(pos + 3u64)
+        let chunk_size: u64 = read_u32_le(wav, pos + 4u64)
+        let body: u64 = pos + 8u64
+        if body + chunk_size > wav.len() { return .None }
+        // "fmt "
+        if c0 == 102u8 && c1 == 109u8 && c2 == 116u8 && c3 == 32u8 {
+            if chunk_size < 16u64 { return .None }
+            let audio_fmt: u64 = read_u16_le(wav, body)
+            let channels: u64 = read_u16_le(wav, body + 2u64)
+            let rate: u64 = read_u32_le(wav, body + 4u64)
+            let bits: u64 = read_u16_le(wav, body + 14u64)
+            fmt_ok = audio_fmt == 1u64 && channels == 1u64 && rate == SAMPLE_RATE && bits == 16u64
+            if !fmt_ok { return .None }
+        }
+        // "data"
+        if c0 == 100u8 && c1 == 97u8 && c2 == 116u8 && c3 == 97u8 {
+            if !fmt_ok { return .None }
+            return .Some(WavLayout { data_offset: body, data_len: chunk_size })
+        }
+        let padded: u64 = if (chunk_size % 2u64) == 1u64 { chunk_size + 1u64 } else { chunk_size }
+        pos = body + padded
+    }
+    .None
+}
+
+pub fn is_wav_16k_mono_pcm16(header: std.bytes.Bytes) -> bool {
+    parse_wav_16k_mono_pcm16(header) is .Some(_)
+}
+
+priv fn read_u16_le(b: std.bytes.Bytes, off: u64) -> u64 {
+    b.byte(off).to_u64() + (b.byte(off + 1u64).to_u64() << 8)
+}
+
+priv fn read_u32_le(b: std.bytes.Bytes, off: u64) -> u64 {
+    b.byte(off).to_u64()
+        + (b.byte(off + 1u64).to_u64() << 8)
+        + (b.byte(off + 2u64).to_u64() << 16)
+        + (b.byte(off + 3u64).to_u64() << 24)
+}
+
+// Compute simple frame speech probability [0, 1] from 16 kHz mono PCM16 RMS energy,
+// giving a pure-Blood fallback when Silero VAD isn't loaded yet.
+pub fn rms_frame_probs_pcm16(wav: std.bytes.Bytes, data_offset: u64, data_len: u64) -> Vec<f64> {
+    let probs: Vec<f64> = Vec.new()
+    let data_end: u64 = data_offset + data_len
+    if data_offset >= data_end || data_end > wav.len() { return probs }
+    let frame_bytes: u64 = FRAME_SAMPLES * 2u64
+    let pos: u64 = data_offset
+    while pos + frame_bytes <= data_end {
+        let sum_sq: f64 = 0.0
+        let i: u64 = 0u64
+        while i < FRAME_SAMPLES {
+            let lo: u64 = wav.byte(pos + i * 2u64).to_u64()
+            let hi: u64 = wav.byte(pos + i * 2u64 + 1u64).to_u64()
+            let raw_u: u64 = lo + (hi << 8)
+            let signed: f64 = if raw_u >= 32768u64 {
+                (raw_u.to_i64() - 65536i64).to_f64() / 32768.0
+            } else {
+                raw_u.to_f64() / 32768.0
+            }
+            sum_sq += signed * signed
+            i += 1u64
+        }
+        let rms: f64 = (sum_sq / FRAME_SAMPLES.to_f64())
+        // Map RMS^2 energy monotonically into [0.05, 0.95] around typical speech floor.
+        let prob: f64 = if rms > 0.002 {
+            0.9
+        } else if rms > 0.0004 {
+            0.55
+        } else {
+            0.05
+        }
+        probs.push(prob)
+        pos += frame_bytes
+    }
+    probs
+}
+
+pub fn plan_wav_file(path: str) -> Result<Vec<AudioChunkPlan>, AudioError> needs { std.sys.Fs } {
+    let safe_path: str = validate_media_path(path)?
+    let wav: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(safe_path, 104857600u64)?
+    } catch {
+        std.sys.IoError { .. } => return .Err(.InvalidHeader),
+    }
+    let layout: WavLayout = match parse_wav_16k_mono_pcm16(wav) {
+        .Some(l) => l,
+        .None => return .Err(.UnsupportedFormat),
+    }
+    let total_samples: u64 = validate_pcm16_len(layout.data_len)?
+    let raw_probs: Vec<f64> = rms_frame_probs_pcm16(wav, layout.data_offset, layout.data_len)
+    let kept: Vec<bool> = vad_keep_mask(raw_probs)
+    let masked: Vec<f64> = Vec.new()
+    for i in 0..raw_probs.len() {
+        masked.push(if i < kept.len() && kept[i] { raw_probs[i] } else { 0.05 })
+    }
+    .Ok(plan_chunks(masked, total_samples))
+}
+
+pub fn chunks_to_json(chunks: Vec<AudioChunkPlan>) -> str {
+    let arr: buf<std.json.Value> = steal_processor.jsonutil.arr()
+    for i in 0..chunks.len() {
+        let c: AudioChunkPlan = chunks[i]
+        let o: std.json.ObjectBuilder = steal_processor.jsonutil.obj()
+        steal_processor.jsonutil.put_u64(mut o, "start_sample", c.start_sample)
+        steal_processor.jsonutil.put_u64(mut o, "end_sample", c.end_sample)
+        steal_processor.jsonutil.put_i64(mut o, "start_ms", sample_to_ms(c.start_sample))
+        steal_processor.jsonutil.put_i64(mut o, "end_ms", sample_to_ms(c.end_sample))
+        steal_processor.jsonutil.push_value(mut arr, steal_processor.jsonutil.finish(move o))
+    }
+    let root: std.json.ObjectBuilder = steal_processor.jsonutil.obj()
+    steal_processor.jsonutil.put_bool(mut root, "ok", true)
+    steal_processor.jsonutil.put_u64(mut root, "sample_rate", SAMPLE_RATE)
+    steal_processor.jsonutil.put_u64(mut root, "chunk_count", chunks.len())
+    steal_processor.jsonutil.put_value(mut root, "chunks", steal_processor.jsonutil.list(move arr))
+    steal_processor.jsonutil.encode(steal_processor.jsonutil.finish(move root))
+}
+
+test "vad hysteresis applies onset prefill and hangover tail" {
+    let probs: Vec<f64> = Vec.new()
+    for _i in 0..30u64 {
+        probs.push(0.05)
+    }
+    // Single voiced spike does not trigger onset.
+    probs[10u64] = 0.9
+    // Sustained 2-frame speech triggers prefill + hangover.
+    probs[20u64] = 0.8
+    probs[21u64] = 0.85
+    let mask: Vec<bool> = vad_keep_mask(probs)
+    assert !mask[2u64]
+    assert mask[6u64]  // prefill from 21 - 15 = 6
+    assert mask[21u64]
+    assert mask[29u64] // hangover tail covers end
+}
+
+test "plan_chunks keeps short audio single and splits long audio near pause" {
+    let short_probs: Vec<f64> = Vec.new()
+    let short_chunks: Vec<AudioChunkPlan> = plan_chunks(short_probs, 160000u64)
+    assert short_chunks.len() == 1u64
+    assert short_chunks[0u64].start_sample == 0u64
+    assert short_chunks[0u64].end_sample == 160000u64
+
+    let long_probs: Vec<f64> = Vec.new()
+    // ~50s = 1562 frames; speech everywhere except a 2s pause near 30s (frames 920..980).
+    for i in 0..1562u64 {
+        if i >= 920u64 && i <= 980u64 {
+            long_probs.push(0.05)
+        } else {
+            long_probs.push(0.9)
+        }
+    }
+    let long_chunks: Vec<AudioChunkPlan> = plan_chunks(long_probs, 1562u64 * FRAME_SAMPLES)
+    assert long_chunks.len() == 2u64
+    let cut: u64 = long_chunks[0u64].end_sample
+    assert cut >= 920u64 * FRAME_SAMPLES && cut <= 980u64 * FRAME_SAMPLES
+    assert long_chunks[1u64].start_sample == cut
+}
+
+test "validate_media_path blocks flag injection protocol prefixes and semicolons" {
+    assert validate_media_path("-i") == .Err(.UnsafePath)
+    assert validate_media_path("http://example.com/a.wav") == .Err(.UnsafePath)
+    assert validate_media_path("concat:a.wav|b.wav") == .Err(.UnsafePath)
+    assert validate_media_path("/tmp/a;type=text.wav") == .Err(.UnsafePath)
+    assert validate_media_path("a\nb.wav") == .Err(.UnsafePath)
+    assert validate_media_path("/tmp/audio.wav") == .Ok("/tmp/audio.wav")
+}
+
+test "parse_wav_16k_mono_pcm16 skips junk chunk before data" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(48u32)
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(16u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(1u16)
+    b.push_u32_le(16000u32)
+    b.push_u32_le(32000u32)
+    b.push_u16_le(2u16)
+    b.push_u16_le(16u16)
+    b.push_str("JUNK")
+    b.push_u32_le(4u32)
+    b.push_u32_le(0u32)
+    b.push_str("data")
+    b.push_u32_le(4u32)
+    b.push_u32_le(0u32)
+    match parse_wav_16k_mono_pcm16(b) {
+        .Some(layout) => {
+            assert layout.data_offset == 56u64
+            assert layout.data_len == 4u64
+        },
+        .None => assert false,
+    }
+}

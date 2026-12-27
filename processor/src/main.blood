@@ -1,0 +1,221 @@
+namespace steal_processor.main
+
+pub fn usage() -> str {
+    "steal-processor ${steal_processor.types.PROCESSOR_VERSION}\n\nusage:\n  steal-processor capabilities\n  steal-processor check-url <url>\n  steal-processor process-url <url>\n  steal-processor read-image <path> [--mime <mime>]\n  steal-processor stt-status\n  steal-processor stt-models\n  steal-processor stt-plan <wav-16k-mono-pcm16-path>\n  steal-processor stt-download <model-short-name|silero-vad-v6.2>\n  steal-processor stt-verify <model-short-name|silero-vad-v6.2>\n  steal-processor transcribe <audio-path> [--language <code>]\n  steal-processor version\n  steal-processor help\n"
+}
+
+priv fn write_line(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("${text}\n")?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8,
+    }
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if args.len() == 0u64 {
+        return write_line(usage())
+    }
+    let cmd: str = args[0u64]
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        return write_line(usage())
+    }
+    if cmd == "version" || cmd == "--version" {
+        return write_line(steal_processor.types.PROCESSOR_VERSION)
+    }
+    if cmd == "capabilities" {
+        return write_line(steal_processor.types.capabilities_json())
+    }
+    if cmd == "stt-status" {
+        let st: steal_processor.types.TranscriptResult = steal_processor.stt.status()
+        return write_line(steal_processor.jsonutil.encode(steal_processor.types.transcript_to_value(st)))
+    }
+    if cmd == "stt-models" {
+        let arr: buf<std.json.Value> = steal_processor.jsonutil.arr()
+        steal_processor.jsonutil.push_value(mut arr, steal_processor.stt_catalog.to_json_value(steal_processor.stt_catalog.silero_vad_spec()))
+        let list: Vec<steal_processor.stt_catalog.SttModelSpec> = steal_processor.stt_catalog.models()
+        for i in 0..list.len() {
+            steal_processor.jsonutil.push_value(mut arr, steal_processor.stt_catalog.to_json_value(list[i]))
+        }
+        let o: std.json.ObjectBuilder = steal_processor.jsonutil.obj()
+        steal_processor.jsonutil.put_str(mut o, "source", "@handy-computer/models v0.5.0 (t3code catalog)")
+        steal_processor.jsonutil.put_str(mut o, "default_model", steal_processor.stt_catalog.DEFAULT_MODEL_SHORT)
+        steal_processor.jsonutil.put_value(mut o, "models", steal_processor.jsonutil.list(move arr))
+        return write_line(steal_processor.jsonutil.encode(steal_processor.jsonutil.finish(move o)))
+    }
+    if cmd == "stt-plan" {
+        if args.len() < 2u64 {
+            let _ = write_line("{\"ok\":false,\"error\":\"missing_audio_path\"}")
+            return 2u8
+        }
+        match steal_processor.stt_audio.plan_wav_file(args[1u64]) {
+            .Ok(chunks) => return write_line(steal_processor.stt_audio.chunks_to_json(chunks)),
+            .Err(err) => {
+                let _ = write_line("{\"ok\":false,\"error\":\"${steal_processor.stt_audio.error_code(err)}\"}")
+                return 1u8
+            },
+        }
+    }
+    if cmd == "stt-download" || cmd == "stt-verify" {
+        if args.len() < 2u64 {
+            let _ = write_line("{\"ok\":false,\"error\":\"missing_model\"}")
+            return 2u8
+        }
+        let spec: steal_processor.stt_catalog.SttModelSpec = match steal_processor.stt_catalog.find_model(args[1u64]) {
+            .Some(s) => s,
+            .None => {
+                let _ = write_line("{\"ok\":false,\"error\":\"unknown_model\"}")
+                return 1u8
+            },
+        }
+        let dir: str = match steal_processor.stt_store.resolve_model_dir() {
+            .Ok(d) => d,
+            .Err(err) => {
+                let _ = write_line("{\"ok\":false,\"error\":\"${steal_processor.stt_store.error_code(err)}\"}")
+                return 1u8
+            },
+        }
+        if cmd == "stt-download" {
+            match steal_processor.stt_store.download_model(dir, spec) {
+                .Ok(digest) => {
+                    let o: std.json.ObjectBuilder = steal_processor.jsonutil.obj()
+                    steal_processor.jsonutil.put_bool(mut o, "ok", true)
+                    steal_processor.jsonutil.put_str(mut o, "model", spec.short_name)
+                    steal_processor.jsonutil.put_str(mut o, "sha256", digest)
+                    return write_line(steal_processor.jsonutil.encode(steal_processor.jsonutil.finish(move o)))
+                },
+                .Err(err) => {
+                    let _ = write_line("{\"ok\":false,\"error\":\"${steal_processor.stt_store.error_code(err)}\"}")
+                    return 1u8
+                },
+            }
+        }
+        let path: str = match steal_processor.stt_store.model_path(dir, spec) {
+            .Ok(p) => p,
+            .Err(err) => {
+                let _ = write_line("{\"ok\":false,\"error\":\"${steal_processor.stt_store.error_code(err)}\"}")
+                return 1u8
+            },
+        }
+        match steal_processor.stt_store.verify_model_file(path, spec) {
+            .Ok(digest) => {
+                let o: std.json.ObjectBuilder = steal_processor.jsonutil.obj()
+                steal_processor.jsonutil.put_bool(mut o, "ok", true)
+                steal_processor.jsonutil.put_str(mut o, "model", spec.short_name)
+                steal_processor.jsonutil.put_str(mut o, "sha256", digest)
+                return write_line(steal_processor.jsonutil.encode(steal_processor.jsonutil.finish(move o)))
+            },
+            .Err(err) => {
+                let _ = write_line("{\"ok\":false,\"error\":\"${steal_processor.stt_store.error_code(err)}\"}")
+                return 1u8
+            },
+        }
+    }
+    if cmd == "check-url" {
+        if args.len() < 2u64 {
+            let _ = write_line("{\"ok\":false,\"error\":\"missing_url\"}")
+            return 2u8
+        }
+        match steal_processor.url_guard.validate(args[1u64]) {
+            .Ok(u) => {
+                let o: std.json.ObjectBuilder = steal_processor.jsonutil.obj()
+                steal_processor.jsonutil.put_bool(mut o, "ok", true)
+                steal_processor.jsonutil.put_str(mut o, "url", u)
+                return write_line(steal_processor.jsonutil.encode(steal_processor.jsonutil.finish(move o)))
+            },
+            .Err(err) => {
+                let _ = write_line("{\"ok\":false,\"error\":\"${steal_processor.url_guard.error_code(err)}\"}")
+                return 1u8
+            },
+        }
+    }
+    if cmd == "read-image" {
+        let img_path: str = first_positional(args, "--mime")
+        if img_path.len() == 0u64 {
+            let _ = write_line("{\"ok\":false,\"error\":\"missing_image_path\"}")
+            return 2u8
+        }
+        let mime: str = flag_value(args, "--mime")
+        let res: steal_processor.types.ImageReadResult = steal_processor.opencode.read_image(img_path, mime)
+        let rc: u8 = write_line(steal_processor.jsonutil.encode(steal_processor.types.image_read_to_value(res)))
+        return if res.error.len() == 0u64 { rc } else { 1u8 }
+    }
+    if cmd == "transcribe" {
+        let audio_path: str = first_positional(args, "--language")
+        if audio_path.len() == 0u64 {
+            let _ = write_line("{\"ok\":false,\"error\":\"missing_audio_path\"}")
+            return 2u8
+        }
+        let lang: str = flag_value(args, "--language")
+        let res: steal_processor.types.TranscriptResult = steal_processor.stt.transcribe_file(audio_path, lang)
+        let rc: u8 = write_line(steal_processor.jsonutil.encode(steal_processor.types.transcript_to_value(res)))
+        return if res.status == "completed" { rc } else { 1u8 }
+    }
+    if cmd == "process-url" {
+        if args.len() < 2u64 {
+            let _ = write_line("{\"ok\":false,\"error\":\"missing_url\"}")
+            return 2u8
+        }
+        let valid_url: str = match steal_processor.url_guard.validate(args[1u64]) {
+            .Ok(u) => u,
+            .Err(err) => {
+                let _ = write_line(steal_processor.types.process_envelope_json(
+                    false, "failed", args[1u64], .None, .None, .None, Vec.new(), steal_processor.url_guard.error_code(err),
+                ))
+                return 1u8
+            },
+        }
+        let br: steal_processor.browser.BrowserOutcome = steal_processor.browser.extract_url(valid_url)
+        if !br.ok {
+            let _ = write_line(steal_processor.types.process_envelope_json(
+                false, "failed", valid_url, .None, .None, .None, br.warnings, br.error,
+            ))
+            return 1u8
+        }
+        let warnings: Vec<str> = br.warnings
+        let lens_res: Result<steal_processor.types.LensSet, str> = steal_processor.opencode.generate_lenses(
+            br.result.url, br.result.title, br.result.markdown,
+        )
+        match lens_res {
+            .Ok(lenses) => {
+                return write_line(steal_processor.types.process_envelope_json(
+                    true, "completed", valid_url, .Some(br.result), .Some(lenses), .None, warnings, "",
+                ))
+            },
+            .Err(err) => {
+                warnings.push(err.clone())
+                return write_line(steal_processor.types.process_envelope_json(
+                    true, "partial", valid_url, .Some(br.result), .None, .None, warnings, err,
+                ))
+            },
+        }
+    }
+    let _ = write_line("{\"ok\":false,\"error\":\"unknown_command\"}")
+    2u8
+}
+
+priv fn first_positional(args: Vec<str>, value_flag: str) -> str {
+    let i: u64 = 1u64
+    while i < args.len() {
+        if args[i] == value_flag {
+            i += 2u64
+        } else {
+            return args[i].clone()
+        }
+    }
+    ""
+}
+
+priv fn flag_value(args: Vec<str>, flag: str) -> str {
+    let i: u64 = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == flag { return args[i + 1u64].clone() }
+        i += 1u64
+    }
+    ""
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    run(std.os.args())
+}

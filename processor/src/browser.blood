@@ -1,0 +1,202 @@
+namespace steal_processor.browser
+
+// Fast-first browser extraction:
+// 1. blood-browser (primary for speed)
+// 2. agent-browser (fallback: open -> get title / url / text body -> close)
+
+pub struct BrowserOutcome {
+    pub ok: bool
+    pub result: steal_processor.types.ExtractResult
+    pub warnings: Vec<str>
+    pub error: str
+}
+
+pub fn extract_url(valid_url: str) -> BrowserOutcome needs { std.sys.Process } {
+    let warnings: Vec<str> = Vec.new()
+    match run_blood_browser(valid_url) {
+        .Some(res) => {
+            return BrowserOutcome { ok: true, result: res, warnings: warnings, error: "" }
+        },
+        .None => {
+            warnings.push("blood-browser failed or unavailable; fell back to agent-browser")
+        },
+    }
+    match run_agent_browser(valid_url) {
+        .Some(res) => {
+            BrowserOutcome { ok: true, result: res, warnings: warnings, error: "" }
+        },
+        .None => {
+            BrowserOutcome {
+                ok: false,
+                result: empty_extract(valid_url),
+                warnings: warnings,
+                error: "both blood-browser and agent-browser failed to extract url",
+            }
+        },
+    }
+}
+
+priv fn empty_extract(url: str) -> steal_processor.types.ExtractResult {
+    steal_processor.types.ExtractResult {
+        extractor: "none",
+        url: url.clone(),
+        title: "",
+        description: "",
+        site_name: "",
+        image_url: "",
+        markdown: "",
+    }
+}
+
+priv fn run_blood_browser(valid_url: str) -> Option<steal_processor.types.ExtractResult> needs { std.sys.Process } {
+    let md_cmd: std.sys.Command = std.sys.command("blood-browser")
+    std.sys.arg(mut md_cmd, "markdown")
+    std.sys.arg(mut md_cmd, valid_url)
+    let md_out: std.sys.Output = try {
+        std.sys.Process.run_status(md_cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if !(md_out.status is .Code { code: 0u8 }) { return .None }
+    let md: str = md_out.stdout.trim().clone()
+
+    let meta_raw: str = run_blood_metadata(valid_url)
+
+    let title: str = ""
+    let description: str = ""
+    let final_url: str = valid_url.clone()
+    let site_name: str = ""
+    let image_url: str = ""
+    match steal_processor.jsonutil.parse(meta_raw) {
+        .Some(v) => {
+            title = steal_processor.jsonutil.str_or_empty(v, "title")
+            description = steal_processor.jsonutil.str_or_empty(v, "description")
+            let canonical: str = steal_processor.jsonutil.str_or_empty(v, "canonical")
+            if canonical.len() > 0u64 {
+                match steal_processor.url_guard.validate(canonical) {
+                    .Ok(u) => final_url = u,
+                    .Err(_) => (),
+                }
+            }
+            match steal_processor.jsonutil.field_opt(v, "open_graph") {
+                .Some(og) => {
+                    site_name = first_str_in_array_field(og, "site_name")
+                    let og_img: str = first_str_in_array_field(og, "image")
+                    if og_img.len() > 0u64 {
+                        match steal_processor.url_guard.validate(og_img) {
+                            .Ok(u) => image_url = u,
+                            .Err(_) => (),
+                        }
+                    }
+                    if title.len() == 0u64 {
+                        title = first_str_in_array_field(og, "title")
+                    }
+                    if description.len() == 0u64 {
+                        description = first_str_in_array_field(og, "description")
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    if md.len() == 0u64 && title.len() == 0u64 { return .None }
+    .Some(steal_processor.types.ExtractResult {
+        extractor: "blood-browser",
+        url: final_url,
+        title: title,
+        description: description,
+        site_name: site_name,
+        image_url: image_url,
+        markdown: md,
+    })
+}
+
+priv fn run_blood_metadata(valid_url: str) -> str needs { std.sys.Process } {
+    let meta_cmd: std.sys.Command = std.sys.command("blood-browser")
+    std.sys.arg(mut meta_cmd, "metadata")
+    std.sys.arg(mut meta_cmd, valid_url)
+    let out: std.sys.Output = try {
+        std.sys.Process.run_status(meta_cmd)?
+    } catch {
+        std.sys.IoError { .. } => return "{}",
+    }
+    if out.status is .Code { code: 0u8 } { out.stdout.trim().clone() } else { "{}" }
+}
+
+priv fn first_str_in_array_field(obj: std.json.Value, key: str) -> str {
+    let items: Vec<str> = steal_processor.jsonutil.str_vec_field(obj, key)
+    if items.len() > 0u64 { items[0u64].clone() } else { "" }
+}
+
+priv fn run_agent_browser(valid_url: str) -> Option<steal_processor.types.ExtractResult> needs { std.sys.Process } {
+    let session: str = "steal-${std.sys.Process.pid().to_u64()}"
+    let opened: std.sys.Command = std.sys.command("agent-browser")
+    std.sys.arg(mut opened, "--session")
+    std.sys.arg(mut opened, session)
+    std.sys.arg(mut opened, "open")
+    std.sys.arg(mut opened, valid_url)
+    let open_out: std.sys.Output = try {
+        std.sys.Process.run_status(opened)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if !(open_out.status is .Code { code: 0u8 }) {
+        let _closed: bool = close_agent_browser(session)
+        return .None
+    }
+    let raw_final_url: str = or_fallback(run_ab_get(session, "get", "url", ""), valid_url)
+    let final_url: str = match steal_processor.url_guard.validate(raw_final_url) {
+        .Ok(u) => u,
+        .Err(_) => {
+            let _closed: bool = close_agent_browser(session)
+            return .None
+        },
+    }
+    let title: str = run_ab_get(session, "get", "title", "")
+    let body: str = run_ab_get(session, "get", "text", "body")
+    let _closed: bool = close_agent_browser(session)
+    if title.len() == 0u64 && body.len() == 0u64 { return .None }
+    .Some(steal_processor.types.ExtractResult {
+        extractor: "agent-browser",
+        url: final_url,
+        title: title,
+        description: "",
+        site_name: "",
+        image_url: "",
+        markdown: body,
+    })
+}
+
+priv fn run_ab_get(session: str, a: str, b: str, c: str) -> str needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("agent-browser")
+    std.sys.arg(mut cmd, "--session")
+    std.sys.arg(mut cmd, session)
+    if a.len() > 0u64 { std.sys.arg(mut cmd, a) }
+    if b.len() > 0u64 { std.sys.arg(mut cmd, b) }
+    if c.len() > 0u64 { std.sys.arg(mut cmd, c) }
+    let out: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return "",
+    }
+    if !(out.status is .Code { code: 0u8 }) { return "" }
+    out.stdout.trim().clone()
+}
+
+priv fn close_agent_browser(session: str) -> bool needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("agent-browser")
+    std.sys.arg(mut cmd, "--session")
+    std.sys.arg(mut cmd, session)
+    std.sys.arg(mut cmd, "close")
+    try {
+        let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+        out.status is .Code { code: 0u8 }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn or_fallback(primary: str, fallback: str) -> str {
+    if primary.len() > 0u64 { primary.clone() } else { fallback.clone() }
+}
