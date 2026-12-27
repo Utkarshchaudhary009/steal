@@ -3,10 +3,10 @@ run-name: steal-processor [${{ inputs.slot || 'primary' }}]
 
 on:
   schedule:
-    # Rotates the primary runner every 4 hours while each runner holds alive for
-    # 5 hours (300 min), giving a 1-hour overlap for zero-downtime handoffs
-    # without exhausting Cloudflare quick-tunnel rate limits.
-    - cron: "0 */4 * * *"
+    # Rotates the primary runner every 30 min while each runner holds alive for
+    # 30 min (+25 min grace), keeping overlapping make-before-break handoffs
+    # without keeping long 5-hour runners parked.
+    - cron: "*/30 * * * *"
   workflow_dispatch:
     inputs:
       slot:
@@ -19,9 +19,9 @@ on:
         type: boolean
         default: true
       run_minutes:
-        description: Minutes before starting the replacement runner (default 300, max 300)
+        description: Minutes before starting the replacement runner (default 30, max 300)
         required: false
-        default: "300"
+        default: "30"
 
 permissions:
   contents: read
@@ -50,7 +50,7 @@ env:
 jobs:
   processor:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
 
@@ -292,7 +292,7 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           TUNNEL_URL: ${{ steps.tunnel.outputs.tunnel }}
-          RUN_MINUTES: ${{ inputs.run_minutes || '300' }}
+          RUN_MINUTES: ${{ inputs.run_minutes || '30' }}
         run: |
           set -euo pipefail
           if [ -z "${SUPABASE_URL:-}" ] || [ -z "${SUPABASE_SERVICE_ROLE_KEY:-}" ]; then
@@ -350,7 +350,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.PAT || github.token }}
           ENABLE_LOCAL_VISION: ${{ (github.event_name == 'schedule' || inputs.enable_local_vision_fallback) && 'true' || 'false' }}
-          RUN_MINUTES: ${{ inputs.run_minutes || '300' }}
+          RUN_MINUTES: ${{ inputs.run_minutes || '30' }}
         run: |
           set -euo pipefail
           HOLD_MIN=$(python3 -c "import os; print(min(300,max(1,int(os.environ['RUN_MINUTES']))))")
@@ -381,7 +381,7 @@ jobs:
             sleep 30
           done
           if [ "$DISPATCHED" -eq 0 ]; then
-            echo "::warning::Direct workflow_dispatch failed after 3 attempts (add PAT secret with actions:write if needed); staying alive for 4-hour schedule cron."
+            echo "::warning::Direct workflow_dispatch failed after 3 attempts (add PAT secret with actions:write if needed); staying alive for */30 schedule cron."
           fi
           # Stay live while the replacement boots, publishes its URL to Supabase, and cancels this run.
           sleep "$((GRACE_MIN * 60))"
