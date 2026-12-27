@@ -37,12 +37,13 @@ env:
   OPENCODE_PORT: "4096"
   LLAMA_PORT: "8081"
   PROCESSOR_SLOT: ${{ inputs.slot || 'primary' }}
-  STEAL_STT_MODEL_DIR: ${{ runner.temp }}/steal-stt-models
 
 jobs:
   processor:
     runs-on: ubuntu-latest
     timeout-minutes: 330
+    env:
+      STEAL_STT_MODEL_DIR: ${{ runner.temp }}/steal-stt-models
     steps:
       - uses: actions/checkout@v4
 
