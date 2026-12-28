@@ -111,47 +111,47 @@ priv fn transcribe_local(local_cmd: str, safe_input: str, language: str) -> stea
     if !steal_processor.stt_store.is_model_ready(dir, spec) {
         return steal_processor.types.empty_transcript("missing_model", "transcribe-cpp", spec.short_name, "model not downloaded yet; run stt-download ${spec.short_name}")
     }
-    let needs_ffmpeg: bool = try {
-        let hdr: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(safe_input, 4096u64)?
-        !steal_processor.stt_audio.is_wav_16k_mono_pcm16(hdr)
+    // Always normalize via ffmpeg into a bounded 16 kHz mono PCM16 WAV (avoids reading full file
+    // or rejecting files > 4 KB during header inspection, and strips video/subtitle/data streams).
+    let tmp_dir: str = match make_private_tmpdir() {
+        .Some(d) => d,
+        .None => return steal_processor.types.empty_transcript("failed", "transcribe-cpp", spec.short_name, "failed to create temp dir"),
+    }
+    let wav_path: str = "${tmp_dir}/audio.wav"
+    let ff: std.sys.Command = std.sys.command("ffmpeg")
+    std.sys.arg(mut ff, "-y")
+    std.sys.arg(mut ff, "-nostdin")
+    std.sys.arg(mut ff, "-protocol_whitelist")
+    std.sys.arg(mut ff, "file")
+    std.sys.arg(mut ff, "-i")
+    std.sys.arg(mut ff, safe_input)
+    std.sys.arg(mut ff, "-vn")
+    std.sys.arg(mut ff, "-sn")
+    std.sys.arg(mut ff, "-dn")
+    std.sys.arg(mut ff, "-t")
+    std.sys.arg(mut ff, "7200")
+    std.sys.arg(mut ff, "-ar")
+    std.sys.arg(mut ff, "16000")
+    std.sys.arg(mut ff, "-ac")
+    std.sys.arg(mut ff, "1")
+    std.sys.arg(mut ff, "-c:a")
+    std.sys.arg(mut ff, "pcm_s16le")
+    std.sys.arg(mut ff, "-fs")
+    std.sys.arg(mut ff, "209715200")
+    std.sys.arg(mut ff, wav_path)
+    let ff_out: std.sys.Output = try {
+        std.sys.Process.run_status(ff)?
     } catch {
-        std.sys.IoError { .. } => return steal_processor.types.empty_transcript("failed", "transcribe-cpp", spec.short_name, "failed to read audio header"),
-    }
-    let tmp_dir: str = ""
-    let audio_path: str = safe_input.clone()
-    if needs_ffmpeg {
-        tmp_dir = match make_private_tmpdir() {
-            .Some(d) => d,
-            .None => return steal_processor.types.empty_transcript("failed", "transcribe-cpp", spec.short_name, "failed to create temp dir"),
-        }
-        let wav_path: str = "${tmp_dir}/audio.wav"
-        let ff: std.sys.Command = std.sys.command("ffmpeg")
-        std.sys.arg(mut ff, "-y")
-        std.sys.arg(mut ff, "-protocol_whitelist")
-        std.sys.arg(mut ff, "file")
-        std.sys.arg(mut ff, "-i")
-        std.sys.arg(mut ff, safe_input)
-        std.sys.arg(mut ff, "-ar")
-        std.sys.arg(mut ff, "16000")
-        std.sys.arg(mut ff, "-ac")
-        std.sys.arg(mut ff, "1")
-        std.sys.arg(mut ff, "-c:a")
-        std.sys.arg(mut ff, "pcm_s16le")
-        std.sys.arg(mut ff, wav_path)
-        let ff_out: std.sys.Output = try {
-            std.sys.Process.run_status(ff)?
-        } catch {
-            std.sys.IoError { .. } => {
-                remove_dir_quiet(tmp_dir)
-                return steal_processor.types.empty_transcript("failed", "transcribe-cpp", spec.short_name, "ffmpeg failed to run")
-            },
-        }
-        if !(ff_out.status is .Code { code: 0u8 }) {
+        std.sys.IoError { .. } => {
             remove_dir_quiet(tmp_dir)
-            return steal_processor.types.empty_transcript("failed", "transcribe-cpp", spec.short_name, "ffmpeg audio conversion failed")
-        }
-        audio_path = wav_path
+            return steal_processor.types.empty_transcript("failed", "transcribe-cpp", spec.short_name, "ffmpeg failed to run")
+        },
     }
+    if !(ff_out.status is .Code { code: 0u8 }) {
+        remove_dir_quiet(tmp_dir)
+        return steal_processor.types.empty_transcript("failed", "transcribe-cpp", spec.short_name, "ffmpeg audio conversion failed")
+    }
+    let audio_path: str = wav_path
     let cmd: std.sys.Command = std.sys.command(local_cmd)
     std.sys.arg(mut cmd, "--model")
     std.sys.arg(mut cmd, mpath)
@@ -166,12 +166,17 @@ priv fn transcribe_local(local_cmd: str, safe_input: str, language: str) -> stea
     } catch {
         std.sys.IoError { .. } => .Err("failed to launch STEAL_STT_CMD"),
     }
-    if tmp_dir.len() > 0u64 { remove_dir_quiet(tmp_dir) }
+    remove_dir_quiet(tmp_dir)
     let out: std.sys.Output = match run_res {
         .Ok(o) => o,
         .Err(msg) => return steal_processor.types.empty_transcript("failed", "transcribe-cpp", spec.short_name, msg),
     }
     if !(out.status is .Code { code: 0u8 }) {
+        // Preserve explicit no_speech_detected if runner exited non-zero with structured JSON.
+        let parsed_err: steal_processor.types.TranscriptResult = parse_transcript_json(out.stdout, "transcribe-cpp", spec.short_name)
+        if parsed_err.error == "no_speech_detected" {
+            return parsed_err
+        }
         return steal_processor.types.empty_transcript("failed", "transcribe-cpp", spec.short_name, "local STT command exited non-zero")
     }
     parse_transcript_json(out.stdout, "transcribe-cpp", spec.short_name)
@@ -272,6 +277,13 @@ pub fn parse_transcript_json(raw: str, provider: str, model: str) -> steal_proce
     }
     if steal_processor.jsonutil.field_opt(root, "error") is .Some(err_val) {
         if !err_val.is_null() {
+            let err_str: str = match err_val.as_str() {
+                .Some(s) => s,
+                .None => "",
+            }
+            if err_str == "no_speech_detected" {
+                return steal_processor.types.empty_transcript("failed", provider, model, "no_speech_detected")
+            }
             return steal_processor.types.empty_transcript("failed", provider, model, "STT backend returned an error")
         }
     }
@@ -400,6 +412,17 @@ test "parse_transcript_json handles integer ms openai float seconds missing time
 
     let err_obj: steal_processor.types.TranscriptResult = parse_transcript_json("{\"error\":\"quota\"}", "openai-compatible", "whisper-1")
     assert err_obj.status == "failed"
+    assert err_obj.error == "STT backend returned an error"
+
+    let silence_obj: steal_processor.types.TranscriptResult = parse_transcript_json(
+        "{\"language\":\"\",\"text\":\"\",\"segments\":[],\"error\":\"no_speech_detected\"}",
+        "transcribe-cpp",
+        "cohere-transcribe-2.0-nano",
+    )
+    assert silence_obj.status == "failed"
+    assert silence_obj.error == "no_speech_detected"
+    assert silence_obj.text == ""
+    assert silence_obj.segments.len() == 0u64
 
     let bad: steal_processor.types.TranscriptResult = parse_transcript_json("not json", "transcribe-cpp", "canary-180m-flash")
     assert bad.status == "failed"
@@ -411,5 +434,6 @@ test "is_safe_token rejects curl form file-read prefixes" {
     assert is_safe_token("whisper-1", 128u64)
     assert !is_safe_token("@/etc/passwd", 128u64)
     assert !is_safe_token("<secret", 128u64)
+    assert !is_safe_token("-en", 32u64)
     assert !is_safe_token("en;type=text", 32u64)
 }

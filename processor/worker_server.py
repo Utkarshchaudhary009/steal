@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Minimal authenticated HTTP bridge around the native steal-processor binary.
 
-- Public: GET /health (returns only version/status/fallback mode, never secrets or URLs)
+- Public: GET /health (returns only version/status/fallback/stt modes, never secrets or URLs)
 - Protected (Authorization: Bearer <PROCESSOR_SHARED_SECRET>):
   - GET  /capabilities
   - POST /process-url  {"url": "https://..."}
   - POST /read-image   {"image_base64": "...", "mime": "image/png"}
-- Never logs URLs, prompts, image bytes, tokens, or extracted user content.
+  - POST /transcribe   {"audio_base64": "...", "mime": "audio/wav", "language": "auto"}
+- Never logs URLs, prompts, image/audio bytes, transcripts, tokens, or extracted user content.
 """
 
 from __future__ import annotations
@@ -17,6 +18,9 @@ import hmac
 import http.server
 import json
 import os
+import re
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -28,14 +32,64 @@ HOST = os.environ.get("LOCAL_HOST", "127.0.0.1")
 SHARED_SECRET = os.environ.get("PROCESSOR_SHARED_SECRET", "")
 MAX_SMALL_BODY_BYTES = 16 * 1024
 MAX_IMAGE_BODY_BYTES = 24 * 1024 * 1024  # covers 15 MiB raw image base64
+MAX_AUDIO_BYTES = 25 * 1024 * 1024
+MAX_AUDIO_BODY_BYTES = 35 * 1024 * 1024  # covers 25 MiB raw audio/video base64 + JSON envelope
 MAX_CONCURRENT_REQUESTS = 16
 REQUEST_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT_REQUESTS)
+TRANSCRIBE_SLOTS = threading.BoundedSemaphore(1)
+SAFE_LANG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,31}$")
+
 ALLOWED_MIMES = {
     "image/png": ".png",
     "image/jpeg": ".jpg",
     "image/webp": ".webp",
     "image/gif": ".gif",
 }
+
+ALLOWED_MEDIA_MIMES = {
+    "audio/webm": ".webm",
+    "audio/mpeg": ".mp3",
+    "audio/mp3": ".mp3",
+    "audio/mp4": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/m4a": ".m4a",
+    "audio/ogg": ".ogg",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/wave": ".wav",
+    "audio/flac": ".flac",
+    "audio/aac": ".aac",
+    "audio/opus": ".opus",
+    "video/mp4": ".mp4",
+    "video/webm": ".webm",
+    "video/quicktime": ".mov",
+    "video/ogg": ".ogv",
+}
+
+TRANSCRIBE_ENV_ALLOWLIST = (
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "XDG_CACHE_HOME",
+    "LD_LIBRARY_PATH",
+    "VIRTUAL_ENV",
+    "STEAL_STT_CMD",
+    "STEAL_STT_MODEL",
+    "STEAL_STT_MODEL_DIR",
+    "STEAL_STT_THREADS",
+    "STEAL_STT_VAD_PATH",
+    "STEAL_STT_URL",
+    "STEAL_STT_API_KEY",
+)
+
+
+def strip_mime_params(raw: str) -> str:
+    return raw.split(";", 1)[0].strip().lower()
+
+
+def is_safe_language(raw: str) -> bool:
+    return bool(SAFE_LANG_RE.match(raw))
 
 
 def is_loopback_http(raw: str) -> bool:
@@ -53,26 +107,74 @@ def vision_fallback_mode() -> str:
     return "none"
 
 
-def run_processor(args: list[str], timeout: int = 150) -> tuple[int, dict]:
-    # Isolate TMPDIR per invocation so even SIGKILL timeout leaves zero credential/payload files behind.
+def is_command_executable(cmd: str) -> bool:
+    if not cmd:
+        return False
+    if os.path.sep in cmd:
+        return os.path.isfile(cmd) and os.access(cmd, os.X_OK)
+    return shutil.which(cmd) is not None
+
+
+def stt_status_summary() -> tuple[str, str]:
+    local_cmd = os.environ.get("STEAL_STT_CMD", "").strip()
+    model = os.environ.get("STEAL_STT_MODEL", "").strip() or "cohere-transcribe-2.0-nano"
+    if local_cmd:
+        if is_command_executable(local_cmd):
+            return "local-transcribe-cpp", model
+        return "unavailable", model
+    if os.environ.get("STEAL_STT_URL", "").strip():
+        return "openai-compatible", os.environ.get("STEAL_STT_MODEL", "").strip() or "whisper-1"
+    return "none", model
+
+
+def build_transcribe_env(run_tmp: str) -> dict[str, str]:
+    env: dict[str, str] = {"TMPDIR": run_tmp}
+    for key in TRANSCRIBE_ENV_ALLOWLIST:
+        val = os.environ.get(key)
+        if val is not None:
+            env[key] = val
+    # Never leak cloud STT credentials into local transcription subprocesses (and vice versa).
+    if env.get("STEAL_STT_CMD", "").strip() or not env.get("STEAL_STT_URL", "").strip():
+        env.pop("STEAL_STT_API_KEY", None)
+    if env.get("STEAL_STT_CMD", "").strip():
+        env.pop("STEAL_STT_URL", None)
+    return env
+
+
+def run_processor(args: list[str], timeout: int = 150, env_override: dict[str, str] | None = None) -> tuple[int, dict]:
+    # Isolate TMPDIR per invocation and run in a dedicated process group so timeout kills
+    # the entire tree (including ffmpeg and local STT workers) with zero orphan processes.
     with tempfile.TemporaryDirectory(prefix="steal-run-") as run_tmp:
-        env = {**os.environ, "TMPDIR": run_tmp}
+        if env_override is not None:
+            env = {**env_override, "TMPDIR": run_tmp}
+        else:
+            env = {**os.environ, "TMPDIR": run_tmp}
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 [BIN_PATH, *args],
                 stdin=subprocess.DEVNULL,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=timeout,
                 env=env,
-                check=False,
+                start_new_session=True,
             )
-        except subprocess.TimeoutExpired:
-            return 504, {"ok": False, "error": "processor_timeout"}
+            try:
+                stdout, _stderr = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.communicate(timeout=5)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+                return 504, {"ok": False, "error": "processor_timeout"}
         except OSError:
             return 500, {"ok": False, "error": "processor_launch_failed"}
 
-    raw = (proc.stdout or "").strip()
+    raw = (stdout or "").strip()
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
@@ -82,10 +184,10 @@ def run_processor(args: list[str], timeout: int = 150) -> tuple[int, dict]:
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
-    timeout = 15
+    timeout = 30
 
     def log_message(self, format: str, *args) -> None:
-        # Suppress request logs to avoid leaking private URLs or payloads.
+        # Suppress request logs to avoid leaking private URLs, audio, or transcripts.
         return
 
     def send_json(self, status: int, payload: dict) -> None:
@@ -128,12 +230,67 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return 400, None
         return 200, data
 
+    def handle_transcribe(self) -> None:
+        # Enforce a 1-slot semaphore for CPU-heavy STT so concurrent requests never OOM the runner.
+        if not TRANSCRIBE_SLOTS.acquire(blocking=False):
+            self.send_json(503, {"ok": False, "error": "transcribe_busy"})
+            return
+        try:
+            status, body = self.read_json_body(MAX_AUDIO_BODY_BYTES)
+            if body is None:
+                self.send_json(status, {"ok": False, "error": "invalid_request_body"})
+                return
+            b64 = body.get("audio_base64")
+            raw_mime = body.get("mime", "audio/wav")
+            raw_lang = body.get("language", "auto")
+            if not isinstance(b64, str) or not isinstance(raw_mime, str):
+                self.send_json(400, {"ok": False, "error": "invalid_audio_input"})
+                return
+            mime = strip_mime_params(raw_mime)
+            if mime not in ALLOWED_MEDIA_MIMES:
+                self.send_json(400, {"ok": False, "error": "unsupported_media_mime"})
+                return
+            lang = "auto"
+            if raw_lang is not None:
+                if not isinstance(raw_lang, str):
+                    self.send_json(400, {"ok": False, "error": "invalid_language"})
+                    return
+                candidate = raw_lang.strip()
+                if candidate:
+                    if not is_safe_language(candidate):
+                        self.send_json(400, {"ok": False, "error": "invalid_language"})
+                        return
+                    lang = candidate
+            try:
+                raw_bytes = base64.b64decode(b64, validate=True)
+            except (ValueError, binascii.Error):
+                self.send_json(400, {"ok": False, "error": "invalid_base64"})
+                return
+            if not raw_bytes or len(raw_bytes) > MAX_AUDIO_BYTES:
+                self.send_json(413, {"ok": False, "error": "audio_size_out_of_bounds"})
+                return
+            suffix = ALLOWED_MEDIA_MIMES[mime]
+            with tempfile.TemporaryDirectory(prefix="steal-stt-") as td:
+                media_path = os.path.join(td, f"input{suffix}")
+                with open(media_path, "wb") as f:
+                    f.write(raw_bytes)
+                args = ["transcribe", media_path]
+                if lang and lang != "auto":
+                    args.extend(["--language", lang])
+                code, data = run_processor(args, timeout=240, env_override=build_transcribe_env(td))
+            self.send_json(code, data)
+        finally:
+            TRANSCRIBE_SLOTS.release()
+
     def do_GET(self) -> None:
         if self.path == "/health":
+            stt_mode, stt_model = stt_status_summary()
             self.send_json(200, {
                 "ok": True,
                 "service": "steal-processor",
                 "vision_fallback": vision_fallback_mode(),
+                "stt_mode": stt_mode,
+                "stt_model": stt_model,
             })
             return
         if not self.authorized():
@@ -155,8 +312,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not self.authorized():
             self.send_json(401, {"ok": False, "error": "unauthorized"})
             return
-        if self.path not in ("/process-url", "/read-image"):
+        if self.path not in ("/process-url", "/read-image", "/transcribe"):
             self.send_json(404, {"ok": False, "error": "not_found"})
+            return
+        if self.path == "/transcribe":
+            self.handle_transcribe()
             return
         if not REQUEST_SLOTS.acquire(blocking=False):
             self.send_json(503, {"ok": False, "error": "busy"})
@@ -204,7 +364,12 @@ def main() -> int:
         print("steal-processor worker: PROCESSOR_SHARED_SECRET is required", file=sys.stderr)
         return 1
     server = http.server.ThreadingHTTPServer((HOST, PORT), Handler)
-    print(f"steal-processor worker listening on {HOST}:{PORT} (vision_fallback={vision_fallback_mode()})", flush=True)
+    stt_mode, stt_model = stt_status_summary()
+    print(
+        f"steal-processor worker listening on {HOST}:{PORT} "
+        f"(vision_fallback={vision_fallback_mode()}, stt_mode={stt_mode}, stt_model={stt_model})",
+        flush=True,
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:
