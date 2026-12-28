@@ -163,7 +163,7 @@ export function CaptureComposer({
           type="button"
           onClick={onClose}
           aria-label="Close capture"
-          className={`flex h-10 w-10 items-center justify-center rounded-full text-[#181614] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#181614]/30 ${TACTILE_LIGHT}`}
+          className={`flex h-11 w-11 items-center justify-center rounded-full text-[#181614] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#181614]/30 ${TACTILE_LIGHT}`}
         >
           <X className="h-4 w-4" />
         </button>
@@ -226,13 +226,19 @@ export function CaptureComposer({
           {composerColPickerOpen && !composerCreatingCol && (
             <div className="steal-pop absolute top-11 left-1/2 z-20 w-56 -translate-x-1/2 rounded-[20px] border border-[#e6dfd1] bg-white p-1.5 shadow-[0_18px_38px_-16px_rgba(24,20,14,0.3)]">
               <div className="relative">
-                <div className="max-h-[min(320px,50vh)] overflow-y-auto pb-2">
+                <div
+                  role="listbox"
+                  aria-label="Choose collection"
+                  className="max-h-[min(320px,50vh)] overflow-y-auto pb-2"
+                >
                   {collections.map((c) => {
                     const active = composerCollectionId === c.id;
                     return (
                       <button
                         key={c.id}
                         type="button"
+                        role="option"
+                        aria-selected={active}
                         onClick={() => {
                           setComposerCollectionId(c.id);
                           setComposerColPickerOpen(false);
@@ -409,7 +415,7 @@ export function CaptureComposer({
                     type="button"
                     onClick={() => onRemoveAttachment(att.id)}
                     aria-label={`Remove ${att.name}`}
-                    className="flex h-9 w-9 items-center justify-center rounded-full text-[#6a6359] hover:bg-[#e5dfd3] hover:text-[#181614]"
+                    className="flex h-11 w-11 items-center justify-center rounded-full text-[#6a6359] hover:bg-[#e5dfd3] hover:text-[#181614]"
                   >
                     <X className="h-4 w-4" />
                   </button>

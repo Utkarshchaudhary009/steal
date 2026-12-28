@@ -52,6 +52,14 @@ export function formatTimer(sec: number): string {
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
+export function pluralize(
+  count: number,
+  singular: string,
+  plural = `${singular}s`,
+): string {
+  return `${count} ${count === 1 ? singular : plural}`;
+}
+
 export function formatRelativeTime(isoOrLabel: string): string {
   if (!isoOrLabel) return "Just now";
   const ts = Date.parse(isoOrLabel);
@@ -92,8 +100,10 @@ export function toggleWhyChip(current: string, chip: string): string {
   const re = new RegExp(`(^|[,\\s]+)${chip}(?=$|[,\\s.!?;:])`, "i");
   if (re.test(current)) {
     return current
-      .replace(new RegExp(`\\s*,\\s*${chip}(?=$|[,\\s.!?;:])`, "i"), "")
-      .replace(new RegExp(`^${chip}\\s*,?\\s*`, "i"), "")
+      .replace(new RegExp(`^\\s*${chip}\\s*(?:[,;:]\\s*|[.!?]\\s+)?`, "i"), "")
+      .replace(new RegExp(`\\s*,?\\s*${chip}(?=$|[,\\s.!?;:])`, "i"), "")
+      .replace(/([.!?]),\s*/g, "$1 ")
+      .replace(/^[,\s]+|[,\s]+$/g, "")
       .trim();
   }
   const clean = current.trim();
@@ -158,6 +168,33 @@ export function generateSparks(items: SavedItem[], limit = 6): string[] {
     .sort((a, b) => b[1] - a[1] || a[0].length - b[0].length)
     .slice(0, limit)
     .map(([w]) => w);
+}
+
+export function buildAgentCopy(
+  item: SavedItem,
+  collectionName: string,
+): string {
+  const lenses = (item.lenses ?? [])
+    .map((lens) => `- ${lens.label}: ${lens.body}`)
+    .join("\n");
+  const attachmentNames = (item.attachments ?? [])
+    .map((att) => att.name)
+    .join(", ");
+  return [
+    `ref_id: ${item.id}`,
+    `kind: ${item.kind}`,
+    `collection: ${collectionName}`,
+    `title: ${item.title}`,
+    item.url ? `url: ${item.url}` : null,
+    item.why ? `why_saved: ${item.why}` : null,
+    item.voiceMemo ? `duration_sec: ${item.voiceMemo.durationSec}` : null,
+    item.voiceMemo?.note ? `transcript: ${item.voiceMemo.note}` : null,
+    item.note ? `note: ${item.note}` : null,
+    lenses ? `lenses:\n${lenses}` : null,
+    attachmentNames ? `attachments: ${attachmentNames}` : null,
+  ]
+    .filter(Boolean)
+    .join("\n");
 }
 
 export function searchItemsLocal(

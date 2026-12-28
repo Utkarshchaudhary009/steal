@@ -133,7 +133,7 @@ export function CollectionIconPicker({
     <div className="w-full space-y-2">
       <div className="flex items-center justify-between gap-2">
         <span className="text-[11px] font-medium text-[#6a6359]">
-          Icons · Reicon ({visible.length})
+          Icon ({visible.length})
         </span>
         <input
           type="text"

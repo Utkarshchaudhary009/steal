@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  contrastRatio,
   darkenHex,
+  hexToRgb,
   hexToSpectrumXY,
   resolveCollectionColor,
   xyToSpectrumHex,
@@ -12,6 +14,7 @@ import {
   mapReferenceRow,
 } from "../src/lib/db/mappers.ts";
 import {
+  buildAgentCopy,
   deriveTitle,
   extractFirstUrl,
   formatBytes,
@@ -19,6 +22,7 @@ import {
   generateSparks,
   getDomain,
   hasWhyChip,
+  pluralize,
   searchItemsLocal,
   stripFirstUrl,
   toggleWhyChip,
@@ -74,6 +78,31 @@ describe("colors & spectrum picker math", () => {
     });
     assert.equal(yellow.front, "#ffd428");
   });
+
+  it("keeps custom magenta readable with >= 4.5:1 text and subtext contrast", () => {
+    const magenta = resolveCollectionColor({
+      colorId: "stone",
+      customHex: "#ed38f0",
+    });
+    assert.equal(magenta.textInk, "#181614");
+    assert.ok(contrastRatio(magenta.front, magenta.textInk) >= 4.5);
+
+    const rgba = /^rgba\((\d+),\s*(\d+),\s*(\d+),\s*([\d.]+)\)$/.exec(
+      magenta.subInk,
+    );
+    assert.ok(rgba, `expected rgba subInk, got ${magenta.subInk}`);
+    const ink = [Number(rgba[1]), Number(rgba[2]), Number(rgba[3])];
+    const alpha = Number(rgba[4]);
+    const bg = hexToRgb(magenta.front);
+    const toHex = (v: number) => Math.round(v).toString(16).padStart(2, "0");
+    const blended = `#${toHex(ink[0] * alpha + bg[0] * (1 - alpha))}${toHex(
+      ink[1] * alpha + bg[1] * (1 - alpha),
+    )}${toHex(ink[2] * alpha + bg[2] * (1 - alpha))}`;
+    assert.ok(
+      contrastRatio(blended, magenta.front) >= 4.5,
+      `subInk contrast was ${contrastRatio(blended, magenta.front).toFixed(2)}`,
+    );
+  });
 });
 
 describe("item helpers & search evidence", () => {
@@ -95,6 +124,38 @@ describe("item helpers & search evidence", () => {
     assert.equal(why, "Layout, Motion");
     why = toggleWhyChip(why, "Layout");
     assert.equal(why, "Motion");
+  });
+
+  it("toggles Why chips after sentence punctuation back to the original text", () => {
+    const original = "Love the grid. So calm.";
+    const withChip = toggleWhyChip(original, "Layout");
+    assert.equal(withChip, "Love the grid. So calm. Layout");
+    assert.equal(toggleWhyChip(withChip, "Layout"), original);
+  });
+
+  it("pluralizes counts for 0, 1, and 2", () => {
+    assert.equal(pluralize(0, "item"), "0 items");
+    assert.equal(pluralize(1, "item"), "1 item");
+    assert.equal(pluralize(2, "item"), "2 items");
+    assert.equal(pluralize(2, "match", "matches"), "2 matches");
+  });
+
+  it("builds complete agent copy with transcript, lenses, and attachment names", () => {
+    const item = {
+      ...SEED_ITEMS[0],
+      voiceMemo: {
+        durationSec: 12,
+        transcriptStatus: "ready" as const,
+        note: "Keep the dock quiet.",
+      },
+    };
+    const copy = buildAgentCopy(item, "Hero & Nav");
+    assert.match(copy, /^ref_id: ref-dia-01$/m);
+    assert.match(copy, /^collection: Hero & Nav$/m);
+    assert.match(copy, /^why_saved: Floating pill chrome/m);
+    assert.match(copy, /^transcript: Keep the dock quiet\.$/m);
+    assert.match(copy, /^lenses:\n- Receipts:/m);
+    assert.match(copy, /^attachments: dia-hero\.svg, dia-sidebar\.svg$/m);
   });
 
   it("derives concise titles and formats bytes/timers", () => {
