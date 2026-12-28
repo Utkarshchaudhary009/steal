@@ -4,9 +4,7 @@ import {
   ArrowLeft,
   Check,
   ChevronRight,
-  Cloud,
   FolderPlus,
-  LogOut,
   RotateCcw,
   Search,
   Settings,
@@ -28,7 +26,6 @@ import {
   winkfoldUrl,
 } from "@/lib/items";
 import { SEED_COLLECTIONS, SEED_ITEMS } from "@/lib/seed-data";
-import { createSupabaseBrowserClient } from "@/lib/supabase/browser";
 import type {
   Attachment,
   BootstrapPayload,
@@ -45,6 +42,7 @@ import type {
 import { WINKFOLD_PACKS } from "@/lib/types";
 import { isUuid } from "@/lib/validation";
 import { CaptureComposer } from "./capture-composer";
+import { ClerkAuthControls, ClerkSessionSync } from "./clerk-auth-controls";
 import { CollectionView } from "./collection-view";
 import { CreateCollectionForm } from "./create-collection-sheet";
 import { playSound, triggerHaptic } from "./feedback";
@@ -105,15 +103,11 @@ function revokeAttachmentUrl(att?: Attachment) {
   }
 }
 
-export function StealApp() {
+export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
   const [dataMode, setDataMode] = useState<DataMode>("local");
   const [authenticated, setAuthenticated] = useState(false);
   const [userEmail, setUserEmail] = useState<string | null>(null);
   const [hydrated, setHydrated] = useState(false);
-
-  const [authEmail, setAuthEmail] = useState("");
-  const [authSending, setAuthSending] = useState(false);
-  const [authSent, setAuthSent] = useState(false);
 
   const [collections, setCollections] =
     useState<Collection[]>(SEED_COLLECTIONS);
@@ -214,6 +208,7 @@ export function StealApp() {
   >(new Map());
   const allowLocalPersistRef = useRef(false);
   const lastRefreshAtRef = useRef(0);
+  const bootstrapSeqRef = useRef(0);
   const timersRef = useRef<Set<number>>(new Set());
   const longPressTimerRef = useRef<number | null>(null);
   const longPressOriginRef = useRef<{ x: number; y: number } | null>(null);
@@ -259,47 +254,45 @@ export function StealApp() {
     setPitchBars(IDLE_PITCH_BARS);
   }, []);
 
-  // Bootstrap from /api/bootstrap (uses real Supabase if configured & signed in, otherwise localStorage).
-  useEffect(() => {
-    let cancelled = false;
-
-    const loadLocalFallback = () => {
-      try {
-        const raw = window.localStorage.getItem(LOCAL_STORAGE_KEY);
-        if (raw) {
-          const parsed = JSON.parse(raw) as Partial<LocalSnapshot>;
-          if (
-            Array.isArray(parsed.collections) &&
-            parsed.collections.length > 0
-          ) {
-            setCollections(parsed.collections);
-          }
-          if (Array.isArray(parsed.items)) {
-            setItems(parsed.items);
-          }
-          if (typeof parsed.soundOn === "boolean") setSoundOn(parsed.soundOn);
-          if (
-            parsed.avatarPack &&
-            WINKFOLD_PACKS.some((p) => p.id === parsed.avatarPack)
-          ) {
-            setAvatarPack(parsed.avatarPack);
-          }
+  const loadLocalFallback = useCallback(() => {
+    try {
+      const raw = window.localStorage.getItem(LOCAL_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<LocalSnapshot>;
+        if (
+          Array.isArray(parsed.collections) &&
+          parsed.collections.length > 0
+        ) {
+          setCollections(parsed.collections);
         }
-      } catch {
-        // Ignore malformed local cache and use seed items.
+        if (Array.isArray(parsed.items)) {
+          setItems(parsed.items);
+        }
+        if (typeof parsed.soundOn === "boolean") setSoundOn(parsed.soundOn);
+        if (
+          parsed.avatarPack &&
+          WINKFOLD_PACKS.some((p) => p.id === parsed.avatarPack)
+        ) {
+          setAvatarPack(parsed.avatarPack);
+        }
       }
-    };
+    } catch {
+      // Ignore malformed local cache and use seed items.
+    }
+  }, []);
 
+  const fetchBootstrap = useCallback(() => {
+    const seq = ++bootstrapSeqRef.current;
     void fetch("/api/bootstrap", { cache: "no-store" })
       .then((res) =>
         res.ok ? (res.json() as Promise<BootstrapPayload>) : null,
       )
       .then((payload) => {
-        if (cancelled) return;
+        if (seq !== bootstrapSeqRef.current) return;
         if (payload?.mode === "supabase") {
           setDataMode("supabase");
           setAuthenticated(payload.authenticated);
-          setUserEmail(payload.userEmail ?? null);
+          if (payload.userEmail) setUserEmail(payload.userEmail);
           if (payload.authenticated) {
             setCollections(
               payload.collections.length > 0
@@ -322,16 +315,20 @@ export function StealApp() {
         setHydrated(true);
       })
       .catch(() => {
-        if (cancelled) return;
+        if (seq !== bootstrapSeqRef.current) return;
         loadLocalFallback();
         allowLocalPersistRef.current = true;
         setHydrated(true);
       });
+  }, [loadLocalFallback]);
 
+  // Bootstrap from /api/bootstrap (uses real Supabase if configured & signed in, otherwise localStorage).
+  useEffect(() => {
+    fetchBootstrap();
     return () => {
-      cancelled = true;
+      bootstrapSeqRef.current += 1;
     };
-  }, []);
+  }, [fetchBootstrap]);
 
   // Persist local changes when browsing unauthenticated or in local mode (never writes signed-out Supabase data).
   useEffect(() => {
@@ -1599,35 +1596,8 @@ export function StealApp() {
     }).catch(() => {});
   };
 
-  const handleMagicLinkSignIn = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const email = authEmail.trim();
-    if (!email) return;
-    const supabase = createSupabaseBrowserClient();
-    if (!supabase) return;
-    setAuthSending(true);
-    try {
-      const { error } = await supabase.auth.signInWithOtp({
-        email,
-        options: {
-          emailRedirectTo: `${window.location.origin}/api/auth/callback`,
-        },
-      });
-      if (error) {
-        showToast(error.message, true);
-      } else {
-        setAuthSent(true);
-        showToast("Check your email for sign-in link");
-      }
-    } finally {
-      setAuthSending(false);
-    }
-  };
-
-  const handleSignOut = async () => {
-    const supabase = createSupabaseBrowserClient();
-    if (supabase) await supabase.auth.signOut();
-    // Disable local persistence and wipe private in-memory state immediately.
+  const clearPrivateState = useCallback(() => {
+    bootstrapSeqRef.current += 1;
     allowLocalPersistRef.current = false;
     if (undoTimerRef.current) window.clearTimeout(undoTimerRef.current);
     pendingUndoCommitRef.current = null;
@@ -1643,8 +1613,17 @@ export function StealApp() {
     setQuery("");
     setSearchKind("all");
     setAccountOpen(false);
+  }, []);
+
+  const handleSignedOut = useCallback(() => {
+    clearPrivateState();
     showToast("Signed out");
-  };
+  }, [clearPrivateState, showToast]);
+
+  const handleClerkSessionChange = useCallback(() => {
+    clearPrivateState();
+    fetchBootstrap();
+  }, [clearPrivateState, fetchBootstrap]);
 
   const localSearchResults = useMemo(
     () => searchItemsLocal(items, collectionMap, query, searchKind),
@@ -1719,6 +1698,12 @@ export function StealApp() {
 
   return (
     <div className="relative min-h-screen bg-[#f6f2ea] text-[#181614] antialiased selection:bg-[#181614] selection:text-[#f6f2ea]">
+      {clerkEnabled && (
+        <ClerkSessionSync
+          onSessionChange={handleClerkSessionChange}
+          onEmailChange={setUserEmail}
+        />
+      )}
       <input
         ref={detailMediaInputRef}
         type="file"
@@ -1842,46 +1827,12 @@ export function StealApp() {
               </div>
 
               <div className="mt-2 border-t border-[#ece5d7] pt-2.5">
-                {dataMode === "supabase" ? (
-                  authenticated ? (
-                    <button
-                      type="button"
-                      onClick={() => void handleSignOut()}
-                      className="flex min-h-[38px] w-full items-center justify-between rounded-xl px-2.5 text-xs font-medium text-[#575045] hover:bg-[#f0e9db] hover:text-[#181614]"
-                    >
-                      <span className="inline-flex items-center gap-1.5">
-                        <Cloud className="h-3.5 w-3.5 text-emerald-600" />
-                        Synced with Supabase
-                      </span>
-                      <LogOut className="h-3.5 w-3.5" />
-                    </button>
-                  ) : authSent ? (
-                    <p className="rounded-xl bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
-                      Sign-in link sent to {authEmail}.
-                    </p>
-                  ) : (
-                    <form
-                      onSubmit={(e) => void handleMagicLinkSignIn(e)}
-                      className="flex gap-1.5"
-                    >
-                      <input
-                        type="email"
-                        required
-                        value={authEmail}
-                        onChange={(e) => setAuthEmail(e.target.value)}
-                        placeholder="you@email.com"
-                        aria-label="Email for magic link sign in"
-                        className="h-9 min-w-0 flex-1 rounded-full border border-[#dfd6c5] bg-white px-3 text-xs text-[#181614] placeholder:text-[#8a8173] focus:border-[#d6b22d] focus:outline-none"
-                      />
-                      <button
-                        type="submit"
-                        disabled={authSending}
-                        className="h-9 shrink-0 rounded-full bg-[#181614] px-3 text-xs font-semibold text-white"
-                      >
-                        {authSending ? "…" : "Sync"}
-                      </button>
-                    </form>
-                  )
+                {dataMode === "supabase" && clerkEnabled ? (
+                  <ClerkAuthControls
+                    authenticated={authenticated}
+                    onSignedOut={handleSignedOut}
+                    onError={(msg) => showToast(msg, true)}
+                  />
                 ) : (
                   <p className="flex items-center gap-1.5 px-1 text-[11px] text-[#7a7367]">
                     <span className="h-1.5 w-1.5 rounded-full bg-[#d6b22d]" />

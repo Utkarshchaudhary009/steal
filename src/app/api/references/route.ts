@@ -16,13 +16,10 @@ export async function GET(request: Request) {
   const limit = Number.isFinite(limitRaw) ? limitRaw : 100;
 
   try {
-    const unsorted = await ensureUnsortedCollection(
-      auth.supabase,
-      auth.user.id,
-    );
+    const unsorted = await ensureUnsortedCollection(auth.supabase, auth.userId);
     const items = await listReferences(
       auth.supabase,
-      auth.user.id,
+      auth.userId,
       unsorted.id,
       limit,
     );
@@ -50,13 +47,10 @@ export async function POST(request: Request) {
   }
 
   try {
-    const unsorted = await ensureUnsortedCollection(
-      auth.supabase,
-      auth.user.id,
-    );
+    const unsorted = await ensureUnsortedCollection(auth.supabase, auth.userId);
     const item = await createReference(
       auth.supabase,
-      auth.user.id,
+      auth.userId,
       parsed.data,
       unsorted.id,
     );

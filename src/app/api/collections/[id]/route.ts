@@ -33,7 +33,7 @@ export async function PATCH(
   try {
     const collection = await updateCollection(
       auth.supabase,
-      auth.user.id,
+      auth.userId,
       id,
       parsed.data,
     );
@@ -66,7 +66,7 @@ export async function DELETE(
   }
 
   try {
-    await deleteCollection(auth.supabase, auth.user.id, id);
+    await deleteCollection(auth.supabase, auth.userId, id);
     return NextResponse.json({ ok: true });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Database error";

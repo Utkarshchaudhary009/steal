@@ -28,13 +28,10 @@ export async function GET(request: Request) {
   const collectionId = rawCol ?? null;
 
   try {
-    const unsorted = await ensureUnsortedCollection(
-      auth.supabase,
-      auth.user.id,
-    );
+    const unsorted = await ensureUnsortedCollection(auth.supabase, auth.userId);
     const matches = await searchReferences(
       auth.supabase,
-      auth.user.id,
+      auth.userId,
       unsorted.id,
       { query, kind, collectionId, limit: 50 },
     );

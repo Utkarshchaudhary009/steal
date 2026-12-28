@@ -8,7 +8,7 @@ export async function GET() {
   if (!auth.ok) return auth.response;
 
   try {
-    const collections = await listCollections(auth.supabase, auth.user.id);
+    const collections = await listCollections(auth.supabase, auth.userId);
     return NextResponse.json({ collections });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Database error";
@@ -35,7 +35,7 @@ export async function POST(request: Request) {
   try {
     const collection = await createCollection(
       auth.supabase,
-      auth.user.id,
+      auth.userId,
       parsed.data,
     );
     return NextResponse.json({ collection }, { status: 201 });
