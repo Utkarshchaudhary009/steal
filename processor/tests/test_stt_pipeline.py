@@ -168,6 +168,14 @@ class SttRunnerTests(unittest.TestCase):
         self.assertEqual(stt_runner.resolve_threads("abc", cpu_count=8), 4)
         self.assertEqual(stt_runner.resolve_threads("2", cpu_count=8), 2)
 
+    def test_resolve_silence_threshold_validates_bounds(self) -> None:
+        self.assertEqual(stt_runner.resolve_silence_threshold(""), stt_runner.DEFAULT_SILENCE_PEAK_RMS_THRESHOLD)
+        self.assertEqual(stt_runner.resolve_silence_threshold("0.0"), 0.0)
+        self.assertEqual(stt_runner.resolve_silence_threshold("0.001"), 0.001)
+        self.assertEqual(stt_runner.resolve_silence_threshold("-0.1"), stt_runner.DEFAULT_SILENCE_PEAK_RMS_THRESHOLD)
+        self.assertEqual(stt_runner.resolve_silence_threshold("nan"), stt_runner.DEFAULT_SILENCE_PEAK_RMS_THRESHOLD)
+        self.assertEqual(stt_runner.resolve_silence_threshold("bad"), stt_runner.DEFAULT_SILENCE_PEAK_RMS_THRESHOLD)
+
 
 class WorkerServerTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -356,6 +364,8 @@ def make_mock_supabase_handler(state: MockSupabaseState):
                     rows = [dict(r) for r in state.jobs if self._match(r, filters)]
                     if qs.get("order") == ["created_at.asc"]:
                         rows.sort(key=lambda r: r.get("created_at", ""))
+                    elif qs.get("order") == ["created_at.desc"]:
+                        rows.sort(key=lambda r: r.get("created_at", ""), reverse=True)
                     if "offset" in qs:
                         rows = rows[int(qs["offset"][0]) :]
                     if "limit" in qs:
@@ -554,6 +564,26 @@ class JobWorkerTests(unittest.TestCase):
         ):
             self.assertEqual(worker.process_one(), "completed")
         self.assertEqual(self.state.transcripts["r-ok"]["text"], "page two")
+
+    def test_newest_first_fallback_prevents_starvation_past_page_cap(self) -> None:
+        # 55 stalled older jobs > 25*2=50 FIFO scan cap must NOT starve a newer ready job.
+        worker = job_worker.TranscriptionJobWorker(self.db, "http://127.0.0.1:1/transcribe", "secret", worker_id="w1", candidate_window=2)
+        for i in range(55):
+            rid = f"r-old-{i:03d}"
+            self.state.references[rid] = {"id": rid, "user_id": "u1", "status": "pending", "last_error": None}
+            self.state.jobs.append({"id": f"j-old-{i:03d}", "reference_id": rid, "user_id": "u1", "job_type": "transcribe_media", "status": "pending", "attempts": 0, "max_attempts": 3, "created_at": f"2026-12-28T00:{i:02d}:00+00:00"})
+        self.state.references["r-newest"] = {"id": "r-newest", "user_id": "u1", "status": "pending", "last_error": None}
+        self.state.jobs.append({"id": "j-newest", "reference_id": "r-newest", "user_id": "u1", "job_type": "transcribe_media", "status": "pending", "attempts": 0, "max_attempts": 3, "created_at": "2026-12-28T02:00:00+00:00"})
+        self.state.assets.append({"id": "a-newest", "reference_id": "r-newest", "user_id": "u1", "kind": "audio_derived", "bucket": "steal-assets", "storage_path": "u1/r-newest/n.wav", "mime_type": "audio/wav", "size_bytes": 4})
+        self.state.objects["u1/r-newest/n.wav"] = b"wav!"
+
+        with mock.patch.object(
+            job_worker,
+            "call_transcribe_endpoint",
+            return_value=(200, {"status": "completed", "provider": "transcribe-cpp", "model": "cohere-transcribe-2.0-nano", "language": "en", "text": "rescued", "segments": []}),
+        ):
+            self.assertEqual(worker.process_one(), "completed")
+        self.assertEqual(self.state.transcripts["r-newest"]["text"], "rescued")
 
     def test_unsupported_mime_terminal_and_reference_not_failed_after_transcript(self) -> None:
         self.state.references["r-mime"] = {"id": "r-mime", "user_id": "u1", "status": "pending", "last_error": None}

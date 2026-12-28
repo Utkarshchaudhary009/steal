@@ -6,16 +6,18 @@ Invoked via:
 
 Guarantees:
 - Pure JSON on stdout (native backend logs are suppressed / redirected away from fd 1).
-- Peak-frame RMS silence pre-gate (never drops quiet speech in a long recording).
+- Configurable peak-frame RMS silence pre-gate (defaults to -66 dBFS to preserve quiet speech).
 - Silero VAD v6.2 speech gating with overlapping range merge (zero silence hallucinations).
 - Auto mode (language=None) when --language is omitted or "auto".
 - Never invents (0, 0) timestamps when a backend omits them.
 - Never logs audio bytes, transcripts, or secrets.
+- Requires numpy<3 and transcribe-cpp==0.6.0 in production (isolated runner venv).
 """
 
 from __future__ import annotations
 
 import argparse
+import array
 import contextlib
 import json
 import math
@@ -27,8 +29,21 @@ SAMPLE_RATE = 16000
 FRAME_SAMPLES = 512
 MAX_CHUNK_SAMPLES = 30 * SAMPLE_RATE
 MAX_WAV_DATA_BYTES = 200 * 1024 * 1024
-SILENCE_PEAK_RMS_THRESHOLD = 0.002  # ~ -54 dBFS per 32 ms frame
+DEFAULT_SILENCE_PEAK_RMS_THRESHOLD = 0.0005  # ~ -66 dBFS per 32 ms frame
+SILENCE_PEAK_RMS_THRESHOLD = DEFAULT_SILENCE_PEAK_RMS_THRESHOLD
 DEFAULT_VAD_FILENAME = "silero-vad-v6.2-F32.gguf"
+
+
+def resolve_silence_threshold(raw: str | None = None) -> float:
+    val = (raw if raw is not None else os.environ.get("STEAL_STT_SILENCE_THRESHOLD", "")).strip()
+    if val:
+        try:
+            parsed = float(val)
+            if math.isfinite(parsed) and 0.0 <= parsed <= 1.0:
+                return parsed
+        except ValueError:
+            pass
+    return DEFAULT_SILENCE_PEAK_RMS_THRESHOLD
 
 
 def resolve_threads(raw: str | None = None, cpu_count: int | None = None) -> int:
@@ -115,19 +130,21 @@ def peak_frame_rms_from_pcm16(pcm16_bytes: bytes, frame_samples: int = FRAME_SAM
                     max_rms = tail_rms
         return max_rms
     except ImportError:
-        count = total_samples
+        # Pure-Python fallback (numpy<3 is required in production). Use C-backed array.array
+        # min/max as a fast bound so quiet/silent frames skip the per-sample RMS sum.
+        samples_arr = array.array("h")
+        samples_arr.frombytes(pcm16_bytes[: total_samples * 2])
+        if sys.byteorder != "little":
+            samples_arr.byteswap()
         step = max(1, frame_samples)
         max_rms = 0.0
-        for start in range(0, count, step):
-            end = min(count, start + step)
-            n = end - start
-            sum_sq = 0.0
-            off = start * 2
-            for _ in range(n):
-                val = struct.unpack_from("<h", pcm16_bytes, off)[0] / 32768.0
-                sum_sq += val * val
-                off += 2
-            rms = math.sqrt(sum_sq / n)
+        for start in range(0, total_samples, step):
+            frame = samples_arr[start : start + step]
+            peak_abs = max(abs(max(frame)), abs(min(frame)))
+            if peak_abs == 0 or (peak_abs / 32768.0) <= max_rms:
+                continue
+            sum_sq = sum(v * v for v in frame)
+            rms = math.sqrt(sum_sq / len(frame)) / 32768.0
             if rms > max_rms:
                 max_rms = rms
         return max_rms
@@ -259,7 +276,9 @@ def main(argv: list[str] | None = None) -> int:
     if total_samples == 0:
         return emit_json({"text": "", "language": "", "segments": [], "error": "no_speech_detected"}, 0)
 
-    if peak_frame_rms_from_pcm16(pcm16_bytes) < SILENCE_PEAK_RMS_THRESHOLD:
+    peak_rms = peak_frame_rms_from_pcm16(pcm16_bytes)
+    silence_threshold = resolve_silence_threshold()
+    if peak_rms == 0.0 or peak_rms < silence_threshold:
         return emit_json({"text": "", "language": "", "segments": [], "error": "no_speech_detected"}, 0)
 
     duration_ms = int(round((total_samples * 1000.0) / SAMPLE_RATE))

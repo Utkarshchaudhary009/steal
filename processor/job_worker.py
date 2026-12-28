@@ -492,8 +492,10 @@ class TranscriptionJobWorker:
         )
         return "requeued" if updated else "lock_lost"
 
-    def _iter_pending_jobs(self, max_pages: int = 10):
-        # Paginate past jobs whose asset upload is still in flight so stalled uploads never starve ready jobs.
+    def _iter_pending_jobs(self, max_pages: int = 25):
+        # Primary FIFO scan: paginate past jobs whose asset upload is still in flight.
+        seen_ids: set[str] = set()
+        hit_page_cap = False
         for page in range(max_pages):
             offset = page * self.candidate_window
             q = (
@@ -506,11 +508,33 @@ class TranscriptionJobWorker:
             )
             code, jobs = self.db.request_json("GET", q)
             if code != 200 or not isinstance(jobs, list) or not jobs:
-                return
+                break
             for job in jobs:
+                if isinstance(job, dict):
+                    jid = str(job.get("id") or "")
+                    if jid:
+                        seen_ids.add(jid)
                 yield job
             if len(jobs) < self.candidate_window:
-                return
+                break
+            if page == max_pages - 1:
+                hit_page_cap = True
+        # Fallback newest-first pass: even if >max_pages*window old jobs stall without assets,
+        # brand-new ready uploads are still picked up immediately instead of starving forever.
+        if hit_page_cap:
+            q = (
+                "/rest/v1/processing_jobs?select=id,reference_id,user_id,job_type,status,attempts,max_attempts,created_at"
+                "&job_type=eq.transcribe_media"
+                "&status=eq.pending"
+                "&order=created_at.desc"
+                f"&limit={self.candidate_window}"
+            )
+            code, jobs = self.db.request_json("GET", q)
+            if code == 200 and isinstance(jobs, list):
+                for job in jobs:
+                    if isinstance(job, dict) and str(job.get("id") or "") in seen_ids:
+                        continue
+                    yield job
 
     def process_one(self) -> str:
         self.recover_stale_locks()
