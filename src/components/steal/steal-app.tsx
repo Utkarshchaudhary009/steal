@@ -103,6 +103,74 @@ function revokeAttachmentUrl(att?: Attachment) {
   }
 }
 
+async function uploadReferenceAsset(
+  referenceId: string,
+  file: File,
+  durationSec?: number,
+): Promise<Attachment & { audioUrl?: string }> {
+  const prepRes = await fetch(`/api/references/${referenceId}/assets`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      action: "prepare",
+      name: file.name,
+      size: file.size,
+      mimeType: file.type || "application/octet-stream",
+      durationSec,
+    }),
+  });
+  if (!prepRes.ok) {
+    const errBody = (await prepRes.json().catch(() => null)) as {
+      error?: string;
+    } | null;
+    throw new Error(errBody?.error || "Upload failed");
+  }
+  const prepared = (await prepRes.json()) as {
+    storagePath: string;
+    signedUrl: string;
+    mimeType: string;
+  };
+
+  const body =
+    file.type === prepared.mimeType
+      ? file
+      : file.slice(0, file.size, prepared.mimeType);
+  const putRes = await fetch(prepared.signedUrl, {
+    method: "PUT",
+    headers: {
+      "Content-Type": prepared.mimeType,
+      "x-upsert": "false",
+    },
+    body,
+  });
+  if (!putRes.ok) {
+    throw new Error("Storage upload failed");
+  }
+
+  const completeRes = await fetch(`/api/references/${referenceId}/assets`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      action: "complete",
+      storagePath: prepared.storagePath,
+      name: file.name,
+      mimeType: prepared.mimeType,
+      durationSec,
+    }),
+  });
+  if (!completeRes.ok) {
+    const errBody = (await completeRes.json().catch(() => null)) as {
+      error?: string;
+    } | null;
+    throw new Error(errBody?.error || "Upload failed");
+  }
+  const data = (await completeRes.json()) as {
+    attachment?: Attachment & { audioUrl?: string };
+  };
+  if (!data.attachment) throw new Error("Upload failed");
+  return data.attachment;
+}
+
 export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
   const [dataMode, setDataMode] = useState<DataMode>("local");
   const [authenticated, setAuthenticated] = useState(false);
@@ -933,24 +1001,8 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
     }));
     if (isRemoteSynced && isUuid(itemId)) {
       for (const f of files.filter((x) => validIds.has(x.tempId))) {
-        const fd = new FormData();
-        fd.append("file", f.file);
-        void fetch(`/api/references/${itemId}/assets`, {
-          method: "POST",
-          body: fd,
-        })
-          .then(async (res) => {
-            if (!res.ok) {
-              const errBody = (await res.json().catch(() => null)) as {
-                error?: string;
-              } | null;
-              throw new Error(errBody?.error || "Upload failed");
-            }
-            return res.json() as Promise<{ attachment?: Attachment }>;
-          })
-          .then((data) => {
-            const uploaded = data?.attachment;
-            if (!uploaded) throw new Error("Upload failed");
+        void uploadReferenceAsset(itemId, f.file)
+          .then((uploaded) => {
             setItems((prev) =>
               prev.map((it) =>
                 it.id !== itemId
@@ -1199,16 +1251,8 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
         // Upload attachments to private Storage bucket after canonical reference exists.
         const failedUploads: string[] = [];
         for (const { att, file } of capturedFiles) {
-          const fd = new FormData();
-          fd.append("file", file);
-          const up = await fetch(`/api/references/${created.id}/assets`, {
-            method: "POST",
-            body: fd,
-          });
-          if (up.ok) {
-            const { attachment } = (await up.json()) as {
-              attachment: Attachment;
-            };
+          try {
+            const attachment = await uploadReferenceAsset(created.id, file);
             setItems((prev) =>
               prev.map((it) =>
                 it.id !== created.id
@@ -1221,7 +1265,7 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
                     },
               ),
             );
-          } else {
+          } catch {
             failedUploads.push(att.name);
             revokeAttachmentUrl(att);
             setItems((prev) =>
@@ -1243,22 +1287,15 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
         }
 
         if (capturedAudio && capturedMemo) {
-          const fd = new FormData();
-          fd.append(
-            "file",
-            new File([capturedAudio], "voice-memo.webm", {
+          try {
+            const memoFile = new File([capturedAudio], "voice-memo.webm", {
               type: capturedAudio.type || "audio/webm",
-            }),
-          );
-          fd.append("durationSec", String(capturedMemo.durationSec));
-          const audioUp = await fetch(`/api/references/${created.id}/assets`, {
-            method: "POST",
-            body: fd,
-          });
-          if (audioUp.ok) {
-            const { attachment } = (await audioUp.json()) as {
-              attachment: Attachment & { audioUrl?: string };
-            };
+            });
+            const attachment = await uploadReferenceAsset(
+              created.id,
+              memoFile,
+              capturedMemo.durationSec,
+            );
             if (
               attachment.audioUrl &&
               capturedMemo.audioUrl?.startsWith("blob:")
@@ -1279,7 +1316,7 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
                     },
               ),
             );
-          } else {
+          } catch {
             showToast("Voice memo upload failed", true);
           }
         }
