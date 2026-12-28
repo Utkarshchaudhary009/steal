@@ -85,13 +85,18 @@ export function SpectrumColorPicker({
               }}
               aria-label={`Color ${FOLDER_COLORS[cid].label}`}
               aria-pressed={active}
-              className={`h-7 w-7 shrink-0 rounded-full border border-black/10 border-b-2 border-b-black/20 shadow-[0_2px_5px_rgba(24,20,14,0.16)] transition-transform duration-150 active:translate-y-[1px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#181614] focus-visible:ring-offset-2 ${
-                active
-                  ? "scale-105 ring-2 ring-[#181614] ring-offset-2"
-                  : "hover:-translate-y-0.5 hover:scale-105"
-              }`}
-              style={{ backgroundColor: FOLDER_COLORS[cid].front }}
-            />
+              className="group flex h-11 w-11 shrink-0 items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#181614] focus-visible:ring-offset-2"
+            >
+              <span
+                aria-hidden="true"
+                className={`h-7 w-7 rounded-full border border-black/10 border-b-2 border-b-black/20 shadow-[0_2px_5px_rgba(24,20,14,0.16)] transition-transform duration-150 ${
+                  active
+                    ? "scale-105 ring-2 ring-[#181614] ring-offset-2"
+                    : "group-hover:-translate-y-0.5 group-hover:scale-105"
+                }`}
+                style={{ backgroundColor: FOLDER_COLORS[cid].front }}
+              />
+            </button>
           );
         })}
 
@@ -105,36 +110,45 @@ export function SpectrumColorPicker({
               ? `Custom color ${activeHex.toUpperCase()}`
               : "Custom color spectrum"
           }
-          className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-black/15 border-b-2 border-b-black/25 p-0 shadow-[0_2px_6px_rgba(24,20,14,0.18)] transition-transform duration-150 active:translate-y-[1px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#181614] focus-visible:ring-offset-2 ${
-            isCustom
-              ? "scale-105 ring-2 ring-[#181614] ring-offset-2"
-              : "hover:-translate-y-0.5 hover:scale-105"
-          }`}
-          style={{
-            background: isCustom
-              ? activeHex
-              : "conic-gradient(from 90deg, #ff6b6b, #ffd428, #48d292, #4dabf7, #b197fc, #ff6b9d, #ff6b6b)",
-          }}
+          className="group flex h-11 w-11 shrink-0 items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#181614] focus-visible:ring-offset-2"
         >
-          {isCustom ? (
-            <Palette
-              className="h-3.5 w-3.5 shrink-0"
-              strokeWidth={2.3}
-              style={{ color: liveTheme.textInk }}
-            />
-          ) : open ? (
-            <X
-              className="h-3.5 w-3.5 shrink-0 text-white"
-              strokeWidth={2.8}
-              style={{ filter: "drop-shadow(0 1px 1.5px rgba(0,0,0,0.45))" }}
-            />
-          ) : (
-            <Plus
-              className="h-3.5 w-3.5 shrink-0 text-white"
-              strokeWidth={2.8}
-              style={{ filter: "drop-shadow(0 1px 1.5px rgba(0,0,0,0.45))" }}
-            />
-          )}
+          <span
+            aria-hidden="true"
+            className={`flex h-7 w-7 items-center justify-center rounded-full border border-black/15 border-b-2 border-b-black/25 p-0 shadow-[0_2px_6px_rgba(24,20,14,0.18)] transition-transform duration-150 ${
+              isCustom
+                ? "scale-105 ring-2 ring-[#181614] ring-offset-2"
+                : "group-hover:-translate-y-0.5 group-hover:scale-105"
+            }`}
+            style={{
+              background: isCustom
+                ? activeHex
+                : "conic-gradient(from 90deg, #ff6b6b, #ffd428, #48d292, #4dabf7, #b197fc, #ff6b9d, #ff6b6b)",
+            }}
+          >
+            {isCustom ? (
+              <Palette
+                className="h-3.5 w-3.5 shrink-0"
+                strokeWidth={2.3}
+                style={{ color: liveTheme.textInk }}
+              />
+            ) : open ? (
+              <X
+                className="h-3.5 w-3.5 shrink-0 text-white"
+                strokeWidth={2.8}
+                style={{
+                  filter: "drop-shadow(0 1px 1.5px rgba(0,0,0,0.45))",
+                }}
+              />
+            ) : (
+              <Plus
+                className="h-3.5 w-3.5 shrink-0 text-white"
+                strokeWidth={2.8}
+                style={{
+                  filter: "drop-shadow(0 1px 1.5px rgba(0,0,0,0.45))",
+                }}
+              />
+            )}
+          </span>
         </button>
       </div>
 

@@ -155,33 +155,39 @@ export function SearchStudio({
                 <p className="mb-2.5 text-[12px] font-semibold text-[#6a6359]">
                   Jump to collection
                 </p>
-                <div className="steal-no-scrollbar -mx-5 flex gap-2 overflow-x-auto px-5 pb-1">
-                  {collections.map((c) => {
-                    const ct = resolveCollectionColor(c);
-                    return (
-                      <button
-                        key={c.id}
-                        type="button"
-                        onClick={() => onOpenCollection(c.id)}
-                        className={`inline-flex min-h-[40px] shrink-0 items-center gap-2 rounded-full px-3 text-xs font-semibold text-[#181614] ${TACTILE_LIGHT}`}
-                      >
-                        <span
-                          className="flex h-5 w-5 items-center justify-center rounded-full"
-                          style={{ backgroundColor: ct.front }}
+                <div className="relative -mx-5">
+                  <div className="steal-no-scrollbar flex gap-2 overflow-x-auto px-5 pb-1">
+                    {collections.map((c) => {
+                      const ct = resolveCollectionColor(c);
+                      return (
+                        <button
+                          key={c.id}
+                          type="button"
+                          onClick={() => onOpenCollection(c.id)}
+                          className={`inline-flex min-h-[40px] shrink-0 items-center gap-2 rounded-full px-3 text-xs font-semibold text-[#181614] ${TACTILE_LIGHT}`}
                         >
-                          <FolderGlyph
-                            icon={c.icon}
-                            className="h-3 w-3"
-                            color={ct.textInk}
-                          />
-                        </span>
-                        <span>{c.name}</span>
-                        <span className="text-[11px] font-medium text-[#7a7367] tabular-nums">
-                          {itemsByCollection[c.id]?.length ?? 0}
-                        </span>
-                      </button>
-                    );
-                  })}
+                          <span
+                            className="flex h-5 w-5 items-center justify-center rounded-full"
+                            style={{ backgroundColor: ct.front }}
+                          >
+                            <FolderGlyph
+                              icon={c.icon}
+                              className="h-3 w-3"
+                              color={ct.textInk}
+                            />
+                          </span>
+                          <span>{c.name}</span>
+                          <span className="text-[11px] font-medium text-[#7a7367] tabular-nums">
+                            {itemsByCollection[c.id]?.length ?? 0}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-y-0 right-0 w-14 bg-gradient-to-l from-[#f6f2ea] via-[#f6f2ea]/65 to-transparent"
+                  />
                 </div>
               </section>
 
@@ -192,7 +198,7 @@ export function SearchStudio({
                       Browse by sight
                     </p>
                     <span className="text-[11px] text-[#7a7367] tabular-nums">
-                      {visualItems.length}
+                      {visualItems.length} of {items.length}
                     </span>
                   </div>
                   <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
@@ -345,10 +351,6 @@ export function SearchStudio({
 
               {searchResults.length > 0 && (
                 <section className="space-y-2.5">
-                  <p className="text-[11.5px] font-semibold text-[#6a6359]">
-                    {searchResults.length}{" "}
-                    {searchResults.length === 1 ? "match" : "matches"}
-                  </p>
                   <div className="space-y-2.5">
                     {searchResults.map(({ item, evidence, snippet }, idx) => {
                       const thumb = item.attachments?.find(
@@ -456,7 +458,7 @@ export function SearchStudio({
                     onTick();
                     onHaptic(6);
                   }}
-                  className={`inline-flex min-h-[34px] shrink-0 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-semibold transition-all duration-100 active:translate-y-[1px] ${
+                  className={`inline-flex min-h-[44px] shrink-0 items-center gap-1 rounded-full px-3 text-[11.5px] font-semibold transition-all duration-100 active:translate-y-[1px] ${
                     active ? TACTILE_DARK : `text-[#4a443b] ${TACTILE_LIGHT}`
                   }`}
                 >
@@ -475,7 +477,7 @@ export function SearchStudio({
             <button
               type="button"
               onClick={onClose}
-              aria-label="Back to home"
+              aria-label="Close search"
               className="flex h-11 w-11 shrink-0 items-center justify-center rounded-[14px] border-b-2 border-black bg-[#141513] shadow-xs active:translate-y-[1px]"
             >
               <StealMascot

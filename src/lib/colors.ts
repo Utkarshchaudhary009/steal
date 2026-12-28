@@ -136,6 +136,29 @@ export function hexLuminance(hex: string): number {
   return 0.2126 * r + 0.7152 * g + 0.0722 * b;
 }
 
+const DARK_INK = "#181614";
+const LIGHT_INK = "#ffffff";
+const DARK_INK_RGB: [number, number, number] = [24, 22, 20];
+const LIGHT_INK_RGB: [number, number, number] = [255, 255, 255];
+
+export function contrastRatio(a: string, b: string): number {
+  const la = hexLuminance(a);
+  const lb = hexLuminance(b);
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+}
+
+function compositeInkOnHex(
+  ink: [number, number, number],
+  alpha: number,
+  bgHex: string,
+): string {
+  const [bgR, bgG, bgB] = hexToRgb(bgHex);
+  const toHex = (v: number) => Math.round(v).toString(16).padStart(2, "0");
+  return `#${toHex(ink[0] * alpha + bgR * (1 - alpha))}${toHex(
+    ink[1] * alpha + bgG * (1 - alpha),
+  )}${toHex(ink[2] * alpha + bgB * (1 - alpha))}`;
+}
+
 export function resolveCollectionColor(
   col?: Pick<Collection, "colorId" | "customHex"> | null,
 ): {
@@ -149,12 +172,24 @@ export function resolveCollectionColor(
   if (col?.customHex && /^#[0-9a-f]{6}$/i.test(col.customHex)) {
     const front = col.customHex.toLowerCase();
     const lum = hexLuminance(front);
-    const lightBg = lum > 0.34;
+    const useLightInk =
+      contrastRatio(front, LIGHT_INK) > contrastRatio(front, DARK_INK);
+    const inkRgb = useLightInk ? LIGHT_INK_RGB : DARK_INK_RGB;
+    let subInk = useLightInk ? LIGHT_INK : DARK_INK;
+    for (const alpha of [0.92, 0.96]) {
+      const blended = compositeInkOnHex(inkRgb, alpha, front);
+      if (contrastRatio(blended, front) >= 4.5) {
+        subInk = useLightInk
+          ? `rgba(255,255,255,${alpha})`
+          : `rgba(24,22,20,${alpha})`;
+        break;
+      }
+    }
     return {
       front,
       back: darkenHex(front, 0.2),
-      textInk: lightBg ? "#181614" : "#ffffff",
-      subInk: lightBg ? "rgba(24,22,20,0.68)" : "rgba(255,255,255,0.8)",
+      textInk: useLightInk ? LIGHT_INK : DARK_INK,
+      subInk,
       badgeInk: lum > 0.22 ? darkenHex(front, 0.42) : front,
       dot: front,
     };

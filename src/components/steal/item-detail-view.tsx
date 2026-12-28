@@ -65,6 +65,8 @@ export function ItemDetailView({
   const [editingReceiptKey, setEditingReceiptKey] = useState<string | null>(
     null,
   );
+  const hasAttachments = (item.attachments?.length ?? 0) > 0;
+  const hasPrimaryMedia = hasAttachments || Boolean(item.voiceMemo);
 
   return (
     <div
@@ -116,14 +118,14 @@ export function ItemDetailView({
               <Copy className="h-3.5 w-3.5" />
             )}
             <span className="hidden sm:inline">
-              {copied ? "Copied" : "Copy"}
+              {copied ? "Copied" : "Copy for agent"}
             </span>
           </button>
           <button
             type="button"
             onClick={onDelete}
             aria-label="Delete item"
-            className={`flex h-10 w-10 items-center justify-center rounded-full text-[#6a6359] hover:border-rose-200 hover:border-b-rose-300 hover:bg-rose-50 hover:text-rose-700 ${TACTILE_LIGHT}`}
+            className={`flex h-11 w-11 items-center justify-center rounded-full text-[#6a6359] hover:border-rose-200 hover:border-b-rose-300 hover:bg-rose-50 hover:text-rose-700 ${TACTILE_LIGHT}`}
           >
             <Trash2 className="h-4 w-4" />
           </button>
@@ -160,20 +162,22 @@ export function ItemDetailView({
               {item.kind}
             </span>
             <span>· {item.createdAt}</span>
-            <span aria-hidden="true">·</span>
-            <span className="font-mono text-[10.5px] text-[#7a7367]">
-              {item.id}
-            </span>
           </div>
 
           {collectionPickerOpen && (
-            <div className="steal-pop flex flex-wrap gap-1.5 rounded-2xl border border-[#e6dfd1] bg-[#fbf8f1] p-2.5">
+            <div
+              role="listbox"
+              aria-label="Choose collection"
+              className="steal-pop flex flex-wrap gap-1.5 rounded-2xl border border-[#e6dfd1] bg-[#fbf8f1] p-2.5"
+            >
               {collections.map((c) => {
                 const active = item.collectionId === c.id;
                 return (
                   <button
                     key={c.id}
                     type="button"
+                    role="option"
+                    aria-selected={active}
                     onClick={() => {
                       onUpdateItem((it) => ({ ...it, collectionId: c.id }));
                       setCollectionPickerOpen(false);
@@ -274,6 +278,131 @@ export function ItemDetailView({
           </div>
         </div>
 
+        {hasPrimaryMedia && (
+          <>
+            {item.voiceMemo && (
+              <section className="space-y-2.5 rounded-[20px] border border-[#e6dfd1] bg-white p-4">
+                <p className="text-[11.5px] font-medium text-[#6a6359]">
+                  Voice memo
+                </p>
+                <AudioStrip memo={item.voiceMemo} />
+                <InlineEditableText
+                  value={item.voiceMemo.note ?? ""}
+                  ariaLabel="Voice memo notes"
+                  placeholder="Add a note…"
+                  onChange={(next) =>
+                    onUpdateItem((it) =>
+                      it.voiceMemo
+                        ? {
+                            ...it,
+                            voiceMemo: { ...it.voiceMemo, note: next },
+                          }
+                        : it,
+                    )
+                  }
+                  className="text-[13.5px] leading-relaxed text-[#3a342c]"
+                />
+              </section>
+            )}
+
+            <section className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <p className="text-[11.5px] font-medium text-[#6a6359]">
+                  Media ({item.attachments?.length ?? 0})
+                </p>
+                <button
+                  type="button"
+                  onClick={() => detailMediaInputRef.current?.click()}
+                  className={`inline-flex min-h-[44px] items-center gap-1 rounded-full px-3 text-[11px] font-medium text-[#4a443b] ${TACTILE_LIGHT}`}
+                >
+                  <Plus className="h-3 w-3" />
+                  Add
+                </button>
+              </div>
+
+              {item.attachments && item.attachments.length > 0 && (
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  {item.attachments.map((att) =>
+                    att.kind === "image" && att.previewUrl ? (
+                      <figure
+                        key={att.id}
+                        className="group relative overflow-hidden rounded-[20px] border border-[#e6dfd1] bg-white"
+                      >
+                        <img
+                          src={att.previewUrl}
+                          alt={att.name}
+                          className="h-44 w-full object-cover"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => onRemoveAttachment(att)}
+                          aria-label={`Remove ${att.name}`}
+                          className={`absolute top-2.5 right-2.5 flex h-11 w-11 items-center justify-center rounded-full text-[#181614] opacity-85 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 focus:opacity-100 sm:opacity-0 sm:group-hover:opacity-100 ${TACTILE_LIGHT}`}
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                        <figcaption className="flex items-center justify-between gap-2 px-3 py-2 text-[11.5px]">
+                          <InlineEditableText
+                            value={att.name}
+                            singleLine
+                            ariaLabel="Attachment caption"
+                            onChange={(next) =>
+                              onUpdateItem((it) => ({
+                                ...it,
+                                attachments: it.attachments?.map((a) =>
+                                  a.id === att.id ? { ...a, name: next } : a,
+                                ),
+                              }))
+                            }
+                            className="min-w-0 flex-1 text-[11.5px] font-medium text-[#2b2722]"
+                          />
+                          <span className="shrink-0 text-[10.5px] text-[#7a7367] tabular-nums">
+                            {formatBytes(att.size)}
+                          </span>
+                        </figcaption>
+                      </figure>
+                    ) : (
+                      <div
+                        key={att.id}
+                        className="flex items-center gap-3 rounded-2xl border border-[#e6dfd1] bg-white p-3.5"
+                      >
+                        <Files className="h-5 w-5 shrink-0 text-[#5c554a]" />
+                        <div className="min-w-0 flex-1">
+                          <InlineEditableText
+                            value={att.name}
+                            singleLine
+                            ariaLabel="File name"
+                            onChange={(next) =>
+                              onUpdateItem((it) => ({
+                                ...it,
+                                attachments: it.attachments?.map((a) =>
+                                  a.id === att.id ? { ...a, name: next } : a,
+                                ),
+                              }))
+                            }
+                            className="text-sm font-medium text-[#181614]"
+                          />
+                          <p className="text-xs text-[#6a6359] tabular-nums">
+                            {formatBytes(att.size)}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => onRemoveAttachment(att)}
+                          aria-label={`Remove ${att.name}`}
+                          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[#6a6359] hover:bg-rose-50 hover:text-rose-700"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    ),
+                  )}
+                </div>
+              )}
+            </section>
+          </>
+        )}
+
         <section className="rounded-[20px] border border-[#e6dfd1] bg-white p-4">
           <p className="text-[11.5px] font-medium text-[#6a6359]">Your note</p>
           <InlineEditableText
@@ -314,7 +443,7 @@ export function ItemDetailView({
                     }));
                     onTick();
                   }}
-                  className={`rounded-full px-2.5 py-1 text-[11px] font-medium transition-all duration-100 active:translate-y-[1px] active:border-b active:shadow-none ${
+                  className={`inline-flex min-h-[44px] items-center rounded-full px-3 text-[11px] font-medium transition-all duration-100 active:translate-y-[1px] active:border-b active:shadow-none ${
                     active
                       ? "border border-[#d6b22d] border-b-2 border-b-[#b89515] bg-[#f6e8ae]/85 text-[#181614] shadow-[0_2px_6px_-2px_rgba(184,149,21,0.3)]"
                       : `text-[#575045] ${TACTILE_LIGHT}`
@@ -326,124 +455,6 @@ export function ItemDetailView({
             })}
           </div>
         </section>
-
-        <section className="space-y-2.5">
-          <div className="flex items-center justify-between">
-            <p className="text-[11.5px] font-medium text-[#6a6359]">
-              Media ({item.attachments?.length ?? 0})
-            </p>
-            <button
-              type="button"
-              onClick={() => detailMediaInputRef.current?.click()}
-              className={`inline-flex min-h-[32px] items-center gap-1 rounded-full px-2.5 text-[11px] font-medium text-[#4a443b] ${TACTILE_LIGHT}`}
-            >
-              <Plus className="h-3 w-3" />
-              Add
-            </button>
-          </div>
-
-          {item.attachments && item.attachments.length > 0 && (
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              {item.attachments.map((att) =>
-                att.kind === "image" && att.previewUrl ? (
-                  <figure
-                    key={att.id}
-                    className="group relative overflow-hidden rounded-[20px] border border-[#e6dfd1] bg-white"
-                  >
-                    <img
-                      src={att.previewUrl}
-                      alt={att.name}
-                      className="h-44 w-full object-cover"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => onRemoveAttachment(att)}
-                      aria-label={`Remove ${att.name}`}
-                      className={`absolute top-2.5 right-2.5 flex h-8 w-8 items-center justify-center rounded-full text-[#181614] opacity-85 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 focus:opacity-100 sm:opacity-0 sm:group-hover:opacity-100 ${TACTILE_LIGHT}`}
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
-                    <figcaption className="flex items-center justify-between gap-2 px-3 py-2 text-[11.5px]">
-                      <InlineEditableText
-                        value={att.name}
-                        singleLine
-                        ariaLabel="Attachment caption"
-                        onChange={(next) =>
-                          onUpdateItem((it) => ({
-                            ...it,
-                            attachments: it.attachments?.map((a) =>
-                              a.id === att.id ? { ...a, name: next } : a,
-                            ),
-                          }))
-                        }
-                        className="min-w-0 flex-1 text-[11.5px] font-medium text-[#2b2722]"
-                      />
-                      <span className="shrink-0 text-[10.5px] text-[#7a7367] tabular-nums">
-                        {formatBytes(att.size)}
-                      </span>
-                    </figcaption>
-                  </figure>
-                ) : (
-                  <div
-                    key={att.id}
-                    className="flex items-center gap-3 rounded-2xl border border-[#e6dfd1] bg-white p-3.5"
-                  >
-                    <Files className="h-5 w-5 shrink-0 text-[#5c554a]" />
-                    <div className="min-w-0 flex-1">
-                      <InlineEditableText
-                        value={att.name}
-                        singleLine
-                        ariaLabel="File name"
-                        onChange={(next) =>
-                          onUpdateItem((it) => ({
-                            ...it,
-                            attachments: it.attachments?.map((a) =>
-                              a.id === att.id ? { ...a, name: next } : a,
-                            ),
-                          }))
-                        }
-                        className="text-sm font-medium text-[#181614]"
-                      />
-                      <p className="text-xs text-[#6a6359] tabular-nums">
-                        {formatBytes(att.size)}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => onRemoveAttachment(att)}
-                      aria-label={`Remove ${att.name}`}
-                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#6a6359] hover:bg-rose-50 hover:text-rose-700"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                ),
-              )}
-            </div>
-          )}
-        </section>
-
-        {item.voiceMemo && (
-          <section className="space-y-2.5 rounded-[20px] border border-[#e6dfd1] bg-white p-4">
-            <p className="text-[11.5px] font-medium text-[#6a6359]">
-              Voice memo
-            </p>
-            <AudioStrip memo={item.voiceMemo} />
-            <InlineEditableText
-              value={item.voiceMemo.note ?? ""}
-              ariaLabel="Voice memo notes"
-              placeholder="Add a note…"
-              onChange={(next) =>
-                onUpdateItem((it) =>
-                  it.voiceMemo
-                    ? { ...it, voiceMemo: { ...it.voiceMemo, note: next } }
-                    : it,
-                )
-              }
-              className="text-[13.5px] leading-relaxed text-[#3a342c]"
-            />
-          </section>
-        )}
 
         {item.lenses && item.lenses.length > 0 && (
           <section className="space-y-3">

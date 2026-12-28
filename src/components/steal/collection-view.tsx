@@ -100,7 +100,7 @@ export function CollectionView({
               type="button"
               onClick={onDeleteCollection}
               aria-label="Delete collection"
-              className={`flex h-10 w-10 items-center justify-center rounded-full text-[#6a6359] hover:border-rose-200 hover:border-b-rose-300 hover:bg-rose-50 hover:text-rose-700 ${TACTILE_LIGHT}`}
+              className={`flex h-11 w-11 items-center justify-center rounded-full text-[#6a6359] hover:border-rose-200 hover:border-b-rose-300 hover:bg-rose-50 hover:text-rose-700 ${TACTILE_LIGHT}`}
             >
               <Trash2 className="h-4 w-4" />
             </button>
@@ -123,18 +123,21 @@ export function CollectionView({
                   {collection.name}
                 </h1>
               ) : (
-                <InlineEditableText
-                  value={collection.name}
-                  singleLine
-                  ariaLabel="Collection name"
-                  onChange={(next) => onUpdateCollection({ name: next })}
-                  onBlur={() => {
-                    if (!collection.name.trim()) {
-                      onUpdateCollection({ name: "Untitled collection" });
-                    }
-                  }}
-                  className="text-2xl font-bold tracking-tight hover:bg-white/25 focus:bg-white/40"
-                />
+                <>
+                  <h1 className="sr-only">{collection.name}</h1>
+                  <InlineEditableText
+                    value={collection.name}
+                    singleLine
+                    ariaLabel="Collection name"
+                    onChange={(next) => onUpdateCollection({ name: next })}
+                    onBlur={() => {
+                      if (!collection.name.trim()) {
+                        onUpdateCollection({ name: "Untitled collection" });
+                      }
+                    }}
+                    className="text-2xl font-bold tracking-tight hover:bg-white/25 focus:bg-white/40"
+                  />
+                </>
               )}
               <div className="mt-1.5 flex items-center gap-2">
                 <p
@@ -151,7 +154,7 @@ export function CollectionView({
                       onTick();
                     }}
                     aria-expanded={customizingCol}
-                    className="inline-flex min-h-[28px] items-center gap-1 rounded-full bg-white/85 px-2.5 text-[11px] font-semibold text-[#181614] shadow-2xs transition-colors hover:bg-white"
+                    className="inline-flex min-h-[44px] items-center gap-1 rounded-full bg-white/85 px-3 text-[11px] font-semibold text-[#181614] shadow-2xs transition-colors hover:bg-white"
                   >
                     <Palette className="h-3 w-3" />
                     {customizingCol ? "Done" : "Customize"}

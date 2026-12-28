@@ -18,9 +18,11 @@ import type React from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { PICKABLE_COLORS } from "@/lib/colors";
 import {
+  buildAgentCopy,
   deriveTitle,
   extractFirstUrl,
   getDomain,
+  pluralize,
   searchItemsLocal,
   stripFirstUrl,
   winkfoldUrl,
@@ -171,6 +173,29 @@ async function uploadReferenceAsset(
   return data.attachment;
 }
 
+function useRestoreFocus(open: boolean) {
+  const returnFocusRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
+  if (
+    open &&
+    !wasOpenRef.current &&
+    typeof document !== "undefined" &&
+    document.activeElement instanceof HTMLElement
+  ) {
+    returnFocusRef.current = document.activeElement;
+  }
+  wasOpenRef.current = open;
+  useEffect(() => {
+    if (open) return;
+    const target = returnFocusRef.current;
+    if (!target) return;
+    returnFocusRef.current = null;
+    if (document.contains(target)) {
+      target.focus({ preventScroll: true });
+    }
+  }, [open]);
+}
+
 export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
   const [dataMode, setDataMode] = useState<DataMode>("local");
   const [authenticated, setAuthenticated] = useState(false);
@@ -281,6 +306,7 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
   const longPressTimerRef = useRef<number | null>(null);
   const longPressOriginRef = useRef<{ x: number; y: number } | null>(null);
   const suppressClickIdRef = useRef<string | null>(null);
+  const itemsRef = useRef<SavedItem[]>(items);
 
   const isRemoteSynced = dataMode === "supabase" && authenticated;
 
@@ -414,12 +440,27 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
     }
   }, [hydrated, collections, items, soundOn, avatarPack]);
 
-  // Refresh short-lived signed Storage URLs for active authenticated sessions.
+  useEffect(() => {
+    itemsRef.current = items;
+  }, [items]);
+
+  const hasPendingTranscript = useMemo(
+    () => items.some((it) => it.voiceMemo?.transcriptStatus === "pending"),
+    [items],
+  );
+
+  // Refresh short-lived signed Storage URLs for active authenticated sessions,
+  // and poll faster while a voice memo transcript is still pending.
   useEffect(() => {
     if (!isRemoteSynced) return;
     const refresh = () => {
       if (document.visibilityState !== "visible") return;
-      if (Date.now() - lastRefreshAtRef.current < 10 * 60 * 1000) return;
+      const pending = itemsRef.current.some(
+        (it) => it.voiceMemo?.transcriptStatus === "pending",
+      );
+      if (!pending && Date.now() - lastRefreshAtRef.current < 10 * 60 * 1000) {
+        return;
+      }
       lastRefreshAtRef.current = Date.now();
       void fetch("/api/references", { cache: "no-store" })
         .then((res) =>
@@ -446,13 +487,16 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
           // Next cycle or visibility change will retry.
         });
     };
-    const interval = window.setInterval(refresh, SIGNED_URL_REFRESH_MS);
+    const interval = window.setInterval(
+      refresh,
+      hasPendingTranscript ? 15 * 1000 : SIGNED_URL_REFRESH_MS,
+    );
     document.addEventListener("visibilitychange", refresh);
     return () => {
       window.clearInterval(interval);
       document.removeEventListener("visibilitychange", refresh);
     };
-  }, [isRemoteSynced]);
+  }, [isRemoteSynced, hasPendingTranscript]);
 
   // Subtle living mascot blink loop.
   useEffect(() => {
@@ -728,6 +772,41 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
   // Keyboard shortcuts: Cmd/Ctrl+K opens Search, Escape unwinds layers cleanly.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Tab") {
+        const dialogs = document.querySelectorAll<HTMLElement>(
+          '[role="dialog"][aria-modal="true"]',
+        );
+        const topDialog = dialogs[dialogs.length - 1];
+        if (!topDialog) return;
+        const focusable = Array.from(
+          topDialog.querySelectorAll<HTMLElement>(
+            'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        ).filter(
+          (el) =>
+            el.tabIndex >= 0 &&
+            el.getClientRects().length > 0 &&
+            !el.closest('[aria-hidden="true"]'),
+        );
+        if (focusable.length === 0) {
+          e.preventDefault();
+          return;
+        }
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        const active = document.activeElement;
+        if (!topDialog.contains(active)) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus();
+        } else if (e.shiftKey && active === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && active === last) {
+          e.preventDefault();
+          first.focus();
+        }
+        return;
+      }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         if (composerOpen) return;
@@ -762,15 +841,6 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
           setSelectedIds([]);
           return;
         }
-        if (searchOpen) {
-          if (query || searchKind !== "all") {
-            setQuery("");
-            setSearchKind("all");
-          } else {
-            closeSearch();
-          }
-          return;
-        }
         if (selectedId) {
           setSelectedId(null);
           setCollectionPickerOpen(false);
@@ -779,6 +849,15 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
         if (activeCollectionId) {
           setActiveCollectionId(null);
           setCustomizingCol(false);
+          return;
+        }
+        if (searchOpen) {
+          if (query || searchKind !== "all") {
+            setQuery("");
+            setSearchKind("all");
+          } else {
+            closeSearch();
+          }
           return;
         }
         if (accountOpen || settingsOpen) {
@@ -826,6 +905,12 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
       schedule(() => composerNewColInputRef.current?.focus(), 80);
     }
   }, [composerCreatingCol, schedule]);
+
+  useRestoreFocus(searchOpen);
+  useRestoreFocus(Boolean(activeCollectionId));
+  useRestoreFocus(Boolean(selectedId));
+  useRestoreFocus(creatingCollection);
+  useRestoreFocus(composerOpen);
 
   const startPitchMeter = useCallback((stream: MediaStream) => {
     try {
@@ -1144,6 +1229,7 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
       .filter(Boolean);
     const derivedTitle = deriveTitle(rawBody, url, kind, attachments.length);
     const cleanNote = lines.length > 1 ? lines.slice(1).join("\n") : "";
+    const noteText = kind === "note" ? rawBody.trim() : cleanNote;
     const targetColId = collectionMap[composerCollectionId]
       ? composerCollectionId
       : unsortedId;
@@ -1166,7 +1252,7 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
       kind,
       collectionId: targetColId,
       title: derivedTitle,
-      note: cleanNote,
+      note: noteText,
       url,
       originalUrl: url,
       domain: url ? getDomain(url) : undefined,
@@ -1222,7 +1308,7 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
             kind,
             collectionId: resolvedCollectionId,
             title: derivedTitle,
-            note: cleanNote,
+            note: noteText,
             url: url ?? undefined,
           }),
         });
@@ -1425,18 +1511,7 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
 
   const copyForAgent = async (item: SavedItem) => {
     const colName = collectionMap[item.collectionId]?.name ?? "Unsorted";
-    const lines = [
-      `ref_id: ${item.id}`,
-      `kind: ${item.kind}`,
-      `collection: ${colName}`,
-      `title: ${item.title}`,
-      item.url ? `url: ${item.url}` : null,
-      item.why ? `why_saved: ${item.why}` : null,
-      item.voiceMemo ? `duration_sec: ${item.voiceMemo.durationSec}` : null,
-      item.note ? `note: ${item.note}` : null,
-    ]
-      .filter(Boolean)
-      .join("\n");
+    const lines = buildAgentCopy(item, colName);
 
     if (!navigator.clipboard?.writeText) {
       showToast("Clipboard blocked", true);
@@ -1460,7 +1535,7 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
   const handleClearFeed = () => {
     const deleteIds = items.map((it) => it.id).filter((id) => isUuid(id));
     queueUndo(
-      `Cleared ${items.length} items`,
+      `Cleared ${pluralize(items.length, "item")}`,
       items,
       collections,
       isRemoteSynced && deleteIds.length > 0
@@ -1809,23 +1884,29 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
                     {userEmail ?? "Your library"}
                   </p>
                   <p className="text-[11.5px] text-[#6a6359] tabular-nums">
-                    {items.length} items · {collections.length} collections
+                    {pluralize(items.length, "item")} ·{" "}
+                    {pluralize(collections.length, "collection")}
                   </p>
                 </div>
               </div>
 
               <div className="border-t border-[#ece5d7] pt-2.5 pb-1">
                 <p className="px-0.5 pb-2 text-[11px] font-medium text-[#6a6359]">
-                  Winkfold avatar
+                  Avatar
                 </p>
-                <div className="flex items-start justify-between gap-1">
+                <div
+                  role="radiogroup"
+                  aria-label="Avatar style"
+                  className="flex items-start justify-between gap-1"
+                >
                   {WINKFOLD_PACKS.map((pack) => {
                     const active = avatarPack === pack.id;
                     return (
+                      // biome-ignore lint/a11y/useSemanticElements: Avatar buttons need custom illustrated radio styling.
                       <button
                         key={pack.id}
                         type="button"
-                        role="menuitemradio"
+                        role="radio"
                         aria-checked={active}
                         onClick={() => {
                           setAvatarPack(pack.id);
@@ -1867,6 +1948,7 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
                 {dataMode === "supabase" && clerkEnabled ? (
                   <ClerkAuthControls
                     authenticated={authenticated}
+                    onCloseMenu={() => setAccountOpen(false)}
                     onSignedOut={handleSignedOut}
                     onError={(msg) => showToast(msg, true)}
                   />
@@ -1938,6 +2020,11 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
                   <button
                     type="button"
                     onClick={() => {
+                      if (undoTimerRef.current) {
+                        window.clearTimeout(undoTimerRef.current);
+                      }
+                      pendingUndoCommitRef.current = null;
+                      setUndoState(null);
                       setItems(SEED_ITEMS);
                       setCollections(SEED_COLLECTIONS);
                       setClearedOnce(false);
@@ -1956,7 +2043,7 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
                   ref={recentRailRef}
                   className="steal-no-scrollbar flex snap-x snap-mandatory gap-3 overflow-x-auto px-5 pt-1 pb-2"
                 >
-                  {items.slice(0, 10).map((it) => renderCard(it, "rail"))}
+                  {items.map((it) => renderCard(it, "rail"))}
                 </div>
                 <div
                   aria-hidden="true"
@@ -1976,7 +2063,7 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
               </h2>
               <div className="flex items-center gap-2.5">
                 <span className="text-[12.5px] font-medium text-[#6a6359] tabular-nums">
-                  {collections.length} folders
+                  {pluralize(collections.length, "folder")}
                 </span>
                 <button
                   type="button"
@@ -1986,7 +2073,7 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
                   }}
                   aria-label="New collection"
                   aria-expanded={creatingCollection}
-                  className={`flex h-10 w-10 items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#181614]/30 ${TACTILE_STONE}`}
+                  className={`flex h-11 w-11 items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#181614]/30 ${TACTILE_STONE}`}
                 >
                   <FolderPlus className="h-4 w-4" />
                 </button>
@@ -2013,7 +2100,7 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
         </div>
       </main>
 
-      {searchOpen && !composerOpen && !selectedItem && (
+      {searchOpen && !composerOpen && !selectedItem && !activeCollection && (
         <SearchStudio
           items={items}
           collections={collections}
@@ -2033,12 +2120,10 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
             playSound(soundOn, "tick");
           }}
           onOpenItem={(id) => {
-            closeSearch();
             setSelectedId(id);
             playSound(soundOn, "open");
           }}
           onOpenCollection={(id) => {
-            closeSearch();
             setActiveCollectionId(id);
             playSound(soundOn, "open");
           }}
@@ -2102,7 +2187,7 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
               <button
                 type="button"
                 onClick={handleUndo}
-                className="inline-flex min-h-[28px] items-center gap-1 rounded-full bg-[#d6b22d] px-2.5 py-0.5 font-semibold text-[#181614] active:scale-95"
+                className="inline-flex min-h-[44px] items-center gap-1 rounded-full bg-[#d6b22d] px-3 py-0.5 font-semibold text-[#181614] active:scale-95"
               >
                 <Undo2 className="h-3 w-3" />
                 Undo
@@ -2234,43 +2319,54 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
                     </span>
                   </button>
 
-                  {!confirmClear ? (
-                    <button
-                      type="button"
-                      disabled={items.length === 0}
-                      onClick={() => setConfirmClear(true)}
-                      className={`flex min-h-[44px] w-full items-center rounded-xl px-2.5 text-left text-sm ${
-                        items.length === 0
-                          ? "cursor-not-allowed text-[#948c7e]"
-                          : "text-[#6a6359] hover:bg-[#f0e9db] hover:text-[#181614]"
-                      }`}
-                    >
-                      Clear items
-                    </button>
-                  ) : (
-                    <div className="mt-1 space-y-2 rounded-xl bg-rose-50 px-3 py-2.5">
-                      <p className="text-xs font-medium text-rose-900">
-                        Clear {items.length} items?{" "}
-                        <span className="text-rose-700">Undoable.</span>
-                      </p>
-                      <div className="flex items-center justify-end gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => setConfirmClear(false)}
-                          className="min-h-[34px] rounded-full px-3 text-xs font-medium text-[#5c554a] hover:bg-white"
+                  <div className="mt-1 border-t border-[#ece5d7] pt-1">
+                    {!confirmClear ? (
+                      <button
+                        type="button"
+                        disabled={items.length === 0}
+                        onClick={() => setConfirmClear(true)}
+                        className={`flex min-h-[44px] w-full items-center gap-2 rounded-xl px-2.5 text-left text-sm ${
+                          items.length === 0
+                            ? "cursor-not-allowed text-[#948c7e]"
+                            : "text-rose-700 hover:bg-rose-50 hover:text-rose-800"
+                        }`}
+                      >
+                        <Trash2 className="h-4 w-4" aria-hidden="true" />
+                        Clear items
+                      </button>
+                    ) : (
+                      <div
+                        role="alertdialog"
+                        aria-label={`Clear ${pluralize(items.length, "item")}?`}
+                        aria-describedby="clear-items-confirm-desc"
+                        className="mt-1 space-y-2 rounded-xl bg-rose-50 px-3 py-2.5"
+                      >
+                        <p
+                          id="clear-items-confirm-desc"
+                          className="text-xs font-medium text-rose-900"
                         >
-                          Cancel
-                        </button>
-                        <button
-                          type="button"
-                          onClick={handleClearFeed}
-                          className="min-h-[34px] rounded-full bg-rose-700 px-3 text-xs font-semibold text-white"
-                        >
-                          Clear
-                        </button>
+                          Clear {pluralize(items.length, "item")}?{" "}
+                          <span className="text-rose-700">Undoable.</span>
+                        </p>
+                        <div className="flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setConfirmClear(false)}
+                            className="min-h-[34px] rounded-full px-3 text-xs font-medium text-[#5c554a] hover:bg-white"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleClearFeed}
+                            className="min-h-[34px] rounded-full bg-rose-700 px-3 text-xs font-semibold text-white"
+                          >
+                            Clear
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                  )}
+                    )}
+                  </div>
                 </div>
               )}
 
