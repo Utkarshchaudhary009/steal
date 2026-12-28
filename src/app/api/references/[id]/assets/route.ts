@@ -145,13 +145,14 @@ export async function POST(
   const auth = await requireAuthenticatedSupabase();
   if (!auth.ok) return auth.response;
 
-  const { id } = await context.params;
-  if (!isUuid(id)) {
+  const { id: rawId } = await context.params;
+  if (!isUuid(rawId)) {
     return NextResponse.json(
       { error: "Invalid reference ID" },
       { status: 400 },
     );
   }
+  const id = rawId.toLowerCase();
 
   // Verify ownership before writing to Storage.
   let refRow: { id: string } | null = null;
@@ -374,13 +375,14 @@ export async function DELETE(
   const auth = await requireAuthenticatedSupabase();
   if (!auth.ok) return auth.response;
 
-  const { id } = await context.params;
+  const { id: rawId } = await context.params;
   const { searchParams } = new URL(request.url);
   const assetId = searchParams.get("assetId");
 
-  if (!isUuid(id) || !isUuid(assetId)) {
+  if (!isUuid(rawId) || !isUuid(assetId)) {
     return NextResponse.json({ error: "Invalid ID" }, { status: 400 });
   }
+  const id = rawId.toLowerCase();
 
   const { data: asset } = await auth.supabase
     .from("reference_assets")
