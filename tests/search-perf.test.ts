@@ -47,6 +47,11 @@ describe("0005_search_and_perf.sql contract", () => {
     assert.match(nonComment, /ec\.image_description/i);
     assert.match(nonComment, /rl\.search_tsv\s*@@\s*p\.tsq/i);
     assert.match(nonComment, /numnode\(/i);
+    assert.match(
+      nonComment,
+      /case when length\(tok\) >= 2 then tok \|\| ':\*' else tok end/i,
+    );
+    assert.match(nonComment, /where length\(tok\) >= 1/i);
     assert.equal(/ec\.markdown\s+ilike/i.test(nonComment), false);
     assert.equal(/ec\.ocr_text\s+ilike/i.test(nonComment), false);
     assert.equal(

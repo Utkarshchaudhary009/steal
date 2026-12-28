@@ -79,14 +79,17 @@ as $$
             case
                 when rp.q is null then null::text
                 else (
-                    select string_agg(tok || ':*', ' & ')
+                    select string_agg(
+                        case when length(tok) >= 2 then tok || ':*' else tok end,
+                        ' & '
+                    )
                     from unnest(
                         regexp_split_to_array(
                             trim(regexp_replace(lower(rp.q), '[^[:alnum:]]+', ' ', 'g')),
                             '\s+'
                         )
                     ) as tok
-                    where length(tok) >= 2
+                    where length(tok) >= 1
                 )
             end as prefix_expr
         from raw_params rp
