@@ -5,6 +5,7 @@ Migrations define Steal's database schema, private `steal-assets` Storage bucket
 - [0001_initial_schema.sql](migrations/0001_initial_schema.sql) — `references`, `reference_assets`, `extracted_content`, `transcripts`, `reference_lenses`, `processing_jobs`, `processor_runtime`, and private `steal-assets` bucket.
 - [0002_collections_and_inline_editing.sql](migrations/0002_collections_and_inline_editing.sql) — `collections` (with per-user `Unsorted` system collection), `references.collection_id` (`ON DELETE SET NULL`), `original_url`, `why`, `source_quote`, `references.search_tsv`, `reference_assets.display_name` / `duration_sec`, `user_preferences`, `ensure_unsorted_collection()`, and RLS-enforced `search_references()` RPC.
 - [0003_clerk_auth.sql](migrations/0003_clerk_auth.sql) — switches `user_id` columns from `uuid` (`auth.users`) to `text` (Clerk `user_...`), replaces `auth.uid()` RLS policies and `steal-assets` storage policies with `(select auth.jwt() ->> 'sub')`, updates `ensure_unsorted_collection()` and `search_references()`, and restricts RPC execute away from `public`/`anon`.
+- [0004_auth_hardening.sql](migrations/0004_auth_hardening.sql) — scopes all 15 user/storage RLS policies `TO authenticated`, sets `steal-assets` `file_size_limit` (25 MB) and `allowed_mime_types` (excluding active markup), rejects path traversal segments, and binds `reference_assets.storage_path` to `(select auth.jwt() ->> 'sub') || '/'`.
 
 ## Apply migrations
 
