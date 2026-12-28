@@ -1,5 +1,7 @@
+import { ClerkProvider } from "@clerk/nextjs";
 import type { Metadata, Viewport } from "next";
 import { Bricolage_Grotesque, Geist, Geist_Mono } from "next/font/google";
+import { isClerkConfigured } from "@/lib/clerk/env";
 import "./globals.css";
 
 const geistSans = Geist({
@@ -36,15 +38,23 @@ export const viewport: Viewport = {
   initialScale: 1,
 };
 
-export default function RootLayout({ children }: LayoutProps<"/">) {
+export default function RootLayout({
+  children,
+}: {
+  children: React.ReactNode;
+}) {
+  const body = (
+    <body className="min-h-full bg-[#f6f2ea] font-sans text-[#181614]">
+      {children}
+    </body>
+  );
+
   return (
     <html
       lang="en"
       className={`${geistSans.variable} ${geistMono.variable} ${bricolage.variable} h-full antialiased`}
     >
-      <body className="min-h-full bg-[#f6f2ea] font-sans text-[#181614]">
-        {children}
-      </body>
+      {isClerkConfigured() ? <ClerkProvider>{body}</ClerkProvider> : body}
     </html>
   );
 }

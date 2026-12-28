@@ -24,13 +24,10 @@ export async function GET(
   }
 
   try {
-    const unsorted = await ensureUnsortedCollection(
-      auth.supabase,
-      auth.user.id,
-    );
+    const unsorted = await ensureUnsortedCollection(auth.supabase, auth.userId);
     const item = await getReferenceById(
       auth.supabase,
-      auth.user.id,
+      auth.userId,
       id,
       unsorted.id,
     );
@@ -72,13 +69,10 @@ export async function PATCH(
   }
 
   try {
-    const unsorted = await ensureUnsortedCollection(
-      auth.supabase,
-      auth.user.id,
-    );
+    const unsorted = await ensureUnsortedCollection(auth.supabase, auth.userId);
     const item = await updateReference(
       auth.supabase,
-      auth.user.id,
+      auth.userId,
       id,
       parsed.data,
       unsorted.id,
@@ -112,7 +106,7 @@ export async function DELETE(
   }
 
   try {
-    await deleteReferences(auth.supabase, auth.user.id, [id]);
+    await deleteReferences(auth.supabase, auth.userId, [id]);
     return NextResponse.json({ ok: true });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Database error";

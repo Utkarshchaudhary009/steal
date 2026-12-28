@@ -1,6 +1,7 @@
+import { auth } from "@clerk/nextjs/server";
 import { connection, NextResponse } from "next/server";
+import { isClerkConfigured } from "@/lib/clerk/env";
 import {
-  ensureUnsortedCollection,
   getPreferences,
   listCollections,
   listReferences,
@@ -10,7 +11,7 @@ import { createSupabaseServerClient } from "@/lib/supabase/server";
 
 export async function GET() {
   await connection();
-  if (!isSupabaseConfigured()) {
+  if (!isSupabaseConfigured() || !isClerkConfigured()) {
     return NextResponse.json({
       mode: "local",
       authenticated: false,
@@ -18,7 +19,33 @@ export async function GET() {
     });
   }
 
-  const supabase = await createSupabaseServerClient();
+  let userId: string | null = null;
+  let token: string | null = null;
+  let getToken: (() => Promise<string | null>) | null = null;
+  try {
+    const session = await auth();
+    userId = session.userId;
+    if (userId) {
+      getToken = () => session.getToken();
+      token = await getToken();
+    }
+  } catch {
+    return NextResponse.json(
+      { error: "Authentication service unavailable" },
+      { status: 503 },
+    );
+  }
+
+  if (!userId || !token || !getToken) {
+    return NextResponse.json({
+      mode: "supabase",
+      authenticated: false,
+      userEmail: null,
+    });
+  }
+
+  const capturedGetToken = getToken;
+  const supabase = createSupabaseServerClient(() => capturedGetToken());
   if (!supabase) {
     return NextResponse.json({
       mode: "local",
@@ -27,36 +54,21 @@ export async function GET() {
     });
   }
 
-  let user = null;
   try {
-    const res = await supabase.auth.getUser();
-    user = res.error ? null : res.data.user;
-  } catch {
-    return NextResponse.json(
-      { error: "Authentication service unavailable" },
-      { status: 503 },
-    );
-  }
-
-  if (!user) {
-    return NextResponse.json({
-      mode: "supabase",
-      authenticated: false,
-      userEmail: null,
-    });
-  }
-
-  try {
-    const unsorted = await ensureUnsortedCollection(supabase, user.id);
-    const [collections, items, preferences] = await Promise.all([
-      listCollections(supabase, user.id),
-      listReferences(supabase, user.id, unsorted.id),
-      getPreferences(supabase, user.id),
+    // listCollections ensures the Unsorted collection once; reuse it instead of calling ensure twice.
+    const [collections, preferences] = await Promise.all([
+      listCollections(supabase, userId),
+      getPreferences(supabase, userId),
     ]);
+    const unsorted = collections.find((c) => c.isSystem);
+    if (!unsorted) {
+      throw new Error("Unsorted collection missing");
+    }
+    const items = await listReferences(supabase, userId, unsorted.id);
     return NextResponse.json({
       mode: "supabase",
       authenticated: true,
-      userEmail: user.email ?? null,
+      userEmail: null,
       collections,
       items,
       preferences,

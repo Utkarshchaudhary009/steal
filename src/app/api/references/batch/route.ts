@@ -33,7 +33,7 @@ export async function POST(request: Request) {
   const ids = uniqueIds;
 
   try {
-    await deleteReferences(auth.supabase, auth.user.id, ids);
+    await deleteReferences(auth.supabase, auth.userId, ids);
     return NextResponse.json({ ok: true, count: ids.length });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Database error";

@@ -8,7 +8,7 @@ export async function GET() {
   if (!auth.ok) return auth.response;
 
   try {
-    const preferences = await getPreferences(auth.supabase, auth.user.id);
+    const preferences = await getPreferences(auth.supabase, auth.userId);
     return NextResponse.json({ preferences });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Database error";
@@ -35,7 +35,7 @@ export async function PATCH(request: Request) {
   try {
     const preferences = await updatePreferences(
       auth.supabase,
-      auth.user.id,
+      auth.userId,
       parsed.data,
     );
     return NextResponse.json({ preferences });

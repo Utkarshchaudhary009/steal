@@ -37,7 +37,7 @@ export async function POST(
       .from("references")
       .select("id")
       .eq("id", id)
-      .eq("user_id", auth.user.id)
+      .eq("user_id", auth.userId)
       .maybeSingle();
     if (ownErr) {
       return NextResponse.json({ error: ownErr.message }, { status: 500 });
@@ -96,7 +96,7 @@ export async function POST(
       : null;
 
   const safeName = sanitizeFilename(file.name);
-  const storagePath = `${auth.user.id}/${id}/${randomUUID()}-${safeName}`;
+  const storagePath = `${auth.userId}/${id}/${randomUUID()}-${safeName}`;
   const rawMime = (file.type || "application/octet-stream").toLowerCase();
   const isActiveMarkup =
     rawMime === "image/svg+xml" ||
@@ -124,7 +124,7 @@ export async function POST(
     .from("reference_assets")
     .insert({
       reference_id: id,
-      user_id: auth.user.id,
+      user_id: auth.userId,
       kind,
       bucket: BUCKET,
       storage_path: storagePath,
@@ -196,7 +196,7 @@ export async function DELETE(
     .select("id, bucket, storage_path")
     .eq("id", assetId)
     .eq("reference_id", id)
-    .eq("user_id", auth.user.id)
+    .eq("user_id", auth.userId)
     .maybeSingle();
 
   if (!asset) {
@@ -214,7 +214,7 @@ export async function DELETE(
     .from("reference_assets")
     .delete()
     .eq("id", row.id)
-    .eq("user_id", auth.user.id);
+    .eq("user_id", auth.userId);
 
   if (error) {
     return NextResponse.json({ error: error.message }, { status: 500 });

@@ -170,7 +170,7 @@ These are current preferences, not a reason to over-engineer before research and
 - **Web application:** Next.js (confirm the version and project setup when scaffolding).
 - **Database:** Supabase PostgreSQL.
 - **File storage:** Supabase Storage.
-- **Authentication:** Supabase Auth unless research or implementation constraints establish a better fit.
+- **Authentication:** Clerk (provisioned via Vercel Integrations) with native Supabase Third-Party Auth so PostgreSQL RLS enforces ownership via the verified session JWT `sub` claim.
 - **Search:** PostgreSQL full-text search first; `pgvector` for semantic search when needed.
 - **Agent access:** API first, then MCP on the same service layer.
 - **CLI:** later, using the same API.

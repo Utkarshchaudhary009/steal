@@ -1,57 +1,41 @@
-import type { SupabaseClient, User } from "@supabase/supabase-js";
+import { auth } from "@clerk/nextjs/server";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { connection, NextResponse } from "next/server";
+import { isClerkConfigured } from "../clerk/env.ts";
+import { resolveAuthenticatedSupabase } from "./api-auth-core.ts";
 import { isSupabaseConfigured } from "./env.ts";
 import { createSupabaseServerClient } from "./server.ts";
 
 export type AuthContext =
-  | { ok: true; supabase: SupabaseClient; user: User }
+  | { ok: true; supabase: SupabaseClient; userId: string }
   | { ok: false; response: NextResponse };
 
 export async function requireAuthenticatedSupabase(): Promise<AuthContext> {
   await connection();
-  if (!isSupabaseConfigured()) {
-    return {
-      ok: false,
-      response: NextResponse.json(
-        { error: "Supabase is not configured", mode: "local" },
-        { status: 503 },
-      ),
-    };
-  }
-  const supabase = await createSupabaseServerClient();
-  if (!supabase) {
-    return {
-      ok: false,
-      response: NextResponse.json(
-        { error: "Supabase client unavailable", mode: "local" },
-        { status: 503 },
-      ),
-    };
-  }
-  let user = null;
-  try {
-    const res = await supabase.auth.getUser();
-    if (res.error) {
+  const result = await resolveAuthenticatedSupabase({
+    isSupabaseConfigured,
+    isClerkConfigured,
+    getClerkAuth: async () => {
+      const session = await auth();
       return {
-        ok: false,
-        response: NextResponse.json({ error: "Unauthorized" }, { status: 401 }),
+        userId: session.userId,
+        getToken: () => session.getToken(),
       };
-    }
-    user = res.data.user;
-  } catch {
+    },
+    createClient: createSupabaseServerClient,
+  });
+
+  if (!result.ok) {
     return {
       ok: false,
       response: NextResponse.json(
-        { error: "Authentication service unavailable" },
-        { status: 503 },
+        result.mode
+          ? { error: result.error, mode: result.mode }
+          : { error: result.error },
+        { status: result.status },
       ),
     };
   }
-  if (!user) {
-    return {
-      ok: false,
-      response: NextResponse.json({ error: "Unauthorized" }, { status: 401 }),
-    };
-  }
-  return { ok: true, supabase, user };
+
+  return result;
 }

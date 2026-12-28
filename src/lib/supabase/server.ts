@@ -1,25 +1,12 @@
-import { createServerClient } from "@supabase/ssr";
-import { cookies } from "next/headers";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { getSupabasePublicEnv } from "./env.ts";
 
-export async function createSupabaseServerClient() {
+export function createSupabaseServerClient(
+  getAccessToken: () => Promise<string | null>,
+): SupabaseClient | null {
   const env = getSupabasePublicEnv();
   if (!env) return null;
-  const cookieStore = await cookies();
-  return createServerClient(env.url, env.anonKey, {
-    cookies: {
-      getAll() {
-        return cookieStore.getAll();
-      },
-      setAll(cookiesToSet) {
-        try {
-          for (const { name, value, options } of cookiesToSet) {
-            cookieStore.set(name, value, options);
-          }
-        } catch {
-          // Server Components cannot always set cookies; Route Handlers will.
-        }
-      },
-    },
+  return createClient(env.url, env.anonKey, {
+    accessToken: getAccessToken,
   });
 }
