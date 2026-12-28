@@ -17,7 +17,7 @@ pub struct SttModelSpec {
     pub recommended: bool
 }
 
-pub const DEFAULT_MODEL_SHORT: str = "canary-180m-flash"
+pub const DEFAULT_MODEL_SHORT: str = "cohere-transcribe-2.0-nano"
 
 pub fn silero_vad_spec() -> SttModelSpec {
     SttModelSpec {
@@ -37,7 +37,7 @@ pub fn silero_vad_spec() -> SttModelSpec {
 
 pub fn models() -> Vec<SttModelSpec> {
     let list: Vec<SttModelSpec> = Vec.new()
-    // Fast small multilingual default for CPU GitHub Actions runners (218 MB, ~1.38s/30s CPU).
+    // Fast small multilingual CPU model (218 MB, ~1.38s/30s CPU; no timestamps).
     list.push(SttModelSpec {
         id: "handy-computer/canary-180m-flash-gguf",
         short_name: "canary-180m-flash",
@@ -77,6 +77,20 @@ pub fn models() -> Vec<SttModelSpec> {
         supports_streaming: false,
         cpu_sec_per_30s: 1.59,
         en_grade: "A- (4.05%)",
+        recommended: true,
+    })
+    // Multilingual EU-25 + Russian companion with token/segment timestamps (740 MB, ~2.22s/30s CPU).
+    list.push(SttModelSpec {
+        id: "handy-computer/parakeet-ultra-gguf",
+        short_name: "parakeet-ultra",
+        display_name: "Parakeet Ultra",
+        revision: "a1539be1b849ea7463b88343e5277b373d0c4ea9",
+        filename: "parakeet-ultra-Q8_0.gguf",
+        size_bytes: 740363168u64,
+        sha256: "007a59761e9258779f189df396b50d12b83bb5b79e66df4b955c230d2f2a0a59",
+        supports_streaming: false,
+        cpu_sec_per_30s: 2.22,
+        en_grade: "A- (5.78%)",
         recommended: true,
     })
     // Ultra-fast tiny CPU fallback (135 MB, ~0.60s/30s CPU).
@@ -146,8 +160,17 @@ test "catalog resolves pinned models and silero vad" {
             return
         },
     }
+    assert DEFAULT_MODEL_SHORT == "cohere-transcribe-2.0-nano"
     assert cohere.sha256 == "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89"
     assert download_url(cohere).starts_with("https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/")
+    let ultra: SttModelSpec = match find_model("parakeet-ultra") {
+        .Some(m) => m,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert ultra.sha256 == "007a59761e9258779f189df396b50d12b83bb5b79e66df4b955c230d2f2a0a59"
     assert find_model("unknown-model") is .None
     let all: Vec<SttModelSpec> = models()
     for i in 0..all.len() {

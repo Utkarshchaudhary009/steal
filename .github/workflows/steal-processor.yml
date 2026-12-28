@@ -38,6 +38,8 @@ env:
   BLOOD_BROWSER_VERSION: v0.1.3
   OPENCODE_VERSION: 1.19.6
   LLAMA_CPP_TAG: b13728
+  TRANSCRIBE_CPP_VERSION: 0.6.0
+  STEAL_STT_MODEL: cohere-transcribe-2.0-nano
   SMOLVLM_REPO: ggml-org/SmolVLM-500M-Instruct-GGUF
   SMOLVLM_REV: 72e986006ef53e37cdd3f6d4241c90b0f01df376
   SMOLVLM_MODEL: SmolVLM-500M-Instruct-Q8_0.gguf
@@ -107,17 +109,46 @@ jobs:
           blood build -o /tmp/steal-processor
           /tmp/steal-processor capabilities
 
-      - name: Cache and verify Silero VAD model
-        uses: actions/cache@v4
+      - name: Run processor Python unit and integration tests
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s processor/tests -v
+
+      - name: Restore Silero VAD and Cohere Transcribe 2 Nano cache
+        id: stt_cache
+        uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/steal-stt-models
-          key: steal-stt-silero-v6.2
+          key: steal-stt-silero-v6.2-${{ env.STEAL_STT_MODEL }}
 
-      - name: Ensure Silero VAD model is downloaded and SHA-256 verified
+      - name: Ensure Silero VAD and default STT model are downloaded and SHA-256 verified
         run: |
           set -euo pipefail
           /tmp/steal-processor stt-verify silero-vad-v6.2 >/dev/null 2>&1 \
             || /tmp/steal-processor stt-download silero-vad-v6.2
+          /tmp/steal-processor stt-verify "$STEAL_STT_MODEL" >/dev/null 2>&1 \
+            || /tmp/steal-processor stt-download "$STEAL_STT_MODEL"
+
+      - name: Save STT model cache before hold loop
+        if: ${{ steps.stt_cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/steal-stt-models
+          key: steal-stt-silero-v6.2-${{ env.STEAL_STT_MODEL }}
+
+      - name: Install transcribe-cpp (${{ env.TRANSCRIBE_CPP_VERSION }}) in isolated venv
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/steal-stt-venv
+          /tmp/steal-stt-venv/bin/pip install --quiet --upgrade pip
+          /tmp/steal-stt-venv/bin/pip install --quiet "transcribe-cpp==${TRANSCRIBE_CPP_VERSION}" "numpy<3"
+          /tmp/steal-stt-venv/bin/python -c "import transcribe_cpp; print('transcribe-cpp', transcribe_cpp.__version__)"
+          cat > /tmp/steal-stt-cmd <<EOF
+          #!/usr/bin/env bash
+          exec /tmp/steal-stt-venv/bin/python "${GITHUB_WORKSPACE}/processor/stt_runner.py" "\$@"
+          EOF
+          chmod 755 /tmp/steal-stt-cmd
+          echo "STEAL_STT_CMD=/tmp/steal-stt-cmd" >> "$GITHUB_ENV"
 
       - name: Cache SmolVLM-500M-Instruct-GGUF (local no-token vision fallback)
         if: ${{ github.event_name == 'schedule' || inputs.enable_local_vision_fallback }}
@@ -215,6 +246,7 @@ jobs:
           OPENCODE_VISION_MODEL: opencode/deepseek-v4.1-flash-free
           VISION_FALLBACK_URL: ${{ (github.event_name == 'schedule' || inputs.enable_local_vision_fallback) && format('http://127.0.0.1:{0}/v1/chat/completions', env.LLAMA_PORT) || '' }}
           VISION_FALLBACK_MODEL: SmolVLM-500M-Instruct-Q8_0
+          STEAL_STT_MODEL: ${{ env.STEAL_STT_MODEL }}
           STEAL_STT_URL: ${{ secrets.STEAL_STT_URL }}
           STEAL_STT_API_KEY: ${{ secrets.STEAL_STT_API_KEY }}
         run: |
@@ -247,7 +279,7 @@ jobs:
             nohup cloudflared tunnel --url "http://127.0.0.1:${LOCAL_PORT}" --no-autoupdate > /tmp/cloudflared.log 2>&1 &
             CF_PID=$!
             for i in $(seq 1 45); do
-              TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n 1 || true)
+              TUNNEL_URL=$(grep -oE 'https://([a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?\.)+trycloudflare\.com' /tmp/cloudflared.log | grep -vE '^https://api\.trycloudflare\.com$' | head -n 1 || true)
               if [ -n "$TUNNEL_URL" ]; then break; fi
               if grep -q 'status 429' /tmp/cloudflared.log 2>/dev/null; then break; fi
               sleep 2
@@ -325,8 +357,9 @@ jobs:
           GH_TOKEN: ${{ secrets.PAT || github.token }}
         run: |
           set -euo pipefail
-          # Brief drain grace so any in-flight request to the previous tunnel can finish.
-          sleep 10
+          # Brief drain grace so in-flight requests to the previous tunnel can finish.
+          # Longer STT jobs interrupted by handoff are recovered by job_worker stale-lock recovery.
+          sleep 30
           TARGET_TITLE="steal-processor [${PROCESSOR_SLOT}]"
           CURRENT_ID="${GITHUB_RUN_ID}"
           OLD_IDS=""
@@ -346,6 +379,30 @@ jobs:
             gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/runs/${old_id}/cancel" >/dev/null || true
           done
 
+      - name: Start durable Supabase transcription job worker
+        if: ${{ steps.publish.outputs.published == 'true' }}
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          PROCESSOR_SHARED_SECRET: ${{ secrets.PROCESSOR_SHARED_SECRET }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SUPABASE_URL:-}" ] || [ -z "${SUPABASE_SERVICE_ROLE_KEY:-}" ] || [ -z "${PROCESSOR_SHARED_SECRET:-}" ]; then
+            echo "::warning::Missing Supabase or processor secret; skipping job_worker startup."
+            exit 0
+          fi
+          echo "::add-mask::${SUPABASE_SERVICE_ROLE_KEY}"
+          echo "::add-mask::${PROCESSOR_SHARED_SECRET}"
+          nohup python3 processor/job_worker.py > /tmp/steal-job-worker.log 2>&1 &
+          echo $! > /tmp/steal-job-worker.pid
+          sleep 1
+          if ! kill -0 "$(cat /tmp/steal-job-worker.pid)" 2>/dev/null; then
+            echo "::warning::steal-job-worker exited immediately on startup."
+            tail -n 30 /tmp/steal-job-worker.log || true
+            exit 1
+          fi
+          echo "steal-job-worker started (pid=$(cat /tmp/steal-job-worker.pid))"
+
       - name: Hold tunnel alive and trigger next overlapping runner
         env:
           GH_TOKEN: ${{ secrets.PAT || github.token }}
@@ -364,6 +421,13 @@ jobs:
             if [ "$STEP" -gt 300 ]; then STEP=300; fi
             sleep "$STEP"
             ELAPSED=$((ELAPSED + STEP))
+            if [ -f /tmp/steal-job-worker.pid ]; then
+              JW_PID=$(cat /tmp/steal-job-worker.pid 2>/dev/null || true)
+              if [ -n "$JW_PID" ] && ! kill -0 "$JW_PID" 2>/dev/null; then
+                echo "::warning::steal-job-worker stopped unexpectedly; triggering replacement early."
+                break
+              fi
+            fi
             if ! curl -sf "http://127.0.0.1:${LOCAL_PORT}/health" >/dev/null; then
               echo "::warning::Local steal-processor bridge stopped responding; triggering replacement early."
               break
