@@ -194,5 +194,6 @@ describe("Clerk user_id compatibility", () => {
       nonComment,
       /revoke all on function public\.search_references\(text, text, uuid, integer\) from public, anon;/i,
     );
+    assert.match(nonComment, /Cannot apply 0003_clerk_auth\.sql:/i);
   });
 });

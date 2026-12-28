@@ -1,7 +1,39 @@
 -- Migrate Steal authentication from Supabase Auth (auth.users / UUID) to Clerk Third-Party Auth (text user_id / JWT sub).
--- Matches the live schema on rncgpetnzaoyyxkcytfh. Non-destructive: casts existing user_id values via user_id::text.
+-- Matches the live schema on rncgpetnzaoyyxkcytfh (confirmed 0 legacy rows and 0 auth.users before applying).
+-- Blocks automatically if run against a database that still holds legacy UUID-owned rows.
 
 begin;
+
+-- 0. Refuse to silently orphan legacy Supabase Auth UUID rows without an explicit ownership transfer.
+do $$
+declare
+    v_col_type text;
+    v_legacy_rows bigint := 0;
+begin
+    select data_type into v_col_type
+    from information_schema.columns
+    where table_schema = 'public'
+      and table_name = 'references'
+      and column_name = 'user_id';
+
+    if v_col_type = 'uuid' then
+        select
+            (select count(*) from public.collections)
+            + (select count(*) from public.references)
+            + (select count(*) from public.reference_assets)
+            + (select count(*) from public.extracted_content)
+            + (select count(*) from public.transcripts)
+            + (select count(*) from public.reference_lenses)
+            + (select count(*) from public.processing_jobs)
+            + (select count(*) from public.user_preferences)
+            + (select count(*) from storage.objects where bucket_id = 'steal-assets')
+        into v_legacy_rows;
+
+        if v_legacy_rows > 0 then
+            raise exception 'Cannot apply 0003_clerk_auth.sql: % legacy Supabase Auth row(s)/object(s) exist. Map UUID user_ids to Clerk user_... IDs and migrate steal-assets paths before switching auth.', v_legacy_rows;
+        end if;
+    end if;
+end $$;
 
 -- 1. Drop RLS policies referencing auth.uid()
 drop policy if exists "collections_owner_select" on public.collections;
