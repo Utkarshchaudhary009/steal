@@ -175,6 +175,7 @@ async function uploadReferenceAsset(
 
 function useRestoreFocus(open: boolean) {
   const returnFocusRef = useRef<HTMLElement | null>(null);
+  const returnFocusLabelRef = useRef<string | null>(null);
   const wasOpenRef = useRef(false);
   if (
     open &&
@@ -183,15 +184,29 @@ function useRestoreFocus(open: boolean) {
     document.activeElement instanceof HTMLElement
   ) {
     returnFocusRef.current = document.activeElement;
+    returnFocusLabelRef.current =
+      document.activeElement.getAttribute("aria-label");
   }
   wasOpenRef.current = open;
   useEffect(() => {
     if (open) return;
     const target = returnFocusRef.current;
+    const label = returnFocusLabelRef.current;
     if (!target) return;
     returnFocusRef.current = null;
+    returnFocusLabelRef.current = null;
     if (document.contains(target)) {
       target.focus({ preventScroll: true });
+      return;
+    }
+    if (
+      label &&
+      !document.querySelector('[role="dialog"][aria-modal="true"]')
+    ) {
+      const replacement = Array.from(
+        document.querySelectorAll<HTMLElement>("button[aria-label]"),
+      ).find((el) => el.getAttribute("aria-label") === label);
+      replacement?.focus({ preventScroll: true });
     }
   }, [open]);
 }
