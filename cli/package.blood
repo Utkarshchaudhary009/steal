@@ -1,0 +1,6 @@
+Package {
+    name: "steal_cli"
+    version: "0.1.0"
+    entry: "steal_cli.main.main"
+    toolchain: "0.0.26"
+}

@@ -1,0 +1,23 @@
+namespace steal_cli.main
+
+priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    if text.len() == 0u64 { return true }
+    try {
+        std.sys.Stdio.write_out("${text}\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let (code, _is_json, out, err) = steal_cli.commands.run(std.os.args())
+    let wrote_ok: bool = write_stdout(out)
+    if err.len() > 0u64 {
+        std.sys.Stdio.eprintln(err)
+    }
+    if !wrote_ok && code == 0u8 {
+        return steal_cli.http.EXIT_RUNTIME
+    }
+    code
+}

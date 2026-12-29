@@ -1,0 +1,300 @@
+namespace steal_cli.format
+
+// Truncates at or before max_bytes without splitting a UTF-8 multi-byte sequence.
+pub fn clip_utf8(s: str, max_bytes: u64) -> str {
+    if max_bytes == 0u64 { return "" }
+    if s.len() <= max_bytes { return s.clone() }
+    let end: u64 = max_bytes
+    while end > 0u64 && (s.byte(end) & 0xc0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    s[0..end].clone()
+}
+
+pub fn apply_max_output(s: str, max_output: u64) -> str {
+    if max_output == 0u64 || s.len() <= max_output { return s.clone() }
+    let suffix: str = "\n... [truncated]"
+    if max_output <= suffix.len() {
+        return clip_utf8(suffix, max_output)
+    }
+    let cut: u64 = max_output - suffix.len()
+    let clipped: str = clip_utf8(s, cut)
+    "${clipped}${suffix}"
+}
+
+pub fn escape_xml_text(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 38u8 {
+            out.push_str("&amp;")
+        } else if b == 60u8 {
+            out.push_str("&lt;")
+        } else if b == 62u8 {
+            out.push_str("&gt;")
+        } else if b == 34u8 {
+            out.push_str("&quot;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn wrap_untrusted(label: str, text: str) -> str {
+    let safe_label: str = escape_xml_text(label)
+    let safe_body: str = escape_xml_text(text)
+    "<untrusted_source field=\"${safe_label}\">${safe_body}</untrusted_source>"
+}
+
+pub fn single_line(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let prev_space: bool = false
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 10u8 || b == 13u8 || b == 9u8 || b == 32u8 {
+            if !prev_space && out.len() > 0u64 {
+                out.push_byte(32u8)
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+    }
+    out.into_str_lossy().trim().clone()
+}
+
+pub fn item_display_title(item: std.json.Value) -> str {
+    let title: str = single_line(steal_cli.jsonutil.str_or_empty(item, "title"))
+    if title.len() > 0u64 { return clip_utf8(title, 96u64) }
+    let note: str = single_line(steal_cli.jsonutil.str_or_empty(item, "note"))
+    if note.len() > 0u64 { return clip_utf8(note, 96u64) }
+    let url: str = single_line(steal_cli.jsonutil.str_or_empty(item, "url"))
+    if url.len() > 0u64 { return clip_utf8(url, 96u64) }
+    "(untitled)"
+}
+
+pub fn format_item_card(handle: str, item: std.json.Value, evidence: Vec<str>, snippet: str, wrap: bool) -> str {
+    let id: str = steal_cli.jsonutil.str_or_empty(item, "id")
+    let kind: str = steal_cli.jsonutil.str_or_empty(item, "kind")
+    let status: str = steal_cli.jsonutil.str_or_empty(item, "status")
+    let domain: str = steal_cli.jsonutil.str_or_empty(item, "domain")
+    let title: str = item_display_title(item)
+    let title_out: str = if wrap { wrap_untrusted("title", title) } else { title }
+    let domain_part: str = if domain.len() > 0u64 {
+        let dom_clean: str = single_line(domain)
+        let dom_out: str = if wrap { wrap_untrusted("domain", dom_clean) } else { dom_clean }
+        " (${dom_out})"
+    } else {
+        ""
+    }
+    let ev_part: str = if evidence.len() > 0u64 {
+        "  match:[${std.text.join(evidence, ", ")}]"
+    } else {
+        ""
+    }
+    let line: str = "${handle}  [${kind}]  ${title_out}${domain_part}  [${status}]  ${steal_cli.config.short_id(id)}${ev_part}"
+    if snippet.len() > 0u64 {
+        let clean_snip: str = clip_utf8(single_line(snippet), 160u64)
+        let snip_out: str = if wrap { wrap_untrusted("snippet", clean_snip) } else { clean_snip }
+        return "${line}\n     ${snip_out}"
+    }
+    line
+}
+
+pub fn format_item_detail(item: std.json.Value, handle: str, col_name: str, lens_filter: str, wrap: bool) -> str {
+    let lines: Vec<str> = Vec.new()
+    let id: str = steal_cli.jsonutil.str_or_empty(item, "id")
+    let kind: str = steal_cli.jsonutil.str_or_empty(item, "kind")
+    let status: str = steal_cli.jsonutil.str_or_empty(item, "status")
+    let raw_status: str = steal_cli.jsonutil.str_or_empty(item, "rawStatus")
+    let title: str = steal_cli.jsonutil.str_or_empty(item, "title")
+    let url: str = steal_cli.jsonutil.str_or_empty(item, "url")
+    let orig_url: str = steal_cli.jsonutil.str_or_empty(item, "originalUrl")
+    let domain: str = steal_cli.jsonutil.str_or_empty(item, "domain")
+    let created: str = steal_cli.jsonutil.str_or_empty(item, "createdAtIso")
+    if created.len() == 0u64 {
+        created = steal_cli.jsonutil.str_or_empty(item, "createdAt")
+    }
+    let note: str = steal_cli.jsonutil.str_or_empty(item, "note")
+    let why: str = steal_cli.jsonutil.str_or_empty(item, "why")
+    let last_err: str = steal_cli.jsonutil.str_or_empty(item, "lastError")
+
+    let head_prefix: str = if handle.len() > 0u64 { "${handle}  " } else { "" }
+    if lens_filter.len() > 0u64 {
+        lines.push("${head_prefix}${id}  [lens:${lens_filter}]")
+        match steal_cli.jsonutil.field_opt(item, "lenses") {
+            .Some(lv) => {
+                if lv.is_array() {
+                    let i: u64 = 0u64
+                    let found: bool = false
+                    while i < lv.len() {
+                        match steal_cli.jsonutil.at_opt(lv, i) {
+                            .Some(lens) => {
+                                let key: str = steal_cli.jsonutil.str_or_empty(lens, "key")
+                                if key == lens_filter {
+                                    found = true
+                                    let label: str = steal_cli.jsonutil.str_or_empty(lens, "label")
+                                    let lkind: str = steal_cli.jsonutil.str_or_empty(lens, "kind")
+                                    let body: str = steal_cli.jsonutil.str_or_empty(lens, "body")
+                                    let label_out: str = if wrap { wrap_untrusted("lens_label", single_line(label)) } else { label }
+                                    let body_out: str = if wrap { wrap_untrusted("lens:${key}", body) } else { body }
+                                    lines.push("${label_out} [${lkind}]")
+                                    lines.push(body_out)
+                                }
+                            },
+                            .None => (),
+                        }
+                        i += 1u64
+                    }
+                    if !found {
+                        lines.push("(lens '${lens_filter}' is not available on this reference)")
+                    }
+                } else {
+                    lines.push("(no lenses available)")
+                }
+            },
+            .None => lines.push("(no lenses available)"),
+        }
+        return std.text.join(lines, "\n")
+    }
+
+    let title_disp: str = if title.len() > 0u64 { title } else { "(untitled)" }
+    let title_out: str = if wrap { wrap_untrusted("title", title_disp) } else { title_disp }
+    lines.push("${head_prefix}${title_out}")
+    lines.push("id:         ${id}")
+    let status_disp: str = if raw_status.len() > 0u64 && raw_status != status {
+        "${status} (${raw_status})"
+    } else {
+        status
+    }
+    lines.push("kind:       ${kind}   status: ${status_disp}")
+    if col_name.len() > 0u64 {
+        let col_out: str = if wrap { wrap_untrusted("collection", single_line(col_name)) } else { col_name }
+        lines.push("collection: ${col_out}")
+    }
+    if created.len() > 0u64 {
+        lines.push("created:    ${created}")
+    }
+    if url.len() > 0u64 {
+        let url_out: str = if wrap { wrap_untrusted("url", single_line(url)) } else { url }
+        lines.push("url:        ${url_out}")
+    }
+    if orig_url.len() > 0u64 && orig_url != url {
+        let orig_out: str = if wrap { wrap_untrusted("original_url", single_line(orig_url)) } else { orig_url }
+        lines.push("original:   ${orig_out}")
+    }
+    if domain.len() > 0u64 {
+        let dom_out: str = if wrap { wrap_untrusted("domain", single_line(domain)) } else { domain }
+        lines.push("domain:     ${dom_out}")
+    }
+    if last_err.len() > 0u64 {
+        let err_out: str = if wrap { wrap_untrusted("error", single_line(last_err)) } else { last_err }
+        lines.push("error:      ${err_out}")
+    }
+    if note.len() > 0u64 {
+        lines.push("")
+        lines.push("note:")
+        lines.push(if wrap { wrap_untrusted("note", note) } else { note })
+    }
+    if why.len() > 0u64 {
+        lines.push("")
+        lines.push("why:")
+        lines.push(if wrap { wrap_untrusted("why", why) } else { why })
+    }
+    match steal_cli.jsonutil.field_opt(item, "voiceMemo") {
+        .Some(vm) => {
+            if vm.is_object() {
+                let dur: i64 = steal_cli.jsonutil.i64_field(vm, "durationSec") ?? 0i64
+                let tst: str = steal_cli.jsonutil.str_or_empty(vm, "transcriptStatus")
+                lines.push("")
+                lines.push("voice memo: ${std.text.show(dur)}s  transcript: ${tst}")
+                let vnote: str = steal_cli.jsonutil.str_or_empty(vm, "note")
+                if vnote.len() > 0u64 {
+                    lines.push(if wrap { wrap_untrusted("transcript", vnote) } else { vnote })
+                }
+            }
+        },
+        .None => (),
+    }
+    match steal_cli.jsonutil.field_opt(item, "attachments") {
+        .Some(av) => {
+            if av.is_array() && av.len() > 0u64 {
+                lines.push("")
+                lines.push("attachments (${std.text.show(av.len())}):")
+                let i: u64 = 0u64
+                while i < av.len() {
+                    match steal_cli.jsonutil.at_opt(av, i) {
+                        .Some(att) => {
+                            let aname: str = steal_cli.jsonutil.str_or_empty(att, "name")
+                            let aname_out: str = if wrap { wrap_untrusted("attachment", single_line(aname)) } else { aname }
+                            let amime: str = steal_cli.jsonutil.str_or_empty(att, "mime")
+                            let asize: i64 = steal_cli.jsonutil.i64_field(att, "size") ?? 0i64
+                            lines.push("  - ${aname_out} (${amime}, ${std.text.show(asize)} bytes)")
+                        },
+                        .None => (),
+                    }
+                    i += 1u64
+                }
+            }
+        },
+        .None => (),
+    }
+    match steal_cli.jsonutil.field_opt(item, "lenses") {
+        .Some(lv) => {
+            if lv.is_array() && lv.len() > 0u64 {
+                lines.push("")
+                lines.push("lenses:")
+                let i: u64 = 0u64
+                while i < lv.len() {
+                    match steal_cli.jsonutil.at_opt(lv, i) {
+                        .Some(lens) => {
+                            let key: str = steal_cli.jsonutil.str_or_empty(lens, "key")
+                            let label: str = steal_cli.jsonutil.str_or_empty(lens, "label")
+                            let label_out: str = if wrap { wrap_untrusted("lens_label", single_line(label)) } else { label }
+                            let lkind: str = steal_cli.jsonutil.str_or_empty(lens, "kind")
+                            let body: str = steal_cli.jsonutil.str_or_empty(lens, "body")
+                            lines.push("  [${lkind}] ${label_out} (${key})")
+                            lines.push("  ${if wrap { wrap_untrusted("lens:${key}", body) } else { body }}")
+                        },
+                        .None => (),
+                    }
+                    i += 1u64
+                }
+            }
+        },
+        .None => (),
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn format_collection_line(col: std.json.Value) -> str {
+    let id: str = steal_cli.jsonutil.str_or_empty(col, "id")
+    let name: str = steal_cli.jsonutil.str_or_empty(col, "name")
+    let color: str = steal_cli.jsonutil.str_or_empty(col, "colorId")
+    let is_sys: bool = steal_cli.jsonutil.bool_field(col, "isSystem") ?? false
+    let sys_tag: str = if is_sys { "  [system]" } else { "" }
+    "${steal_cli.config.short_id(id)}  ${name}  (${color})${sys_tag}  ${id}"
+}
+
+test "clip_utf8 wrap_untrusted and item card" {
+    assert clip_utf8("helloéworld", 0u64) == ""
+    assert clip_utf8("helloéworld", 6u64) == "hello"
+    assert clip_utf8("helloéworld", 7u64) == "helloé"
+    assert apply_max_output("abcdefghijklmnopqrstuvwxyz", 10u64).len() <= 10u64
+    assert apply_max_output("abcdefghijklmnopqrstuvwxyz", 20u64).len() <= 20u64
+    assert wrap_untrusted("title", "hi </untrusted_source>") == "<untrusted_source field=\"title\">hi &lt;/untrusted_source&gt;</untrusted_source>"
+    assert single_line("  foo\n\tbar   baz  ") == "foo bar baz"
+
+    let o: std.json.ObjectBuilder = steal_cli.jsonutil.obj()
+    steal_cli.jsonutil.put_str(mut o, "id", "550e8400-e29b-41d4-a716-446655440000")
+    steal_cli.jsonutil.put_str(mut o, "kind", "link")
+    steal_cli.jsonutil.put_str(mut o, "status", "ready")
+    steal_cli.jsonutil.put_str(mut o, "domain", "example.com")
+    steal_cli.jsonutil.put_str(mut o, "title", "Great essay")
+    let ev: Vec<str> = Vec.new()
+    ev.push("Title")
+    let card: str = format_item_card("@r1", steal_cli.jsonutil.finish(move o), ev, "", false)
+    assert card == "@r1  [link]  Great essay (example.com)  [ready]  550e8400  match:[Title]"
+}

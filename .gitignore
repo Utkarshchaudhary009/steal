@@ -39,6 +39,7 @@ yarn-error.log*
 
 # blood build artifacts and transient tunnel output
 processor/.blood/
+cli/.blood/
 __pycache__/
 *.pyc
 tunnel-url.txt

@@ -1,0 +1,305 @@
+namespace steal_cli.config
+
+pub const DEFAULT_API_URL: str = "https://steal.utkarshchaudhary.space"
+pub const DEFAULT_PROFILE: str = "default"
+pub const CLI_VERSION: str = "0.1.0"
+
+pub struct ResolvedConfig {
+    pub profile: str,
+    pub api_url: str,
+    pub api_url_source: str,
+    pub file_url: str,
+    pub api_key: str,
+    pub api_key_source: str,
+    pub config_dir: str,
+    pub config_path: str,
+    pub handles_path: str,
+}
+
+pub struct HandleEntry {
+    pub handle: str,
+    pub id: str,
+}
+
+pub fn env_trimmed(name: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => v.trim().clone(),
+        .None => "",
+    }
+}
+
+pub fn is_valid_profile(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > 32u64 { return false }
+    for i in 0..name.len() {
+        let b: u8 = name.byte(i)
+        let ok: bool = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8 || b == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn is_valid_api_key(key: str) -> bool {
+    if key.len() < 8u64 || key.len() > 512u64 { return false }
+    for i in 0..key.len() {
+        let b: u8 = key.byte(i)
+        if b < 0x21u8 || b > 0x7eu8 { return false }
+    }
+    true
+}
+
+pub fn resolve_base_config_dir() -> Result<str, str> needs { std.sys.Env } {
+    let explicit: str = env_trimmed("STEAL_CONFIG_DIR")
+    if explicit.len() > 0u64 {
+        return .Ok(steal_cli.url_guard.strip_trailing_slash(explicit))
+    }
+    let xdg: str = env_trimmed("XDG_CONFIG_HOME")
+    if xdg.len() > 0u64 {
+        return .Ok("${steal_cli.url_guard.strip_trailing_slash(xdg)}/steal")
+    }
+    let home: str = env_trimmed("HOME")
+    if home.len() > 0u64 {
+        return .Ok("${steal_cli.url_guard.strip_trailing_slash(home)}/.config/steal")
+    }
+    .Err("cannot determine config directory: set STEAL_CONFIG_DIR, XDG_CONFIG_HOME, or HOME")
+}
+
+pub fn profile_dir(base_dir: str, profile: str) -> str {
+    "${base_dir}/${profile}"
+}
+
+pub fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        if !std.sys.Fs.exists(path)? { return .None }
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn chmod_mode(path: str, mode: str) -> Result<(), str> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("chmod")
+    std.sys.arg(mut cmd, mode)
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, path)
+    let ok: bool = try {
+        let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+        out.status is .Code { code: 0u8 }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ok {
+        return .Err("failed to set file permissions (${mode}) on ${path}")
+    }
+    .Ok(())
+}
+
+pub fn ensure_private_dir(dir: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to create config directory"),
+    }
+    chmod_mode(dir, "700")
+}
+
+pub fn write_private_file(dir: str, path: str, content: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    ensure_private_dir(dir)?
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(content.len())
+    b.push_str(content)
+    try {
+        std.sys.Fs.write_atomic(path, b.view_of())?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to write config file"),
+    }
+    chmod_mode(path, "600")
+}
+
+pub fn resolve_config(profile_flag: str, api_url_flag: str) -> Result<ResolvedConfig, str> needs { std.sys.Env, std.sys.Fs } {
+    let profile_env: str = env_trimmed("STEAL_PROFILE")
+    let profile: str = if profile_flag.trim().len() > 0u64 {
+        profile_flag.trim().clone()
+    } else if profile_env.len() > 0u64 {
+        profile_env
+    } else {
+        DEFAULT_PROFILE.clone()
+    }
+    if !is_valid_profile(profile) {
+        return .Err("invalid profile name: use 1-32 letters, digits, '-' or '_'")
+    }
+    let base_dir: str = resolve_base_config_dir()?
+    let pdir: str = profile_dir(base_dir, profile)
+    let cfg_path: str = "${pdir}/config.json"
+    let handles_path: str = "${pdir}/handles.json"
+
+    let file_url: str = ""
+    let file_key: str = ""
+    match read_text_opt(cfg_path) {
+        .Some(raw) => match steal_cli.jsonutil.parse(raw) {
+            .Some(v) => {
+                file_url = steal_cli.jsonutil.str_or_empty(v, "api_url").trim().clone()
+                file_key = steal_cli.jsonutil.str_or_empty(v, "api_key").trim().clone()
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+
+    let raw_url: str = ""
+    let url_src: str = "default"
+    let env_url: str = env_trimmed("STEAL_API_URL")
+    if api_url_flag.trim().len() > 0u64 {
+        raw_url = api_url_flag.trim().clone()
+        url_src = "flag"
+    } else if env_url.len() > 0u64 {
+        raw_url = env_url
+        url_src = "env"
+    } else if file_url.len() > 0u64 {
+        raw_url = file_url.clone()
+        url_src = "file"
+    } else {
+        raw_url = DEFAULT_API_URL.clone()
+        url_src = "default"
+    }
+    let clean_url: str = steal_cli.url_guard.strip_trailing_slash(raw_url)
+    if steal_cli.url_guard.has_query_or_fragment(clean_url) {
+        return .Err("invalid API URL: must not contain query string or fragment")
+    }
+    match steal_cli.url_guard.validate_service_endpoint(clean_url) {
+        .Ok(u) => clean_url = steal_cli.url_guard.strip_trailing_slash(u),
+        .Err(err) => return .Err("invalid API URL (${steal_cli.url_guard.error_code(err)}): use public https:// or loopback http://"),
+    }
+
+    let clean_file_url: str = steal_cli.url_guard.strip_trailing_slash(file_url)
+    let env_key: str = env_trimmed("STEAL_API_KEY")
+    let key: str = ""
+    let key_src: str = "none"
+    if env_key.len() > 0u64 {
+        key = env_key
+        key_src = "env"
+    } else if file_key.len() > 0u64 && clean_file_url.len() > 0u64 && urls_same_origin_base(clean_url, clean_file_url) {
+        // Never send a stored profile key to a different origin passed via --api-url or STEAL_API_URL.
+        key = file_key
+        key_src = "file"
+    }
+
+    .Ok(ResolvedConfig {
+        profile: profile,
+        api_url: clean_url,
+        api_url_source: url_src,
+        file_url: clean_file_url,
+        api_key: key,
+        api_key_source: key_src,
+        config_dir: pdir,
+        config_path: cfg_path,
+        handles_path: handles_path,
+    })
+}
+
+priv fn to_lower_ascii_cfg(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    out.into_str_lossy()
+}
+
+pub fn urls_same_origin_base(a: str, b: str) -> bool {
+    to_lower_ascii_cfg(steal_cli.url_guard.strip_trailing_slash(a))
+        == to_lower_ascii_cfg(steal_cli.url_guard.strip_trailing_slash(b))
+}
+
+pub fn save_config(cfg: ResolvedConfig, api_url: str, api_key: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let o: std.json.ObjectBuilder = steal_cli.jsonutil.obj()
+    steal_cli.jsonutil.put_str(mut o, "api_url", steal_cli.url_guard.strip_trailing_slash(api_url))
+    if api_key.len() > 0u64 {
+        steal_cli.jsonutil.put_str(mut o, "api_key", api_key)
+    }
+    let body: str = "${steal_cli.jsonutil.encode(steal_cli.jsonutil.finish(move o))}\n"
+    write_private_file(cfg.config_dir, cfg.config_path, body)
+}
+
+pub fn save_handles(cfg: ResolvedConfig, ids: Vec<str>) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let items: buf<std.json.Value> = steal_cli.jsonutil.arr()
+    for i in 0..ids.len() {
+        steal_cli.jsonutil.push_str(mut items, ids[i])
+    }
+    let o: std.json.ObjectBuilder = steal_cli.jsonutil.obj()
+    steal_cli.jsonutil.put_str(mut o, "api_url", cfg.api_url)
+    steal_cli.jsonutil.put_value(mut o, "ids", steal_cli.jsonutil.list(move items))
+    let body: str = "${steal_cli.jsonutil.encode(steal_cli.jsonutil.finish(move o))}\n"
+    write_private_file(cfg.config_dir, cfg.handles_path, body)
+}
+
+pub fn load_handles(cfg: ResolvedConfig) -> Vec<str> needs { std.sys.Fs } {
+    match read_text_opt(cfg.handles_path) {
+        .Some(raw) => match steal_cli.jsonutil.parse(raw) {
+            .Some(v) => {
+                // Scope cached handles strictly to the active API origin.
+                if steal_cli.jsonutil.str_or_empty(v, "api_url") != cfg.api_url {
+                    return Vec.new()
+                }
+                steal_cli.jsonutil.str_vec_field(v, "ids")
+            },
+            .None => Vec.new(),
+        },
+        .None => Vec.new(),
+    }
+}
+
+pub fn resolve_handle_index(token: str) -> Option<u64> {
+    if token.len() < 3u64 { return .None }
+    if token.byte(0u64) != 64u8 { return .None } // '@'
+    let prefix: u8 = token.byte(1u64)
+    if prefix != 114u8 && prefix != 82u8 { return .None } // 'r' or 'R'
+    let val: u64 = 0u64
+    for i in 2..token.len() {
+        let b: u8 = token.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        val = val * 10u64 + (b - 48u8).to_u64()
+        if val > 100000u64 { return .None }
+    }
+    if val == 0u64 { .None } else { .Some(val - 1u64) }
+}
+
+pub fn format_handle(idx: u64) -> str {
+    "@r${std.text.show(idx + 1u64)}"
+}
+
+pub fn short_id(id: str) -> str {
+    steal_cli.format.clip_utf8(id, 8u64)
+}
+
+pub fn mask_secret(s: str) -> str {
+    if s.len() == 0u64 { return "(none)" }
+    "set (${std.text.show(s.len())} chars)"
+}
+
+test "profile api key and handle parsing" {
+    assert is_valid_profile("default")
+    assert is_valid_profile("work-prod_1")
+    assert !is_valid_profile("")
+    assert !is_valid_profile("../escape")
+    assert !is_valid_profile("bad name")
+
+    assert is_valid_api_key("ak_test_12345678")
+    assert !is_valid_api_key("short")
+    assert !is_valid_api_key("has space inside")
+    assert !is_valid_api_key("has\nnewline")
+
+    assert resolve_handle_index("@r1") == .Some(0u64)
+    assert resolve_handle_index("@r12") == .Some(11u64)
+    assert resolve_handle_index("@R2") == .Some(1u64)
+    assert resolve_handle_index("@r0") == .None
+    assert resolve_handle_index("r1") == .None
+    assert resolve_handle_index("@x1") == .None
+    assert format_handle(0u64) == "@r1"
+    assert short_id("550e8400-e29b-41d4-a716-446655440000") == "550e8400"
+    assert mask_secret("ak_secret_value") == "set (15 chars)"
+    assert urls_same_origin_base("https://Example.COM/", "https://example.com")
+    assert !urls_same_origin_base("https://a.example.com", "https://b.example.com")
+}
