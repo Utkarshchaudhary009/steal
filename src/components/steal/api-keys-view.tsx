@@ -6,9 +6,13 @@ import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { API_KEY_SCOPES } from "@/lib/supabase/api-auth-core";
 
-const CLI_SNIPPET = `export STEAL_API_KEY="YOUR_API_KEY"
+const DEFAULT_ORIGIN = "https://steal.utkarshchaudhary.space";
+
+function buildCliSnippet(origin: string): string {
+  return `export STEAL_API_KEY="YOUR_API_KEY"
 curl -H "Authorization: Bearer $STEAL_API_KEY" \\
-  "https://steal.utkarshchaudhary.space/api/references"`;
+  "${origin}/api/references"`;
+}
 
 const CLERK_APPEARANCE = {
   variables: {
@@ -41,11 +45,13 @@ const CLERK_APPEARANCE = {
 } as const;
 
 function CliSetupSnippet() {
+  const [origin, setOrigin] = useState(DEFAULT_ORIGIN);
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState(false);
   const resetTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
+    setOrigin(window.location.origin);
     return () => {
       if (resetTimerRef.current !== null) {
         window.clearTimeout(resetTimerRef.current);
@@ -53,9 +59,11 @@ function CliSetupSnippet() {
     };
   }, []);
 
+  const snippet = buildCliSnippet(origin);
+
   async function handleCopy() {
     try {
-      await navigator.clipboard.writeText(CLI_SNIPPET);
+      await navigator.clipboard.writeText(snippet);
       setCopyError(false);
       setCopied(true);
       if (resetTimerRef.current !== null) {
@@ -115,7 +123,7 @@ function CliSetupSnippet() {
       )}
 
       <pre className="mt-3 overflow-x-auto rounded-2xl border border-[#e6dfd1] bg-[#181614] p-4 font-mono text-xs leading-relaxed text-[#fbf8f2]">
-        <code>{CLI_SNIPPET}</code>
+        <code>{snippet}</code>
       </pre>
 
       <div className="mt-4 space-y-2 border-t border-[#ece5d7] pt-3.5">

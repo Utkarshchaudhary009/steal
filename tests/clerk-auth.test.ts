@@ -886,6 +886,28 @@ describe("repository service-role ownership hardening", () => {
         ),
       /transcript query failed/,
     );
+
+    const injectFake = makeFakeSupabase({
+      resolve: () => {
+        throw new Error("must not query DB on invalid collectionId");
+      },
+    });
+    await assert.rejects(
+      () =>
+        searchReferences(
+          injectFake.supabase,
+          userId,
+          unsortedId,
+          {
+            query: "grid",
+            kind: "all",
+            collectionId: "x,user_id.neq.none",
+          },
+          { serviceRole: true },
+        ),
+      /INVALID_COLLECTION/,
+    );
+    assert.equal(injectFake.calls.length, 0);
   });
 });
 

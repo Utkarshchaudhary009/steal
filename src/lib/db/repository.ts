@@ -7,10 +7,11 @@ import type {
   UserPreferences,
 } from "../types.ts";
 import { isSafeUserAssetPath, STEAL_ASSETS_BUCKET } from "../uploads.ts";
-import type {
-  ValidCollectionInput,
-  ValidReferenceCreate,
-  ValidReferencePatch,
+import {
+  isUuid,
+  type ValidCollectionInput,
+  type ValidReferenceCreate,
+  type ValidReferencePatch,
 } from "../validation.ts";
 import {
   type CollectionRow,
@@ -609,6 +610,9 @@ async function searchReferencesForServiceRole(
   }
 
   if (params.collectionId) {
+    if (!isUuid(params.collectionId)) {
+      throw new Error("INVALID_COLLECTION");
+    }
     const normalizedCollectionId = params.collectionId.toLowerCase();
     if (normalizedCollectionId === unsortedCollectionId.toLowerCase()) {
       refQuery = refQuery.or(
