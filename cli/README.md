@@ -33,9 +33,10 @@ printf '%s\n' "$STEAL_API_KEY" | /tmp/steal auth login
 
 ## Commands
 
+- `skills [list] | get core [--full] | path`
 - `auth status | login [--no-verify] | logout`
 - `list [--collection <id|name>] [--kind <k>] [--limit <1..100>]`
-- `search <query> [--kind <k>] [--collection <id|name>] [--limit <1..100>]`
+- `search <query> [--kind <k>] [--collection <id|name>] [--limit <1..50>]`
 - `show <@rN|id|prefix> [--lens <name>]`
 - `add <url|text> [--title] [--note] [--why] [--collection] [--kind]`
 - `edit <@rN|id|prefix> [--title] [--note] [--why] [--quote] [--url] [--collection]`

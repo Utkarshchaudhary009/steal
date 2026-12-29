@@ -370,10 +370,41 @@ priv fn parse_ipv4_u32(host: str) -> Option<u64> {
     .None
 }
 
+// Fail closed on dot-only or numeric-looking IPv4/hex/octal hosts that fail strict parsing
+// (e.g. ..., 127.0.0.09, 08.0.0.1, 256.0.0.1, 127.0.0.1.2, 4294967296, 0x7f00000001, 127.0.0.1..).
+priv fn looks_like_numeric_ipv4_host(host: str) -> bool {
+    if host.len() == 0u64 { return false }
+    let i: u64 = 0u64
+    let n: u64 = host.len()
+    while i < n {
+        let start: u64 = i
+        while i < n && host.byte(i) != 46u8 {
+            i += 1u64
+        }
+        let part: str = host[start..i].clone()
+        if part.len() > 0u64 {
+            if part.starts_with("0x") {
+                for j in 2..part.len() {
+                    let b: u8 = part.byte(j)
+                    let is_hex: bool = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+                    if !is_hex { return false }
+                }
+            } else {
+                for j in 0..part.len() {
+                    let b: u8 = part.byte(j)
+                    if b < 48u8 || b > 57u8 { return false }
+                }
+            }
+        }
+        if i < n { i += 1u64 }
+    }
+    true
+}
+
 priv fn is_blocked_ipv4_or_alt(host: str) -> bool {
     match parse_ipv4_u32(host) {
         .Some(v4) => is_blocked_ipv4_u32(v4),
-        .None => false,
+        .None => looks_like_numeric_ipv4_host(host),
     }
 }
 
@@ -392,6 +423,10 @@ priv fn is_blocked_ipv4_u32(v4: u64) -> bool {
 test "allows public http and https urls" {
     assert validate("https://example.com/post") == .Ok("https://example.com/post")
     assert validate("http://blog.rust-lang.org:8080/a?b=1#c") == .Ok("http://blog.rust-lang.org:8080/a?b=1#c")
+    assert validate("https://123.example.com/post") == .Ok("https://123.example.com/post")
+    assert validate("https://1.2.3.4.nip.io/") == .Ok("https://1.2.3.4.nip.io/")
+    assert validate("https://0xdeadbeef.org/") == .Ok("https://0xdeadbeef.org/")
+    assert validate("https://8.8.8.8/") == .Ok("https://8.8.8.8/")
     assert validate_service_endpoint("http://127.0.0.1:4096") == .Ok("http://127.0.0.1:4096")
     assert validate_service_endpoint("http://localhost:4096") == .Ok("http://localhost:4096")
     assert validate_service_endpoint("https://api.openai.com/v1/audio/transcriptions") == .Ok("https://api.openai.com/v1/audio/transcriptions")
@@ -410,6 +445,15 @@ test "blocks unsafe schemes credentials control chars private and alt ip forms" 
     assert validate("http://2130706433/") == .Err(.BlockedIp)
     assert validate("http://0x7f000001/") == .Err(.BlockedIp)
     assert validate("http://127.1/") == .Err(.BlockedIp)
+    assert validate("http://127.0.0.09/") == .Err(.BlockedIp)
+    assert validate("http://08.0.0.1/") == .Err(.BlockedIp)
+    assert validate("http://256.0.0.1/") == .Err(.BlockedIp)
+    assert validate("http://127.0.0.1.2/") == .Err(.BlockedIp)
+    assert validate("http://127.0.0.1../") == .Err(.BlockedIp)
+    assert validate("http://4294967296/") == .Err(.BlockedIp)
+    assert validate("http://0x7f00000001/") == .Err(.BlockedIp)
+    assert validate("http://0x7f.0x/") == .Err(.BlockedIp)
+    assert validate("http://.../") == .Err(.BlockedIp)
     assert validate("http://10.0.0.5/") == .Err(.BlockedIp)
     assert validate("http://192.168.1.1/") == .Err(.BlockedIp)
     assert validate("http://[::1]/") == .Err(.BlockedIp)
