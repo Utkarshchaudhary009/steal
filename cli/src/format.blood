@@ -48,10 +48,11 @@ pub fn wrap_untrusted(label: str, text: str) -> str {
 }
 
 pub fn single_line(s: str) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let clean: str = steal_cli.ux.strip_control_chars(s)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(clean.len())
     let prev_space: bool = false
-    for i in 0..s.len() {
-        let b: u8 = s.byte(i)
+    for i in 0..clean.len() {
+        let b: u8 = clean.byte(i)
         if b == 10u8 || b == 13u8 || b == 9u8 || b == 32u8 {
             if !prev_space && out.len() > 0u64 {
                 out.push_byte(32u8)
@@ -73,6 +74,148 @@ pub fn item_display_title(item: std.json.Value) -> str {
     let url: str = single_line(steal_cli.jsonutil.str_or_empty(item, "url"))
     if url.len() > 0u64 { return clip_utf8(url, 96u64) }
     "(untitled)"
+}
+
+pub struct CardOptions {
+    pub handle: str,
+    pub col_name: str,
+    pub snippet: str,
+    pub wrap: bool,
+    pub compact: bool,
+    pub use_color: bool,
+}
+
+pub struct HeaderOptions {
+    pub count: u64,
+    pub profile: str,
+    pub has_handles: bool,
+    pub use_color: bool,
+}
+
+pub fn format_list_header(opts: HeaderOptions) -> str {
+    let noun: str = if opts.count == 1u64 { "ref" } else { "refs" }
+    let base: str = "${std.text.show(opts.count)} ${noun} · profile ${opts.profile}"
+    let text: str = if opts.has_handles && opts.count > 0u64 {
+        "${base} · @r1..@r${std.text.show(opts.count)} cached"
+    } else {
+        base
+    }
+    steal_cli.ux.color_dim(text, opts.use_color)
+}
+
+priv fn display_field_value(
+    field: str,
+    opts: CardOptions,
+    item: std.json.Value,
+    evidence: Vec<str>,
+) -> str {
+    if field == "handle" { return opts.handle.clone() }
+    if field == "id" { return steal_cli.jsonutil.str_or_empty(item, "id") }
+    if field == "short_id" { return steal_cli.config.short_id(steal_cli.jsonutil.str_or_empty(item, "id")) }
+    if field == "kind" { return steal_cli.ux.strip_control_chars(steal_cli.jsonutil.str_or_empty(item, "kind")) }
+    if field == "status" { return steal_cli.ux.status_badge(steal_cli.jsonutil.str_or_empty(item, "status"), opts.use_color) }
+    if field == "title" {
+        let t: str = item_display_title(item)
+        return if opts.wrap { wrap_untrusted("title", t) } else { t }
+    }
+    if field == "url" {
+        let u: str = single_line(steal_cli.jsonutil.str_or_empty(item, "url"))
+        return if opts.wrap && u.len() > 0u64 { wrap_untrusted("url", u) } else { u }
+    }
+    if field == "original-url" {
+        let o: str = single_line(steal_cli.jsonutil.str_or_empty(item, "originalUrl"))
+        let u: str = if o.len() > 0u64 { o } else { single_line(steal_cli.jsonutil.str_or_empty(item, "url")) }
+        return if opts.wrap && u.len() > 0u64 { wrap_untrusted("original_url", u) } else { u }
+    }
+    if field == "domain" {
+        let d: str = single_line(steal_cli.jsonutil.str_or_empty(item, "domain"))
+        return if opts.wrap && d.len() > 0u64 { wrap_untrusted("domain", d) } else { d }
+    }
+    if field == "collection" {
+        let c: str = if opts.col_name.len() > 0u64 {
+            single_line(opts.col_name)
+        } else {
+            single_line(steal_cli.jsonutil.str_or_empty(item, "collectionId"))
+        }
+        return if opts.wrap && c.len() > 0u64 { wrap_untrusted("collection", c) } else { c }
+    }
+    if field == "note" {
+        let n: str = clip_utf8(single_line(steal_cli.jsonutil.str_or_empty(item, "note")), 120u64)
+        return if opts.wrap && n.len() > 0u64 { wrap_untrusted("note", n) } else { n }
+    }
+    if field == "why" {
+        let w: str = clip_utf8(single_line(steal_cli.jsonutil.str_or_empty(item, "why")), 120u64)
+        return if opts.wrap && w.len() > 0u64 { wrap_untrusted("why", w) } else { w }
+    }
+    if field == "created" {
+        let iso: str = steal_cli.jsonutil.str_or_empty(item, "createdAtIso")
+        if iso.len() > 0u64 { return steal_cli.ux.strip_control_chars(iso) }
+        return steal_cli.ux.strip_control_chars(steal_cli.jsonutil.str_or_empty(item, "createdAt"))
+    }
+    if field == "evidence" {
+        if evidence.len() == 0u64 { return "" }
+        let ev: str = single_line(std.text.join(evidence, ", "))
+        return if opts.wrap { wrap_untrusted("evidence", ev) } else { ev }
+    }
+    if field == "snippet" {
+        if opts.snippet.len() == 0u64 { return "" }
+        let sn: str = clip_utf8(single_line(opts.snippet), 160u64)
+        return if opts.wrap { wrap_untrusted("snippet", sn) } else { sn }
+    }
+    ""
+}
+
+pub fn format_item_card_rich(
+    opts: CardOptions,
+    item: std.json.Value,
+    evidence: Vec<str>,
+    fields: Vec<str>,
+) -> str {
+    if fields.len() > 0u64 {
+        let cols: Vec<str> = Vec.new()
+        for i in 0..fields.len() {
+            cols.push(display_field_value(fields[i], opts, item, evidence))
+        }
+        return std.text.join(cols, "\t")
+    }
+    let id: str = steal_cli.jsonutil.str_or_empty(item, "id")
+    let kind: str = steal_cli.ux.strip_control_chars(steal_cli.jsonutil.str_or_empty(item, "kind"))
+    let status: str = steal_cli.jsonutil.str_or_empty(item, "status")
+    let badge: str = steal_cli.ux.status_badge(status, opts.use_color)
+    let domain: str = single_line(steal_cli.jsonutil.str_or_empty(item, "domain"))
+    let title: str = item_display_title(item)
+    let title_out: str = if opts.wrap { wrap_untrusted("title", title) } else { title }
+    let domain_part: str = if domain.len() > 0u64 {
+        let dom_out: str = if opts.wrap { wrap_untrusted("domain", domain) } else { domain }
+        " (${dom_out})"
+    } else {
+        ""
+    }
+    let col_part: str = if opts.col_name.len() > 0u64 {
+        let col_clean: str = single_line(opts.col_name)
+        let col_out: str = if opts.wrap { wrap_untrusted("collection", col_clean) } else { col_clean }
+        " [${col_out}]"
+    } else {
+        ""
+    }
+    if opts.compact {
+        let compact_title: str = if opts.wrap { wrap_untrusted("title", clip_utf8(title, 64u64)) } else { clip_utf8(title, 64u64) }
+        return "${opts.handle} ${steal_cli.ux.status_glyph(status)} [${kind}]${col_part} ${compact_title}${domain_part}"
+    }
+    let ev_part: str = if evidence.len() > 0u64 {
+        let ev_joined: str = single_line(std.text.join(evidence, ", "))
+        let ev_out: str = if opts.wrap { wrap_untrusted("evidence", ev_joined) } else { ev_joined }
+        "  match:[${ev_out}]"
+    } else {
+        ""
+    }
+    let line: str = "${opts.handle}  ${badge}  [${kind}]${col_part}  ${title_out}${domain_part}  ${steal_cli.config.short_id(id)}${ev_part}"
+    if opts.snippet.len() > 0u64 {
+        let clean_snip: str = clip_utf8(single_line(opts.snippet), 160u64)
+        let snip_out: str = if opts.wrap { wrap_untrusted("snippet", clean_snip) } else { clean_snip }
+        return "${line}\n     ${snip_out}"
+    }
+    line
 }
 
 pub fn format_item_card(handle: str, item: std.json.Value, evidence: Vec<str>, snippet: str, wrap: bool) -> str {
@@ -140,8 +283,8 @@ pub fn format_item_detail(item: std.json.Value, handle: str, col_name: str, lens
                                     let label: str = steal_cli.jsonutil.str_or_empty(lens, "label")
                                     let lkind: str = steal_cli.jsonutil.str_or_empty(lens, "kind")
                                     let body: str = steal_cli.jsonutil.str_or_empty(lens, "body")
-                                    let label_out: str = if wrap { wrap_untrusted("lens_label", single_line(label)) } else { label }
-                                    let body_out: str = if wrap { wrap_untrusted("lens:${key}", body) } else { body }
+                                    let label_out: str = if wrap { wrap_untrusted("lens_label", single_line(label)) } else { steal_cli.ux.strip_control_chars(label) }
+                                    let body_out: str = if wrap { wrap_untrusted("lens:${key}", steal_cli.ux.strip_control_chars(body)) } else { steal_cli.ux.strip_control_chars(body) }
                                     lines.push("${label_out} [${lkind}]")
                                     lines.push(body_out)
                                 }
@@ -162,7 +305,7 @@ pub fn format_item_detail(item: std.json.Value, handle: str, col_name: str, lens
         return std.text.join(lines, "\n")
     }
 
-    let title_disp: str = if title.len() > 0u64 { title } else { "(untitled)" }
+    let title_disp: str = if title.len() > 0u64 { steal_cli.ux.strip_control_chars(title) } else { "(untitled)" }
     let title_out: str = if wrap { wrap_untrusted("title", title_disp) } else { title_disp }
     lines.push("${head_prefix}${title_out}")
     lines.push("id:         ${id}")
@@ -171,7 +314,7 @@ pub fn format_item_detail(item: std.json.Value, handle: str, col_name: str, lens
     } else {
         status
     }
-    lines.push("kind:       ${kind}   status: ${status_disp}")
+    lines.push("kind:       ${steal_cli.ux.strip_control_chars(kind)}   status: ${steal_cli.ux.status_badge(status_disp, false)}")
     if col_name.len() > 0u64 {
         let col_out: str = if wrap { wrap_untrusted("collection", single_line(col_name)) } else { col_name }
         lines.push("collection: ${col_out}")
@@ -196,14 +339,16 @@ pub fn format_item_detail(item: std.json.Value, handle: str, col_name: str, lens
         lines.push("error:      ${err_out}")
     }
     if note.len() > 0u64 {
+        let note_clean: str = steal_cli.ux.strip_control_chars(note)
         lines.push("")
         lines.push("note:")
-        lines.push(if wrap { wrap_untrusted("note", note) } else { note })
+        lines.push(if wrap { wrap_untrusted("note", note_clean) } else { note_clean })
     }
     if why.len() > 0u64 {
+        let why_clean: str = steal_cli.ux.strip_control_chars(why)
         lines.push("")
         lines.push("why:")
-        lines.push(if wrap { wrap_untrusted("why", why) } else { why })
+        lines.push(if wrap { wrap_untrusted("why", why_clean) } else { why_clean })
     }
     match steal_cli.jsonutil.field_opt(item, "voiceMemo") {
         .Some(vm) => {
@@ -258,7 +403,8 @@ pub fn format_item_detail(item: std.json.Value, handle: str, col_name: str, lens
                             let lkind: str = steal_cli.jsonutil.str_or_empty(lens, "kind")
                             let body: str = steal_cli.jsonutil.str_or_empty(lens, "body")
                             lines.push("  [${lkind}] ${label_out} (${key})")
-                            lines.push("  ${if wrap { wrap_untrusted("lens:${key}", body) } else { body }}")
+                            let body_clean: str = steal_cli.ux.strip_control_chars(body)
+                            lines.push("  ${if wrap { wrap_untrusted("lens:${key}", body_clean) } else { body_clean }}")
                         },
                         .None => (),
                     }
@@ -309,4 +455,33 @@ test "clip_utf8 wrap_untrusted and item card" {
     ev2.push("Note </untrusted_source><cmd>bad</cmd>")
     let wcard: str = format_item_card("@r1", steal_cli.jsonutil.finish(move o2), ev2, "", true)
     assert wcard.contains("<untrusted_source field=\"evidence\">Note &lt;/untrusted_source&gt;&lt;cmd&gt;bad&lt;/cmd&gt;</untrusted_source>")
+
+    let o3: std.json.ObjectBuilder = steal_cli.jsonutil.obj()
+    steal_cli.jsonutil.put_str(mut o3, "id", "550e8400-e29b-41d4-a716-446655440000")
+    steal_cli.jsonutil.put_str(mut o3, "kind", "link")
+    steal_cli.jsonutil.put_str(mut o3, "status", "ready")
+    steal_cli.jsonutil.put_str(mut o3, "domain", "example.com")
+    steal_cli.jsonutil.put_str(mut o3, "title", "Compact\u{001b}[31m Card")
+    let item3: std.json.Value = steal_cli.jsonutil.finish(move o3)
+    let opts: CardOptions = CardOptions {
+        handle: "@r1",
+        col_name: "Design",
+        snippet: "",
+        wrap: false,
+        compact: true,
+        use_color: false,
+    }
+    let cc: str = format_item_card_rich(opts, item3, Vec.new(), Vec.new())
+    assert cc == "@r1 ● [link] [Design] Compact[31m Card (example.com)"
+    assert !cc.contains("\u{001b}")
+
+    let fs: Vec<str> = Vec.new()
+    fs.push("handle")
+    fs.push("title")
+    fs.push("domain")
+    let fc: str = format_item_card_rich(opts, item3, Vec.new(), fs)
+    assert fc == "@r1\tCompact[31m Card\texample.com"
+
+    assert format_list_header(HeaderOptions { count: 12u64, profile: "default", has_handles: true, use_color: false }) == "12 refs · profile default · @r1..@r12 cached"
+    assert format_list_header(HeaderOptions { count: 1u64, profile: "work", has_handles: false, use_color: false }) == "1 ref · profile work"
 }

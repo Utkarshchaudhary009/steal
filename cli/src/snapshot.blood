@@ -1,0 +1,505 @@
+namespace steal_cli.snapshot
+
+pub struct SnapshotItem {
+    pub id: str,
+    pub kind: str,
+    pub status: str,
+    pub title: str,
+    pub url: str,
+    pub domain: str,
+    pub collection_id: str,
+    pub collection_name: str,
+    pub note: str,
+    pub why: str,
+}
+
+pub struct SnapshotData {
+    pub api_url: str,
+    pub profile: str,
+    pub collections_count: u64,
+    pub items: Vec<SnapshotItem>,
+}
+
+pub struct FieldChange {
+    pub field: str,
+    pub before: str,
+    pub after: str,
+}
+
+pub struct ChangedEntry {
+    pub handle: str,
+    pub id: str,
+    pub title: str,
+    pub changes: Vec<FieldChange>,
+}
+
+pub struct DiffResult {
+    pub has_changes: bool,
+    pub baseline_count: u64,
+    pub current_count: u64,
+    pub unchanged_count: u64,
+    pub added: Vec<SnapshotItem>,
+    pub removed: Vec<SnapshotItem>,
+    pub changed: Vec<ChangedEntry>,
+}
+
+priv fn lookup_col_name(cols: std.json.Value, col_id: str) -> str {
+    if !cols.is_array() || col_id.len() == 0u64 { return "" }
+    let i: u64 = 0u64
+    while i < cols.len() {
+        match steal_cli.jsonutil.at_opt(cols, i) {
+            .Some(c) => {
+                if steal_cli.jsonutil.str_or_empty(c, "id") == col_id {
+                    return steal_cli.jsonutil.str_or_empty(c, "name")
+                }
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+    ""
+}
+
+pub fn item_from_json(item: std.json.Value, cols: std.json.Value) -> SnapshotItem {
+    let cid: str = steal_cli.jsonutil.str_or_empty(item, "collectionId")
+    let cname: str = steal_cli.jsonutil.str_or_empty(item, "collectionName")
+    if cname.len() == 0u64 && cid.len() > 0u64 {
+        cname = lookup_col_name(cols, cid)
+    }
+    SnapshotItem {
+        id: steal_cli.jsonutil.str_or_empty(item, "id"),
+        kind: steal_cli.jsonutil.str_or_empty(item, "kind"),
+        status: steal_cli.jsonutil.str_or_empty(item, "status"),
+        title: steal_cli.jsonutil.str_or_empty(item, "title"),
+        url: steal_cli.jsonutil.str_or_empty(item, "url"),
+        domain: steal_cli.jsonutil.str_or_empty(item, "domain"),
+        collection_id: cid,
+        collection_name: cname,
+        note: steal_cli.jsonutil.str_or_empty(item, "note"),
+        why: steal_cli.jsonutil.str_or_empty(item, "why"),
+    }
+}
+
+pub fn build_snapshot(api_url: str, profile: str, items_val: std.json.Value, cols_val: std.json.Value) -> SnapshotData {
+    let out: Vec<SnapshotItem> = Vec.new()
+    if items_val.is_array() {
+        let i: u64 = 0u64
+        while i < items_val.len() {
+            match steal_cli.jsonutil.at_opt(items_val, i) {
+                .Some(it) => out.push(item_from_json(it, cols_val)),
+                .None => (),
+            }
+            i += 1u64
+        }
+    }
+    let cols_count: u64 = if cols_val.is_array() { cols_val.len() } else { 0u64 }
+    SnapshotData {
+        api_url: api_url.clone(),
+        profile: profile.clone(),
+        collections_count: cols_count,
+        items: out,
+    }
+}
+
+pub fn snapshot_item_to_json(it: SnapshotItem) -> std.json.Value {
+    let o: std.json.ObjectBuilder = steal_cli.jsonutil.obj()
+    steal_cli.jsonutil.put_str(mut o, "id", it.id)
+    steal_cli.jsonutil.put_str(mut o, "kind", it.kind)
+    steal_cli.jsonutil.put_str(mut o, "status", it.status)
+    steal_cli.jsonutil.put_str(mut o, "title", it.title)
+    steal_cli.jsonutil.put_str(mut o, "url", it.url)
+    steal_cli.jsonutil.put_str(mut o, "domain", it.domain)
+    steal_cli.jsonutil.put_str(mut o, "collectionId", it.collection_id)
+    steal_cli.jsonutil.put_str(mut o, "collectionName", it.collection_name)
+    steal_cli.jsonutil.put_str(mut o, "note", it.note)
+    steal_cli.jsonutil.put_str(mut o, "why", it.why)
+    steal_cli.jsonutil.finish(move o)
+}
+
+pub fn encode_snapshot(snap: SnapshotData) -> str {
+    let arr: buf<std.json.Value> = steal_cli.jsonutil.arr()
+    for i in 0..snap.items.len() {
+        steal_cli.jsonutil.push_value(mut arr, snapshot_item_to_json(snap.items[i]))
+    }
+    let o: std.json.ObjectBuilder = steal_cli.jsonutil.obj()
+    steal_cli.jsonutil.put_str(mut o, "api_url", snap.api_url)
+    steal_cli.jsonutil.put_str(mut o, "profile", snap.profile)
+    steal_cli.jsonutil.put_u64(mut o, "collections_count", snap.collections_count)
+    steal_cli.jsonutil.put_value(mut o, "items", steal_cli.jsonutil.list(move arr))
+    "${steal_cli.jsonutil.encode(steal_cli.jsonutil.finish(move o))}\n"
+}
+
+pub fn parse_snapshot_for_origin(raw: str, active_api_url: str) -> Option<SnapshotData> {
+    if active_api_url.trim().len() == 0u64 { return .None }
+    let v: std.json.Value = match steal_cli.jsonutil.parse(raw) {
+        .Some(parsed) => parsed,
+        .None => return .None,
+    }
+    // Scope cached baseline strictly to the active API origin.
+    if !steal_cli.config.urls_same_origin_base(steal_cli.jsonutil.str_or_empty(v, "api_url"), active_api_url) {
+        return .None
+    }
+    let empty_cols: buf<std.json.Value> = steal_cli.jsonutil.arr()
+    let empty_cols_val: std.json.Value = steal_cli.jsonutil.list(move empty_cols)
+    let items: Vec<SnapshotItem> = Vec.new()
+    match steal_cli.jsonutil.field_opt(v, "items") {
+        .Some(arr) => {
+            if arr.is_array() {
+                let i: u64 = 0u64
+                while i < arr.len() {
+                    match steal_cli.jsonutil.at_opt(arr, i) {
+                        .Some(it) => items.push(item_from_json(it, empty_cols_val)),
+                        .None => (),
+                    }
+                    i += 1u64
+                }
+            }
+        },
+        .None => (),
+    }
+    let ccount: u64 = match steal_cli.jsonutil.i64_field(v, "collections_count") {
+        .Some(n) => if n >= 0i64 { n.to_u64() } else { 0u64 },
+        .None => 0u64,
+    }
+    .Some(SnapshotData {
+        api_url: steal_cli.jsonutil.str_or_empty(v, "api_url"),
+        profile: steal_cli.jsonutil.str_or_empty(v, "profile"),
+        collections_count: ccount,
+        items: items,
+    })
+}
+
+pub fn save_snapshot(cfg: steal_cli.config.ResolvedConfig, snap: SnapshotData) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    steal_cli.config.write_private_file(cfg.config_dir, cfg.snapshot_path, encode_snapshot(snap))
+}
+
+pub fn load_snapshot(cfg: steal_cli.config.ResolvedConfig) -> Option<SnapshotData> needs { std.sys.Fs } {
+    match steal_cli.config.read_text_opt(cfg.snapshot_path) {
+        .Some(raw) => parse_snapshot_for_origin(raw, cfg.api_url),
+        .None => .None,
+    }
+}
+
+priv fn find_item_idx(items: Vec<SnapshotItem>, id: str) -> Option<u64> {
+    for i in 0..items.len() {
+        if items[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn display_col(it: SnapshotItem) -> str {
+    if it.collection_name.len() > 0u64 { return it.collection_name.clone() }
+    it.collection_id.clone()
+}
+
+priv fn push_change_if_diff(mut changes: Vec<FieldChange>, field: str, before: str, after: str) {
+    if before != after {
+        changes.push(FieldChange { field: field.clone(), before: before.clone(), after: after.clone() })
+    }
+}
+
+pub fn diff_snapshots(baseline: SnapshotData, current: SnapshotData) -> DiffResult {
+    let added: Vec<SnapshotItem> = Vec.new()
+    let removed: Vec<SnapshotItem> = Vec.new()
+    let changed: Vec<ChangedEntry> = Vec.new()
+    let unchanged: u64 = 0u64
+
+    for i in 0..current.items.len() {
+        let cur: SnapshotItem = current.items[i]
+        match find_item_idx(baseline.items, cur.id) {
+            .None => added.push(cur.clone()),
+            .Some(bidx) => {
+                let prev: SnapshotItem = baseline.items[bidx]
+                let changes: Vec<FieldChange> = Vec.new()
+                push_change_if_diff(mut changes, "status", prev.status, cur.status)
+                push_change_if_diff(mut changes, "title", prev.title, cur.title)
+                push_change_if_diff(mut changes, "collection", display_col(prev), display_col(cur))
+                push_change_if_diff(mut changes, "note", prev.note, cur.note)
+                push_change_if_diff(mut changes, "why", prev.why, cur.why)
+                push_change_if_diff(mut changes, "url", prev.url, cur.url)
+                push_change_if_diff(mut changes, "domain", prev.domain, cur.domain)
+                if changes.len() > 0u64 {
+                    let t: str = if cur.title.len() > 0u64 { cur.title.clone() } else { cur.url.clone() }
+                    changed.push(ChangedEntry {
+                        handle: steal_cli.config.format_handle(i),
+                        id: cur.id.clone(),
+                        title: t,
+                        changes: changes,
+                    })
+                } else {
+                    unchanged += 1u64
+                }
+            },
+        }
+    }
+
+    for i in 0..baseline.items.len() {
+        let prev: SnapshotItem = baseline.items[i]
+        match find_item_idx(current.items, prev.id) {
+            .None => removed.push(prev.clone()),
+            .Some(_) => (),
+        }
+    }
+
+    let has_changes: bool = added.len() > 0u64 || removed.len() > 0u64 || changed.len() > 0u64
+    DiffResult {
+        has_changes: has_changes,
+        baseline_count: baseline.items.len(),
+        current_count: current.items.len(),
+        unchanged_count: unchanged,
+        added: added,
+        removed: removed,
+        changed: changed,
+    }
+}
+
+pub fn diff_to_json(diff: DiffResult) -> std.json.Value {
+    let added_j: buf<std.json.Value> = steal_cli.jsonutil.arr()
+    for i in 0..diff.added.len() {
+        steal_cli.jsonutil.push_value(mut added_j, snapshot_item_to_json(diff.added[i]))
+    }
+    let rem_j: buf<std.json.Value> = steal_cli.jsonutil.arr()
+    for i in 0..diff.removed.len() {
+        steal_cli.jsonutil.push_value(mut rem_j, snapshot_item_to_json(diff.removed[i]))
+    }
+    let chg_j: buf<std.json.Value> = steal_cli.jsonutil.arr()
+    for i in 0..diff.changed.len() {
+        let ce: ChangedEntry = diff.changed[i]
+        let fc_j: buf<std.json.Value> = steal_cli.jsonutil.arr()
+        for j in 0..ce.changes.len() {
+            let fc: FieldChange = ce.changes[j]
+            let fco: std.json.ObjectBuilder = steal_cli.jsonutil.obj()
+            steal_cli.jsonutil.put_str(mut fco, "field", fc.field)
+            steal_cli.jsonutil.put_str(mut fco, "before", fc.before)
+            steal_cli.jsonutil.put_str(mut fco, "after", fc.after)
+            steal_cli.jsonutil.push_value(mut fc_j, steal_cli.jsonutil.finish(move fco))
+        }
+        let eo: std.json.ObjectBuilder = steal_cli.jsonutil.obj()
+        steal_cli.jsonutil.put_str(mut eo, "handle", ce.handle)
+        steal_cli.jsonutil.put_str(mut eo, "id", ce.id)
+        steal_cli.jsonutil.put_str(mut eo, "title", ce.title)
+        steal_cli.jsonutil.put_value(mut eo, "changes", steal_cli.jsonutil.list(move fc_j))
+        steal_cli.jsonutil.push_value(mut chg_j, steal_cli.jsonutil.finish(move eo))
+    }
+    let o: std.json.ObjectBuilder = steal_cli.jsonutil.obj()
+    steal_cli.jsonutil.put_bool(mut o, "hasChanges", diff.has_changes)
+    steal_cli.jsonutil.put_u64(mut o, "baselineCount", diff.baseline_count)
+    steal_cli.jsonutil.put_u64(mut o, "currentCount", diff.current_count)
+    steal_cli.jsonutil.put_value(mut o, "added", steal_cli.jsonutil.list(move added_j))
+    steal_cli.jsonutil.put_value(mut o, "removed", steal_cli.jsonutil.list(move rem_j))
+    steal_cli.jsonutil.put_value(mut o, "changed", steal_cli.jsonutil.list(move chg_j))
+    steal_cli.jsonutil.put_u64(mut o, "unchangedCount", diff.unchanged_count)
+    steal_cli.jsonutil.finish(move o)
+}
+
+priv fn fmt_untrusted_inline(field: str, raw: str, wrap: bool) -> str {
+    let clean: str = steal_cli.format.clip_utf8(steal_cli.format.single_line(steal_cli.ux.strip_control_chars(raw)), 96u64)
+    if wrap { steal_cli.format.wrap_untrusted(field, clean) } else { clean }
+}
+
+priv fn fmt_diff_item_summary(it: SnapshotItem, wrap: bool) -> str {
+    let raw_title: str = if it.title.len() > 0u64 { it.title } else if it.note.len() > 0u64 { it.note } else if it.url.len() > 0u64 { it.url } else { "(untitled)" }
+    let t_out: str = fmt_untrusted_inline("title", raw_title, wrap)
+    let dom: str = if it.domain.len() > 0u64 { " (${fmt_untrusted_inline("domain", it.domain, wrap)})" } else { "" }
+    "[${steal_cli.ux.strip_control_chars(it.kind)}] ${t_out}${dom}  ${steal_cli.ux.status_glyph(it.status)} ${steal_cli.ux.strip_control_chars(it.status)}  ${steal_cli.config.short_id(it.id)}"
+}
+
+@derive(Copy)
+pub struct DiffFormatOptions {
+    pub wrap: bool,
+    pub use_color: bool,
+    pub quiet: bool,
+}
+
+pub fn format_diff_human(diff: DiffResult, opts: DiffFormatOptions) -> str {
+    if opts.quiet {
+        let qlines: Vec<str> = Vec.new()
+        for i in 0..diff.added.len() { qlines.push("+ ${diff.added[i].id}") }
+        for i in 0..diff.removed.len() { qlines.push("- ${diff.removed[i].id}") }
+        for i in 0..diff.changed.len() { qlines.push("~ ${diff.changed[i].id}") }
+        return std.text.join(qlines, "\n")
+    }
+    let lines: Vec<str> = Vec.new()
+    if !diff.has_changes {
+        return "No changes (${std.text.show(diff.current_count)} refs unchanged)"
+    }
+    lines.push("+${std.text.show(diff.added.len())} added · -${std.text.show(diff.removed.len())} removed · ~${std.text.show(diff.changed.len())} changed · ${std.text.show(diff.unchanged_count)} unchanged")
+    for i in 0..diff.added.len() {
+        let line: str = "+ ${fmt_diff_item_summary(diff.added[i], opts.wrap)}"
+        lines.push(steal_cli.ux.color_add(line, opts.use_color))
+    }
+    for i in 0..diff.removed.len() {
+        let line: str = "- ${fmt_diff_item_summary(diff.removed[i], opts.wrap)}"
+        lines.push(steal_cli.ux.color_rem(line, opts.use_color))
+    }
+    for i in 0..diff.changed.len() {
+        let ce: ChangedEntry = diff.changed[i]
+        let t_out: str = fmt_untrusted_inline("title", ce.title, opts.wrap)
+        let head: str = "~ ${ce.handle}  ${t_out}  ${steal_cli.config.short_id(ce.id)}"
+        lines.push(steal_cli.ux.color_chg(head, opts.use_color))
+        for j in 0..ce.changes.len() {
+            let fc: FieldChange = ce.changes[j]
+            let is_untrusted: bool = fc.field != "status"
+            let b_out: str = if is_untrusted { fmt_untrusted_inline("${fc.field}_before", fc.before, opts.wrap) } else { steal_cli.ux.strip_control_chars(fc.before) }
+            let a_out: str = if is_untrusted { fmt_untrusted_inline("${fc.field}_after", fc.after, opts.wrap) } else { steal_cli.ux.strip_control_chars(fc.after) }
+            lines.push("    ${fc.field}: ${b_out} -> ${a_out}")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn count_in_collection(items: Vec<SnapshotItem>, col_id: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..items.len() {
+        if items[i].collection_id == col_id { n += 1u64 }
+    }
+    n
+}
+
+pub fn format_collections_summary(cols: std.json.Value, items: Vec<SnapshotItem>, wrap: bool) -> str {
+    if !cols.is_array() || cols.len() == 0u64 { return "" }
+    let parts: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < cols.len() {
+        match steal_cli.jsonutil.at_opt(cols, i) {
+            .Some(c) => {
+                let cid: str = steal_cli.jsonutil.str_or_empty(c, "id")
+                let cname: str = steal_cli.ux.strip_control_chars(steal_cli.format.single_line(steal_cli.jsonutil.str_or_empty(c, "name")))
+                let name_out: str = if wrap { steal_cli.format.wrap_untrusted("collection", cname) } else { cname }
+                let cnt: u64 = count_in_collection(items, cid)
+                parts.push("${name_out} (${std.text.show(cnt)})")
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+    if parts.len() == 0u64 { "" } else { "collections: ${std.text.join(parts, ", ")}" }
+}
+
+test "snapshot encode parse origin scoping and diff" {
+    let base_items: Vec<SnapshotItem> = Vec.new()
+    base_items.push(SnapshotItem {
+        id: "11111111-1111-1111-1111-111111111111",
+        kind: "link",
+        status: "queued",
+        title: "Old title",
+        url: "https://example.com/1",
+        domain: "example.com",
+        collection_id: "col-a",
+        collection_name: "Design",
+        note: "v1",
+        why: "nice",
+    })
+    base_items.push(SnapshotItem {
+        id: "22222222-2222-2222-2222-222222222222",
+        kind: "note",
+        status: "ready",
+        title: "Removed note",
+        url: "",
+        domain: "",
+        collection_id: "",
+        collection_name: "",
+        note: "bye",
+        why: "",
+    })
+    base_items.push(SnapshotItem {
+        id: "33333333-3333-3333-3333-333333333333",
+        kind: "note",
+        status: "ready",
+        title: "Same",
+        url: "",
+        domain: "",
+        collection_id: "",
+        collection_name: "",
+        note: "same",
+        why: "",
+    })
+    let base: SnapshotData = SnapshotData {
+        api_url: "https://Example.COM/",
+        profile: "default",
+        collections_count: 1u64,
+        items: base_items,
+    }
+    let encoded: str = encode_snapshot(base)
+    assert parse_snapshot_for_origin(encoded, "https://other.example.com").is_none()
+    let parsed: SnapshotData = match parse_snapshot_for_origin(encoded, "https://example.com") {
+        .Some(s) => s,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert parsed.items.len() == 3u64
+    assert parsed.collections_count == 1u64
+
+    let cur_items: Vec<SnapshotItem> = Vec.new()
+    cur_items.push(SnapshotItem {
+        id: "11111111-1111-1111-1111-111111111111",
+        kind: "link",
+        status: "ready",
+        title: "New </untrusted_source>",
+        url: "https://example.com/1",
+        domain: "example.com",
+        collection_id: "col-b",
+        collection_name: "Craft",
+        note: "v1\u{001b}[31m",
+        why: "nice",
+    })
+    cur_items.push(SnapshotItem {
+        id: "33333333-3333-3333-3333-333333333333",
+        kind: "note",
+        status: "ready",
+        title: "Same",
+        url: "",
+        domain: "",
+        collection_id: "",
+        collection_name: "",
+        note: "same",
+        why: "",
+    })
+    cur_items.push(SnapshotItem {
+        id: "44444444-4444-4444-4444-444444444444",
+        kind: "link",
+        status: "ready",
+        title: "Added item",
+        url: "https://example.com/4",
+        domain: "example.com",
+        collection_id: "col-a",
+        collection_name: "Design",
+        note: "",
+        why: "",
+    })
+    let cur: SnapshotData = SnapshotData {
+        api_url: "https://example.com",
+        profile: "default",
+        collections_count: 2u64,
+        items: cur_items,
+    }
+    let d: DiffResult = diff_snapshots(parsed, cur)
+    assert d.has_changes
+    assert d.baseline_count == 3u64
+    assert d.current_count == 3u64
+    assert d.unchanged_count == 1u64
+    assert d.added.len() == 1u64
+    assert d.removed.len() == 1u64
+    assert d.changed.len() == 1u64
+    assert d.changed[0u64].handle == "@r1"
+    assert d.changed[0u64].changes.len() == 4u64
+
+    let dj: str = steal_cli.jsonutil.encode(diff_to_json(d))
+    assert dj.contains("\"hasChanges\":true")
+    assert dj.contains("\"baselineCount\":3")
+    assert dj.contains("\"currentCount\":3")
+    assert dj.contains("\"unchangedCount\":1")
+
+    let human_wrap: str = format_diff_human(d, DiffFormatOptions { wrap: true, use_color: false, quiet: false })
+    assert human_wrap.contains("&lt;/untrusted_source&gt;")
+    assert !human_wrap.contains("\u{001b}")
+    assert human_wrap.contains("title_after")
+    assert human_wrap.contains("collection_before")
+
+    let quiet: str = format_diff_human(d, DiffFormatOptions { wrap: false, use_color: false, quiet: true })
+    assert quiet.contains("+ 44444444-4444-4444-4444-444444444444")
+    assert quiet.contains("- 22222222-2222-2222-2222-222222222222")
+    assert quiet.contains("~ 11111111-1111-1111-1111-111111111111")
+}

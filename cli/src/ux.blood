@@ -1,0 +1,702 @@
+namespace steal_cli.ux
+
+@derive(Copy, std.Eq)
+pub enum ColorMode {
+    Auto,
+    Always,
+    Never,
+}
+
+pub enum WaitOutcome {
+    Reached { status: str, polls: u64, elapsed_sec: u64 },
+    Failed { status: str, last_error: str, polls: u64, elapsed_sec: u64 },
+    TimedOut { status: str, polls: u64, elapsed_sec: u64 },
+}
+
+pub const DEFAULT_WAIT_TIMEOUT_SEC: u64 = 60u64
+pub const DEFAULT_WAIT_INTERVAL_SEC: u64 = 2u64
+pub const MAX_WAIT_TIMEOUT_SEC: u64 = 300u64
+pub const MIN_WAIT_INTERVAL_SEC: u64 = 1u64
+pub const MAX_WAIT_INTERVAL_SEC: u64 = 10u64
+
+pub fn parse_color_mode(raw: str) -> Result<ColorMode, str> {
+    let key: str = steal_cli.commands.to_lower_ascii(raw.trim().clone())
+    if key.len() == 0u64 || key == "auto" { return .Ok(.Auto) }
+    if key == "always" { return .Ok(.Always) }
+    if key == "never" { return .Ok(.Never) }
+    .Err("--color must be one of: auto, always, never")
+}
+
+@derive(Copy)
+pub struct ColorContext {
+    pub mode: ColorMode,
+    pub is_tty: bool,
+    pub no_color_set: bool,
+    pub is_json: bool,
+    pub is_quiet: bool,
+}
+
+pub fn should_color(ctx: ColorContext) -> bool {
+    if ctx.is_json || ctx.is_quiet || ctx.no_color_set { return false }
+    match ctx.mode {
+        .Always => true,
+        .Never => false,
+        .Auto => ctx.is_tty,
+    }
+}
+
+// Strips ASCII control characters (including ESC 0x1b and DEL 0x7f) from untrusted
+// text so saved content cannot inject ANSI escape sequences into terminal output.
+pub fn strip_control_chars(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 9u8 || b == 10u8 || b == 13u8 || (b >= 32u8 && b != 127u8) {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn ansi_wrap(code: str, text: str, use_color: bool) -> str {
+    if !use_color || text.len() == 0u64 { return text.clone() }
+    "\u{001b}[${code}m${text}\u{001b}[0m"
+}
+
+pub fn color_dim(text: str, use_color: bool) -> str {
+    ansi_wrap("2", text, use_color)
+}
+
+pub fn color_add(text: str, use_color: bool) -> str {
+    ansi_wrap("32", text, use_color)
+}
+
+pub fn color_rem(text: str, use_color: bool) -> str {
+    ansi_wrap("31", text, use_color)
+}
+
+pub fn color_chg(text: str, use_color: bool) -> str {
+    ansi_wrap("33", text, use_color)
+}
+
+pub fn status_glyph(status: str) -> str {
+    let s: str = steal_cli.commands.to_lower_ascii(status.trim().clone())
+    if s == "ready" || s == "completed" { return "●" }
+    if s == "processing" || s == "preview_ready" || s == "partial" { return "◐" }
+    if s == "failed" { return "✕" }
+    if s == "queued" || s == "pending" { return "○" }
+    "·"
+}
+
+pub fn status_badge(status: str, use_color: bool) -> str {
+    let clean: str = strip_control_chars(status.trim().clone())
+    let s: str = steal_cli.commands.to_lower_ascii(clean)
+    let glyph: str = status_glyph(s)
+    let text: str = if clean.len() > 0u64 { "${glyph} ${clean}" } else { glyph }
+    if !use_color { return text }
+    if s == "ready" || s == "completed" { return ansi_wrap("32", text, true) }
+    if s == "processing" || s == "preview_ready" || s == "partial" { return ansi_wrap("33", text, true) }
+    if s == "failed" { return ansi_wrap("31", text, true) }
+    ansi_wrap("2", text, true)
+}
+
+// --- Levenshtein distance & "Did you mean?" suggestions ---
+
+pub fn levenshtein(a_in: str, b_in: str) -> u64 {
+    let a: str = steal_cli.commands.to_lower_ascii(a_in)
+    let b: str = steal_cli.commands.to_lower_ascii(b_in)
+    let m: u64 = a.len()
+    let n: u64 = b.len()
+    if m == 0u64 { return n }
+    if n == 0u64 { return m }
+    // Bound worst-case work for hostile huge inputs.
+    if m > 64u64 || n > 64u64 { return 99u64 }
+
+    let prev: Vec<u64> = Vec.new()
+    let curr: Vec<u64> = Vec.new()
+    for j in 0..(n + 1u64) {
+        prev.push(j)
+        curr.push(0u64)
+    }
+    for i in 0..m {
+        curr[0u64] = i + 1u64
+        let ab: u8 = a.byte(i)
+        for j in 0..n {
+            let cost: u64 = if ab == b.byte(j) { 0u64 } else { 1u64 }
+            let del_c: u64 = prev[j + 1u64] + 1u64
+            let ins_c: u64 = curr[j] + 1u64
+            let sub_c: u64 = prev[j] + cost
+            let best: u64 = del_c
+            if ins_c < best { best = ins_c }
+            if sub_c < best { best = sub_c }
+            curr[j + 1u64] = best
+        }
+        for j in 0..(n + 1u64) {
+            prev[j] = curr[j]
+        }
+    }
+    prev[n]
+}
+
+pub fn suggest_closest(input: str, candidates: Vec<str>, max_dist: u64) -> Option<str> {
+    let key: str = steal_cli.commands.to_lower_ascii(input.trim().clone())
+    if key.len() == 0u64 { return .None }
+    let best_name: str = ""
+    let best_dist: u64 = max_dist + 1u64
+    for i in 0..candidates.len() {
+        let cand: str = candidates[i]
+        let d: u64 = levenshtein(key, cand)
+        if d > 0u64 && d < best_dist {
+            best_dist = d
+            best_name = cand.clone()
+        }
+    }
+    if best_name.len() > 0u64 {
+        .Some(best_name)
+    } else {
+        .None
+    }
+}
+
+priv fn known_commands() -> Vec<str> {
+    let c: Vec<str> = Vec.new()
+    c.push("snapshot")
+    c.push("diff")
+    c.push("list")
+    c.push("ls")
+    c.push("search")
+    c.push("find")
+    c.push("show")
+    c.push("get")
+    c.push("add")
+    c.push("save")
+    c.push("edit")
+    c.push("update")
+    c.push("rm")
+    c.push("delete")
+    c.push("wait")
+    c.push("handles")
+    c.push("refs")
+    c.push("collections")
+    c.push("col")
+    c.push("auth")
+    c.push("doctor")
+    c.push("batch")
+    c.push("skills")
+    c.push("completions")
+    c.push("version")
+    c.push("help")
+    c
+}
+
+priv fn known_flags() -> Vec<str> {
+    let f: Vec<str> = Vec.new()
+    f.push("--json")
+    f.push("--wrap-untrusted")
+    f.push("--raw")
+    f.push("--full")
+    f.push("--help")
+    f.push("--version")
+    f.push("--yes")
+    f.push("--bail")
+    f.push("--no-verify")
+    f.push("--no-save")
+    f.push("--dry-run")
+    f.push("--compact")
+    f.push("--quiet")
+    f.push("--wait")
+    f.push("--fields")
+    f.push("--api-url")
+    f.push("--profile")
+    f.push("--max-output")
+    f.push("--limit")
+    f.push("--kind")
+    f.push("--collection")
+    f.push("--lens")
+    f.push("--title")
+    f.push("--note")
+    f.push("--why")
+    f.push("--quote")
+    f.push("--url")
+    f.push("--color")
+    f.push("--hex")
+    f.push("--icon")
+    f.push("--status")
+    f.push("--timeout")
+    f.push("--interval")
+    f
+}
+
+pub fn suggest_command(cmd: str) -> Option<str> {
+    let max_d: u64 = if cmd.len() <= 3u64 { 1u64 } else { 2u64 }
+    suggest_closest(cmd, known_commands(), max_d)
+}
+
+pub fn suggest_subcommand(parent: str, sub: str) -> Option<str> {
+    let c: Vec<str> = Vec.new()
+    if parent == "auth" {
+        c.push("status")
+        c.push("login")
+        c.push("logout")
+    } else if parent == "collections" || parent == "col" {
+        c.push("list")
+        c.push("create")
+        c.push("rm")
+    } else if parent == "skills" {
+        c.push("list")
+        c.push("get")
+        c.push("path")
+    } else if parent == "handles" || parent == "refs" {
+        c.push("list")
+        c.push("clear")
+    } else if parent == "diff" {
+        c.push("snapshot")
+    } else if parent == "completions" {
+        c.push("bash")
+        c.push("zsh")
+        c.push("fish")
+    } else {
+        return .None
+    }
+    suggest_closest(sub, c, 2u64)
+}
+
+pub fn suggest_flag(flag: str) -> Option<str> {
+    let name: str = flag.trim().clone()
+    let eq_idx: u64 = 0u64
+    let has_eq: bool = for i in 0..name.len() {
+        if name.byte(i) == 61u8 {
+            eq_idx = i
+            break true
+        }
+    } else {
+        false
+    }
+    let clean: str = if has_eq { name[0..eq_idx].clone() } else { name }
+    suggest_closest(clean, known_flags(), 2u64)
+}
+
+pub fn hint_with_suggestion(suggestion: Option<str>, fallback: str) -> str {
+    match suggestion {
+        .Some(s) => "Did you mean '${s}'? ${fallback}",
+        .None => fallback.clone(),
+    }
+}
+
+// --- Field selection (--fields) ---
+
+pub fn is_valid_display_field(name: str) -> bool {
+    name == "handle"
+        || name == "id"
+        || name == "short_id"
+        || name == "kind"
+        || name == "status"
+        || name == "title"
+        || name == "url"
+        || name == "original-url"
+        || name == "domain"
+        || name == "collection"
+        || name == "note"
+        || name == "why"
+        || name == "created"
+        || name == "evidence"
+        || name == "snippet"
+}
+
+pub fn parse_fields_csv(csv: str) -> Result<Vec<str>, str> {
+    let out: Vec<str> = Vec.new()
+    let start: u64 = 0u64
+    let n: u64 = csv.len()
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || csv.byte(i) == 44u8 {
+            let part: str = steal_cli.commands.to_lower_ascii(csv[start..i].trim().clone())
+            if part.len() == 0u64 {
+                return .Err("--fields contains an empty field name")
+            }
+            if !is_valid_display_field(part) {
+                return .Err("unknown field '${part}' in --fields (valid: handle, id, short_id, kind, status, title, url, original-url, domain, collection, note, why, created, evidence, snippet)")
+            }
+            let exists: bool = for j in 0..out.len() {
+                if out[j] == part {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !exists { out.push(part) }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if out.len() == 0u64 {
+        return .Err("--fields cannot be empty")
+    }
+    .Ok(out)
+}
+
+// --- Surgical extraction (get <field> <target>) ---
+
+pub fn is_get_field_name(name: str) -> bool {
+    let k: str = steal_cli.commands.to_lower_ascii(name.trim().clone())
+    k == "title"
+        || k == "url"
+        || k == "original-url"
+        || k == "note"
+        || k == "why"
+        || k == "quote"
+        || k == "status"
+        || k == "kind"
+        || k == "domain"
+        || k == "id"
+        || k == "collection"
+        || k == "created"
+        || k == "lenses"
+        || k == "lens"
+}
+
+pub fn extract_lens_body(item: std.json.Value, lens_name: str, evidence_only: bool) -> Option<str> {
+    let target: str = steal_cli.commands.to_lower_ascii(lens_name.trim().clone())
+    match steal_cli.jsonutil.field_opt(item, "lenses") {
+        .Some(lv) => {
+            if !lv.is_array() { return .None }
+            let i: u64 = 0u64
+            while i < lv.len() {
+                match steal_cli.jsonutil.at_opt(lv, i) {
+                    .Some(lens) => {
+                        let key: str = steal_cli.commands.to_lower_ascii(steal_cli.jsonutil.str_or_empty(lens, "key"))
+                        if key == target {
+                            if evidence_only && steal_cli.jsonutil.str_or_empty(lens, "kind") != "evidence" {
+                                return .None
+                            }
+                            return .Some(steal_cli.jsonutil.str_or_empty(lens, "body"))
+                        }
+                    },
+                    .None => (),
+                }
+                i += 1u64
+            }
+            .None
+        },
+        .None => .None,
+    }
+}
+
+pub fn list_lens_keys(item: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match steal_cli.jsonutil.field_opt(item, "lenses") {
+        .Some(lv) => {
+            if !lv.is_array() { return out }
+            let i: u64 = 0u64
+            while i < lv.len() {
+                match steal_cli.jsonutil.at_opt(lv, i) {
+                    .Some(lens) => {
+                        let key: str = steal_cli.jsonutil.str_or_empty(lens, "key")
+                        if key.len() > 0u64 { out.push(key) }
+                    },
+                    .None => (),
+                }
+                i += 1u64
+            }
+            out
+        },
+        .None => out,
+    }
+}
+
+pub fn extract_field(item: std.json.Value, field_raw: str, col_name: str, lens_name: str) -> Result<str, str> {
+    let f: str = steal_cli.commands.to_lower_ascii(field_raw.trim().clone())
+    if f == "title" { return .Ok(steal_cli.jsonutil.str_or_empty(item, "title")) }
+    if f == "url" { return .Ok(steal_cli.jsonutil.str_or_empty(item, "url")) }
+    if f == "original-url" {
+        let o: str = steal_cli.jsonutil.str_or_empty(item, "originalUrl")
+        if o.len() > 0u64 { return .Ok(o) }
+        return .Ok(steal_cli.jsonutil.str_or_empty(item, "url"))
+    }
+    if f == "note" { return .Ok(steal_cli.jsonutil.str_or_empty(item, "note")) }
+    if f == "why" { return .Ok(steal_cli.jsonutil.str_or_empty(item, "why")) }
+    if f == "quote" {
+        let sq: str = steal_cli.jsonutil.str_or_empty(item, "sourceQuote")
+        if sq.len() > 0u64 { return .Ok(sq) }
+        let q: str = steal_cli.jsonutil.str_or_empty(item, "quote")
+        if q.len() > 0u64 { return .Ok(q) }
+        match extract_lens_body(item, "receipts", true) {
+            .Some(b) => return .Ok(b),
+            .None => return .Ok(""),
+        }
+    }
+    if f == "status" { return .Ok(steal_cli.jsonutil.str_or_empty(item, "status")) }
+    if f == "kind" { return .Ok(steal_cli.jsonutil.str_or_empty(item, "kind")) }
+    if f == "domain" { return .Ok(steal_cli.jsonutil.str_or_empty(item, "domain")) }
+    if f == "id" { return .Ok(steal_cli.jsonutil.str_or_empty(item, "id")) }
+    if f == "collection" {
+        if col_name.len() > 0u64 { return .Ok(col_name.clone()) }
+        return .Ok(steal_cli.jsonutil.str_or_empty(item, "collectionId"))
+    }
+    if f == "created" {
+        let iso: str = steal_cli.jsonutil.str_or_empty(item, "createdAtIso")
+        if iso.len() > 0u64 { return .Ok(iso) }
+        return .Ok(steal_cli.jsonutil.str_or_empty(item, "createdAt"))
+    }
+    if f == "lenses" {
+        return .Ok(std.text.join(list_lens_keys(item), "\n"))
+    }
+    if f == "lens" {
+        if lens_name.trim().len() == 0u64 {
+            return .Err("missing_lens")
+        }
+        match extract_lens_body(item, lens_name, false) {
+            .Some(b) => return .Ok(b),
+            .None => return .Err("lens_not_found"),
+        }
+    }
+    .Err("unknown_field")
+}
+
+// --- Wait state machine ---
+
+pub fn is_valid_wait_status(s: str) -> bool {
+    let k: str = steal_cli.commands.to_lower_ascii(s.trim().clone())
+    k == "ready"
+        || k == "failed"
+        || k == "queued"
+        || k == "pending"
+        || k == "processing"
+        || k == "preview_ready"
+        || k == "completed"
+        || k == "partial"
+}
+
+pub fn validate_wait_bounds(timeout_sec: u64, interval_sec: u64) -> Result<(), str> {
+    if timeout_sec == 0u64 || timeout_sec > MAX_WAIT_TIMEOUT_SEC {
+        return .Err("--timeout must be between 1 and 300 seconds")
+    }
+    if interval_sec < MIN_WAIT_INTERVAL_SEC || interval_sec > MAX_WAIT_INTERVAL_SEC {
+        return .Err("--interval must be between 1 and 10 seconds")
+    }
+    .Ok(())
+}
+
+pub fn status_matches(status: str, raw_status: str, target: str) -> bool {
+    let t: str = steal_cli.commands.to_lower_ascii(target.trim().clone())
+    let s: str = steal_cli.commands.to_lower_ascii(status.trim().clone())
+    let rs: str = steal_cli.commands.to_lower_ascii(raw_status.trim().clone())
+    s == t || (rs.len() > 0u64 && rs == t)
+}
+
+pub struct WaitPoll {
+    pub status: str,
+    pub raw_status: str,
+    pub last_error: str,
+    pub target_status: str,
+    pub polls: u64,
+    pub elapsed_sec: u64,
+    pub timeout_sec: u64,
+}
+
+pub fn eval_wait_poll(poll: WaitPoll) -> Option<WaitOutcome> {
+    let disp_status: str = if poll.status.len() > 0u64 { poll.status.clone() } else { poll.raw_status.clone() }
+    if status_matches(poll.status, poll.raw_status, poll.target_status) {
+        return .Some(.Reached { status: disp_status, polls: poll.polls, elapsed_sec: poll.elapsed_sec })
+    }
+    let waiting_for_failed: bool = steal_cli.commands.to_lower_ascii(poll.target_status.trim().clone()) == "failed"
+    if !waiting_for_failed && status_matches(poll.status, poll.raw_status, "failed") {
+        return .Some(.Failed { status: disp_status, last_error: poll.last_error.clone(), polls: poll.polls, elapsed_sec: poll.elapsed_sec })
+    }
+    if poll.elapsed_sec >= poll.timeout_sec {
+        return .Some(.TimedOut { status: disp_status, polls: poll.polls, elapsed_sec: poll.elapsed_sec })
+    }
+    .None
+}
+
+pub fn next_wait_sleep_sec(elapsed_sec: u64, timeout_sec: u64, interval_sec: u64) -> u64 {
+    if elapsed_sec >= timeout_sec { return 0u64 }
+    let remaining: u64 = timeout_sec - elapsed_sec
+    if remaining < interval_sec { remaining } else { interval_sec }
+}
+
+// --- Shell completions (zero network, static safe scripts) ---
+
+pub fn completions_script(shell: str) -> Option<str> {
+    let sh: str = steal_cli.commands.to_lower_ascii(shell.trim().clone())
+    if sh == "bash" { return .Some(completions_bash()) }
+    if sh == "zsh" { return .Some(completions_zsh()) }
+    if sh == "fish" { return .Some(completions_fish()) }
+    .None
+}
+
+priv fn completions_bash() -> str {
+    "# bash completion for steal\n_steal_completions() {\n  local cur=\"$${COMP_WORDS[COMP_CWORD]}\"\n  local prev=\"$${COMP_WORDS[COMP_CWORD-1]}\"\n  local cmds=\"snapshot diff list ls search find show get add save edit update rm delete wait handles refs collections col auth doctor batch skills completions version help\"\n  local flags=\"--json --compact -c --quiet -q --fields --color --dry-run --no-save --wait --status --timeout --interval --wrap-untrusted --raw --full --yes -y --bail --no-verify --api-url --profile --max-output --limit --kind --collection --lens --title --note --why --quote --url --hex --icon --help -h --version -V\"\n  if [[ $${COMP_CWORD} -eq 1 ]]; then\n    COMPREPLY=( $$(compgen -W \"$${cmds}\" -- \"$${cur}\") )\n    return 0\n  fi\n  if [[ \"$${cur}\" == -* ]]; then\n    COMPREPLY=( $$(compgen -W \"$${flags}\" -- \"$${cur}\") )\n    return 0\n  fi\n  case \"$${COMP_WORDS[1]}\" in\n    auth) COMPREPLY=( $$(compgen -W \"status login logout\" -- \"$${cur}\") ) ;;\n    collections|col) COMPREPLY=( $$(compgen -W \"list create rm\" -- \"$${cur}\") ) ;;\n    skills)\n      if [[ \"$${prev}\" == \"get\" ]]; then\n        COMPREPLY=( $$(compgen -W \"core workflows schema\" -- \"$${cur}\") )\n      else\n        COMPREPLY=( $$(compgen -W \"list get path\" -- \"$${cur}\") )\n      fi ;;\n    handles|refs) COMPREPLY=( $$(compgen -W \"list clear\" -- \"$${cur}\") ) ;;\n    diff) COMPREPLY=( $$(compgen -W \"snapshot\" -- \"$${cur}\") ) ;;\n    get) COMPREPLY=( $$(compgen -W \"title url original-url note why quote status kind domain id collection created lenses lens\" -- \"$${cur}\") ) ;;\n    completions) COMPREPLY=( $$(compgen -W \"bash zsh fish\" -- \"$${cur}\") ) ;;\n  esac\n}\ncomplete -F _steal_completions steal\n"
+}
+
+priv fn completions_zsh() -> str {
+    "#compdef steal\n_steal() {\n  local -a cmds\n  cmds=(\n    'snapshot:Cache compact library overview and @rN handles'\n    'diff:Compare live library against saved snapshot'\n    'list:List recent references'\n    'search:Evidence-backed search'\n    'show:Show reference details'\n    'get:Show reference or extract one field'\n    'add:Capture a link or note'\n    'edit:Update an existing reference'\n    'rm:Delete a reference (requires --yes)'\n    'wait:Poll until reference reaches status'\n    'handles:Inspect or clear cached @rN handles'\n    'collections:List, create, or remove collections'\n    'auth:Manage profile API key'\n    'doctor:Check connectivity, config, and auth'\n    'batch:Run NDJSON commands from stdin'\n    'skills:Read embedded agent skill docs'\n    'completions:Generate shell completions'\n    'version:Print version'\n    'help:Print help'\n  )\n  if (( CURRENT == 2 )); then\n    _describe 'command' cmds\n    return\n  fi\n  case \"$${words[2]}\" in\n    auth) _values 'subcommand' status login logout ;;\n    collections|col) _values 'subcommand' list create rm ;;\n    skills)\n      if (( CURRENT == 3 )); then _values 'subcommand' list get path\n      elif [[ \"$${words[3]}\" == \"get\" ]]; then _values 'skill' core workflows schema\n      fi ;;\n    handles|refs) _values 'subcommand' list clear ;;\n    diff) _values 'target' snapshot ;;\n    get) _values 'field' title url original-url note why quote status kind domain id collection created lenses lens ;;\n    completions) _values 'shell' bash zsh fish ;;\n  esac\n}\ncompdef _steal steal\n"
+}
+
+priv fn completions_fish() -> str {
+    "# fish completion for steal\nset -l steal_cmds snapshot diff list ls search find show get add save edit update rm delete wait handles refs collections col auth doctor batch skills completions version help\ncomplete -c steal -f -n 'not __fish_seen_subcommand_from $$steal_cmds' -a '$$steal_cmds'\ncomplete -c steal -f -n '__fish_seen_subcommand_from auth' -a 'status login logout'\ncomplete -c steal -f -n '__fish_seen_subcommand_from collections col' -a 'list create rm'\ncomplete -c steal -f -n '__fish_seen_subcommand_from skills; and not __fish_seen_subcommand_from list get path' -a 'list get path'\ncomplete -c steal -f -n '__fish_seen_subcommand_from skills; and __fish_seen_subcommand_from get' -a 'core workflows schema'\ncomplete -c steal -f -n '__fish_seen_subcommand_from handles refs' -a 'list clear'\ncomplete -c steal -f -n '__fish_seen_subcommand_from diff' -a 'snapshot'\ncomplete -c steal -f -n '__fish_seen_subcommand_from get' -a 'title url original-url note why quote status kind domain id collection created lenses lens'\ncomplete -c steal -f -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish'\ncomplete -c steal -l json -d 'Emit JSON envelope'\ncomplete -c steal -s c -l compact -d 'Compact single-line cards'\ncomplete -c steal -s q -l quiet -d 'Bare handles/IDs only'\ncomplete -c steal -l fields -r -d 'CSV display fields'\ncomplete -c steal -l color -r -a 'auto always never' -d 'Color mode'\ncomplete -c steal -l dry-run -d 'Preview without mutating'\ncomplete -c steal -l no-save -d 'Do not update snapshot baseline'\ncomplete -c steal -l wait -d 'Wait for async processing'\ncomplete -c steal -l status -r -d 'Target wait status'\ncomplete -c steal -l timeout -r -d 'Wait timeout (1..300s)'\ncomplete -c steal -l interval -r -d 'Poll interval (1..10s)'\ncomplete -c steal -l wrap-untrusted -d 'XML-wrap untrusted content'\ncomplete -c steal -l raw -d 'Unformatted output'\ncomplete -c steal -s y -l yes -d 'Confirm destructive action'\n"
+}
+
+test "levenshtein and typo suggestions" {
+    assert levenshtein("search", "search") == 0u64
+    assert levenshtein("serach", "search") == 2u64
+    assert levenshtein("snapshpt", "snapshot") == 1u64
+    assert levenshtein("dif", "diff") == 1u64
+    assert suggest_command("serach") == .Some("search")
+    assert suggest_command("snapshpt") == .Some("snapshot")
+    assert suggest_command("handels") == .Some("handles")
+    assert suggest_command("zzzzzzzzzz") == .None
+    assert suggest_subcommand("auth", "logn") == .Some("login")
+    assert suggest_subcommand("collections", "creat") == .Some("create")
+    assert suggest_subcommand("skills", "gte") == .Some("get")
+    assert suggest_subcommand("handles", "clera") == .Some("clear")
+    assert suggest_flag("--compct") == .Some("--compact")
+    assert suggest_flag("--dryrun") == .Some("--dry-run")
+    assert suggest_flag("--limt=5") == .Some("--limit")
+    assert suggest_flag("--completely-bogus-flag") == .None
+}
+
+test "color mode, NO_COLOR, badges, and control char stripping" {
+    assert parse_color_mode("auto") == .Ok(.Auto)
+    assert parse_color_mode("ALWAYS") == .Ok(.Always)
+    assert parse_color_mode("never") == .Ok(.Never)
+    assert parse_color_mode("rainbow").is_err()
+
+    assert should_color(ColorContext { mode: .Auto, is_tty: true, no_color_set: false, is_json: false, is_quiet: false })
+    assert !should_color(ColorContext { mode: .Auto, is_tty: false, no_color_set: false, is_json: false, is_quiet: false })
+    assert !should_color(ColorContext { mode: .Auto, is_tty: true, no_color_set: true, is_json: false, is_quiet: false })
+    assert !should_color(ColorContext { mode: .Always, is_tty: true, no_color_set: true, is_json: false, is_quiet: false })
+    assert !should_color(ColorContext { mode: .Always, is_tty: true, no_color_set: false, is_json: true, is_quiet: false })
+    assert !should_color(ColorContext { mode: .Always, is_tty: true, no_color_set: false, is_json: false, is_quiet: true })
+    assert should_color(ColorContext { mode: .Always, is_tty: false, no_color_set: false, is_json: false, is_quiet: false })
+    assert !should_color(ColorContext { mode: .Never, is_tty: true, no_color_set: false, is_json: false, is_quiet: false })
+
+    assert status_badge("ready", false) == "● ready"
+    assert status_badge("processing", false) == "◐ processing"
+    assert status_badge("failed", false) == "✕ failed"
+    assert status_badge("queued", false) == "○ queued"
+    assert status_badge("ready", true).contains("\u{001b}[32m")
+
+    let dirty: str = "safe\u{001b}[31mPWN\u{0007}ed"
+    let clean: str = strip_control_chars(dirty)
+    assert !clean.contains("\u{001b}")
+    assert !clean.contains("\u{0007}")
+    assert clean == "safe[31mPWNed"
+}
+
+test "fields csv parsing and get field extraction" {
+    match parse_fields_csv("handle,title, domain,handle") {
+        .Ok(fs) => {
+            assert fs.len() == 3u64
+            assert fs[0u64] == "handle"
+            assert fs[1u64] == "title"
+            assert fs[2u64] == "domain"
+        },
+        .Err(_) => assert false,
+    }
+    assert parse_fields_csv("").is_err()
+    assert parse_fields_csv("handle,bogus").is_err()
+    assert parse_fields_csv("handle,,title").is_err()
+
+    assert is_get_field_name("title")
+    assert is_get_field_name("original-url")
+    assert is_get_field_name("lens")
+    assert !is_get_field_name("@r1")
+    assert !is_get_field_name("550e8400")
+
+    let lens_items: buf<std.json.Value> = steal_cli.jsonutil.arr()
+    let rec: std.json.ObjectBuilder = steal_cli.jsonutil.obj()
+    steal_cli.jsonutil.put_str(mut rec, "key", "receipts")
+    steal_cli.jsonutil.put_str(mut rec, "kind", "evidence")
+    steal_cli.jsonutil.put_str(mut rec, "body", "Exact quoted sentence.")
+    steal_cli.jsonutil.push_value(mut lens_items, steal_cli.jsonutil.finish(move rec))
+    let brf: std.json.ObjectBuilder = steal_cli.jsonutil.obj()
+    steal_cli.jsonutil.put_str(mut brf, "key", "brief")
+    steal_cli.jsonutil.put_str(mut brf, "kind", "ai")
+    steal_cli.jsonutil.put_str(mut brf, "body", "Short summary.")
+    steal_cli.jsonutil.push_value(mut lens_items, steal_cli.jsonutil.finish(move brf))
+
+    let o: std.json.ObjectBuilder = steal_cli.jsonutil.obj()
+    steal_cli.jsonutil.put_str(mut o, "id", "550e8400-e29b-41d4-a716-446655440000")
+    steal_cli.jsonutil.put_str(mut o, "title", "Essay")
+    steal_cli.jsonutil.put_str(mut o, "url", "https://example.com/a")
+    steal_cli.jsonutil.put_str(mut o, "originalUrl", "https://example.com/orig")
+    steal_cli.jsonutil.put_str(mut o, "domain", "example.com")
+    steal_cli.jsonutil.put_str(mut o, "kind", "link")
+    steal_cli.jsonutil.put_str(mut o, "status", "ready")
+    steal_cli.jsonutil.put_str(mut o, "note", "My note")
+    steal_cli.jsonutil.put_str(mut o, "why", "Good craft")
+    steal_cli.jsonutil.put_str(mut o, "createdAtIso", "2026-01-01T00:00:00Z")
+    steal_cli.jsonutil.put_value(mut o, "lenses", steal_cli.jsonutil.list(move lens_items))
+    let item: std.json.Value = steal_cli.jsonutil.finish(move o)
+
+    assert extract_field(item, "title", "Design", "") == .Ok("Essay")
+    assert extract_field(item, "original-url", "Design", "") == .Ok("https://example.com/orig")
+    assert extract_field(item, "quote", "Design", "") == .Ok("Exact quoted sentence.")
+    assert extract_field(item, "collection", "Design", "") == .Ok("Design")
+    assert extract_field(item, "created", "Design", "") == .Ok("2026-01-01T00:00:00Z")
+    assert extract_field(item, "lenses", "Design", "") == .Ok("receipts\nbrief")
+    assert extract_field(item, "lens", "Design", "brief") == .Ok("Short summary.")
+    assert extract_field(item, "lens", "Design", "missing") == .Err("lens_not_found")
+    assert extract_field(item, "bogus", "Design", "") == .Err("unknown_field")
+}
+
+test "wait state machine bounds terminal failure and timeout" {
+    assert validate_wait_bounds(1u64, 1u64).is_ok()
+    assert validate_wait_bounds(300u64, 10u64).is_ok()
+    assert validate_wait_bounds(0u64, 2u64).is_err()
+    assert validate_wait_bounds(301u64, 2u64).is_err()
+    assert validate_wait_bounds(60u64, 0u64).is_err()
+    assert validate_wait_bounds(60u64, 11u64).is_err()
+
+    assert next_wait_sleep_sec(0u64, 10u64, 3u64) == 3u64
+    assert next_wait_sleep_sec(8u64, 10u64, 3u64) == 2u64
+    assert next_wait_sleep_sec(10u64, 10u64, 3u64) == 0u64
+
+    match eval_wait_poll(WaitPoll { status: "queued", raw_status: "pending", last_error: "", target_status: "ready", polls: 1u64, elapsed_sec: 2u64, timeout_sec: 10u64 }) {
+        .None => (),
+        .Some(_) => assert false,
+    }
+    match eval_wait_poll(WaitPoll { status: "ready", raw_status: "completed", last_error: "", target_status: "ready", polls: 2u64, elapsed_sec: 4u64, timeout_sec: 10u64 }) {
+        .Some(.Reached { status, polls, .. }) => {
+            assert status == "ready"
+            assert polls == 2u64
+        },
+        _ => assert false,
+    }
+    match eval_wait_poll(WaitPoll { status: "failed", raw_status: "failed", last_error: "fetch error", target_status: "ready", polls: 2u64, elapsed_sec: 4u64, timeout_sec: 10u64 }) {
+        .Some(.Failed { last_error, .. }) => assert last_error == "fetch error",
+        _ => assert false,
+    }
+    match eval_wait_poll(WaitPoll { status: "failed", raw_status: "failed", last_error: "", target_status: "failed", polls: 1u64, elapsed_sec: 0u64, timeout_sec: 10u64 }) {
+        .Some(.Reached { status, .. }) => assert status == "failed",
+        _ => assert false,
+    }
+    match eval_wait_poll(WaitPoll { status: "queued", raw_status: "processing", last_error: "", target_status: "ready", polls: 5u64, elapsed_sec: 10u64, timeout_sec: 10u64 }) {
+        .Some(.TimedOut { status, polls, .. }) => {
+            assert status == "queued"
+            assert polls == 5u64
+        },
+        _ => assert false,
+    }
+}
+
+test "shell completions generate bash zsh fish" {
+    match completions_script("bash") {
+        .Some(s) => {
+            assert s.contains("complete -F _steal_completions steal")
+            assert s.contains("snapshot")
+            assert s.contains("workflows")
+        },
+        .None => assert false,
+    }
+    match completions_script("zsh") {
+        .Some(s) => assert s.contains("#compdef steal"),
+        .None => assert false,
+    }
+    match completions_script("fish") {
+        .Some(s) => assert s.contains("complete -c steal"),
+        .None => assert false,
+    }
+    assert completions_script("powershell").is_none()
+}
