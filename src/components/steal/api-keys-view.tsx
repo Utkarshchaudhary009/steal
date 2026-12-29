@@ -1,7 +1,7 @@
 "use client";
 
 import { APIKeys, useUser } from "@clerk/nextjs";
-import { ArrowLeft, Check, Copy, Sparkles } from "lucide-react";
+import { ArrowLeft, Bot, Check, Copy, Sparkles, Terminal } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
@@ -9,7 +9,7 @@ import { useEffect, useRef, useState } from "react";
 const DEFAULT_ORIGIN = "https://steal.utkarshchaudhary.space";
 
 function buildAgentPrompt(origin: string): string {
-  return `Set up Steal using ${origin}/SKILL.md\nUse the steal CLI if installed, or the HTTP API otherwise, with STEAL_API_KEY. List my references to verify access without modifying anything.`;
+  return `Set up Steal: ${origin}/SKILL.md`;
 }
 
 const CLERK_APPEARANCE = {
@@ -78,52 +78,51 @@ function AgentPromptSetup() {
 
   return (
     <section
-      aria-labelledby="agent-setup-heading"
-      className="overflow-hidden rounded-[24px] border border-[#e6dfd1] bg-[#fbf8f2] shadow-[0_10px_28px_-22px_rgba(24,20,14,0.25)]"
+      aria-label="Agent setup"
+      className="flex flex-col items-start gap-2"
     >
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#ece5d7] px-5 py-3.5">
-        <div className="flex items-center gap-2">
-          <Sparkles className="h-4 w-4 text-[#575045]" aria-hidden="true" />
-          <h2
-            id="agent-setup-heading"
-            className="text-sm font-semibold text-[#181614]"
-          >
-            Agent setup
-          </h2>
-        </div>
+      <div className="flex w-full items-center gap-3 rounded-[24px] border border-[#e6dfd1] bg-[#fbf8f2] py-1.5 pr-1.5 pl-2.5 shadow-[0_8px_24px_-18px_rgba(24,20,14,0.22)] sm:rounded-full">
+        <span
+          aria-hidden="true"
+          className="flex shrink-0 items-center -space-x-1.5"
+        >
+          <span className="flex h-7 w-7 items-center justify-center rounded-full bg-[#d97757] text-[#fbf8f2] ring-2 ring-[#fbf8f2]">
+            <Sparkles className="h-3.5 w-3.5" />
+          </span>
+          <span className="flex h-7 w-7 items-center justify-center rounded-full border border-[#e6dfd1] bg-white text-[#181614] ring-2 ring-[#fbf8f2]">
+            <Bot className="h-3.5 w-3.5" />
+          </span>
+          <span className="flex h-7 w-7 items-center justify-center rounded-full bg-[#181614] text-[#fbf8f2] ring-2 ring-[#fbf8f2]">
+            <Terminal className="h-3.5 w-3.5" />
+          </span>
+        </span>
+
+        <code className="min-w-0 flex-1 break-words font-mono text-[12px] leading-snug text-[#181614] sm:overflow-x-auto sm:whitespace-nowrap sm:text-[13px]">
+          {prompt}
+        </code>
+
         <button
           type="button"
           onClick={handleCopy}
-          className="inline-flex min-h-[44px] items-center gap-1.5 rounded-full bg-[#181614] px-4 text-xs font-medium text-[#fbf8f2] transition-colors hover:bg-[#2c2824] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#181614] focus-visible:ring-offset-2 focus-visible:ring-offset-[#fbf8f2]"
+          aria-label={copied ? "Copied" : "Copy prompt"}
+          className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[#575045] transition-colors hover:bg-[#efe8da] hover:text-[#181614] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#181614] focus-visible:ring-offset-2 focus-visible:ring-offset-[#fbf8f2]"
         >
           {copied ? (
-            <>
-              <Check className="h-3.5 w-3.5" aria-hidden="true" />
-              Copied
-            </>
+            <Check className="h-4 w-4 text-emerald-700" aria-hidden="true" />
           ) : (
-            <>
-              <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-              Copy prompt
-            </>
+            <Copy className="h-4 w-4" aria-hidden="true" />
           )}
         </button>
       </div>
 
-      <div className="bg-white px-5 py-4">
-        {copyError && (
-          <p className="mb-2 text-xs text-red-700" role="alert">
-            Could not copy automatically. Select and copy the prompt below.
-          </p>
-        )}
-        <output className="sr-only" aria-live="polite">
-          {copied ? "Agent prompt copied to clipboard." : ""}
-        </output>
-
-        <p className="whitespace-pre-line break-words font-mono text-[13px] leading-relaxed text-[#181614]">
-          {prompt}
+      {copyError && (
+        <p className="px-3 text-xs text-red-700" role="alert">
+          Could not copy automatically. Select and copy the prompt above.
         </p>
-      </div>
+      )}
+      <output className="sr-only" aria-live="polite">
+        {copied ? "Agent prompt copied to clipboard." : ""}
+      </output>
     </section>
   );
 }
