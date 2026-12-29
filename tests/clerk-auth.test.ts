@@ -1,9 +1,23 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { isClerkConfigured } from "../src/lib/clerk/env.ts";
 import { mapCollectionRow, mapReferenceRow } from "../src/lib/db/mappers.ts";
-import { resolveAuthenticatedSupabase } from "../src/lib/supabase/api-auth-core.ts";
+import {
+  createReference,
+  deleteCollection,
+  deleteReferences,
+  ensureUnsortedCollection,
+  getReferenceById,
+  searchReferences,
+  updateCollection,
+  updateReference,
+} from "../src/lib/db/repository.ts";
+import {
+  hasApiKeyScope,
+  resolveAuthenticatedSupabase,
+} from "../src/lib/supabase/api-auth-core.ts";
 
 function withClerkEnv(vars: { pk?: string; sk?: string }, fn: () => void) {
   const prevPk = process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY;
@@ -56,16 +70,50 @@ describe("Clerk env detection", () => {
   });
 });
 
+describe("hasApiKeyScope fail-closed contract", () => {
+  it("denies empty, missing, or unrelated scopes", () => {
+    assert.equal(hasApiKeyScope(undefined, "references:read"), false);
+    assert.equal(hasApiKeyScope(null, "references:read"), false);
+    assert.equal(hasApiKeyScope([], "references:read"), false);
+    assert.equal(hasApiKeyScope(["", "   "], "references:read"), false);
+    assert.equal(
+      hasApiKeyScope(["references:read"], "references:write"),
+      false,
+    );
+    assert.equal(
+      hasApiKeyScope(["references:read"], "references:delete"),
+      false,
+    );
+    assert.equal(hasApiKeyScope(["other:*"], "references:read"), false);
+  });
+
+  it("allows exact matches, namespace wildcards, and global wildcard", () => {
+    assert.equal(hasApiKeyScope(["references:read"], "references:read"), true);
+    assert.equal(
+      hasApiKeyScope([" references:write "], "references:write"),
+      true,
+    );
+    assert.equal(hasApiKeyScope(["references:*"], "references:read"), true);
+    assert.equal(hasApiKeyScope(["references:*"], "references:write"), true);
+    assert.equal(hasApiKeyScope(["references:*"], "references:delete"), true);
+    assert.equal(hasApiKeyScope(["*"], "references:delete"), true);
+  });
+});
+
 describe("resolveAuthenticatedSupabase boundary", () => {
   it("returns 503 local mode when Supabase or Clerk is unconfigured", async () => {
     const res = await resolveAuthenticatedSupabase({
       isSupabaseConfigured: () => true,
       isClerkConfigured: () => false,
+      requiredScope: "references:read",
       getClerkAuth: async () => ({
+        tokenType: "session_token",
+        isAuthenticated: true,
         userId: "user_123",
         getToken: async () => "jwt",
       }),
-      createClient: () => ({ tag: "client" }),
+      createClient: () => ({ tag: "rls" }),
+      createServiceRoleClient: () => ({ tag: "service" }),
     });
     assert.deepEqual(res, {
       ok: false,
@@ -75,15 +123,47 @@ describe("resolveAuthenticatedSupabase boundary", () => {
     });
   });
 
-  it("returns 401 when userId or token is missing", async () => {
+  it("returns 401 when unauthenticated, revoked, or session token is missing", async () => {
+    const revokedOrInvalid = await resolveAuthenticatedSupabase({
+      isSupabaseConfigured: () => true,
+      isClerkConfigured: () => true,
+      requiredScope: "references:read",
+      getClerkAuth: async () => ({
+        tokenType: null,
+        isAuthenticated: false,
+      }),
+      createClient: () => ({ tag: "rls" }),
+      createServiceRoleClient: () => ({ tag: "service" }),
+    });
+    assert.equal(revokedOrInvalid.ok, false);
+    if (!revokedOrInvalid.ok) assert.equal(revokedOrInvalid.status, 401);
+
+    const noApiKey = await resolveAuthenticatedSupabase({
+      isSupabaseConfigured: () => true,
+      isClerkConfigured: () => true,
+      requiredScope: "references:read",
+      getClerkAuth: async () => ({
+        tokenType: "api_key",
+        isAuthenticated: false,
+      }),
+      createClient: () => ({ tag: "rls" }),
+      createServiceRoleClient: () => ({ tag: "service" }),
+    });
+    assert.equal(noApiKey.ok, false);
+    if (!noApiKey.ok) assert.equal(noApiKey.status, 401);
+
     const noUser = await resolveAuthenticatedSupabase({
       isSupabaseConfigured: () => true,
       isClerkConfigured: () => true,
+      requiredScope: "references:read",
       getClerkAuth: async () => ({
+        tokenType: "session_token",
+        isAuthenticated: true,
         userId: null,
         getToken: async () => "jwt",
       }),
-      createClient: () => ({ tag: "client" }),
+      createClient: () => ({ tag: "rls" }),
+      createServiceRoleClient: () => ({ tag: "service" }),
     });
     assert.equal(noUser.ok, false);
     if (!noUser.ok) assert.equal(noUser.status, 401);
@@ -91,48 +171,750 @@ describe("resolveAuthenticatedSupabase boundary", () => {
     const noToken = await resolveAuthenticatedSupabase({
       isSupabaseConfigured: () => true,
       isClerkConfigured: () => true,
+      requiredScope: "references:read",
       getClerkAuth: async () => ({
+        tokenType: "session_token",
+        isAuthenticated: true,
         userId: "user_123",
         getToken: async () => null,
       }),
-      createClient: () => ({ tag: "client" }),
+      createClient: () => ({ tag: "rls" }),
+      createServiceRoleClient: () => ({ tag: "service" }),
     });
     assert.equal(noToken.ok, false);
     if (!noToken.ok) assert.equal(noToken.status, 401);
   });
 
-  it("returns 503 when Clerk auth throws", async () => {
-    const res = await resolveAuthenticatedSupabase({
+  it("returns 503 when Clerk auth or session getToken throws", async () => {
+    const authThrows = await resolveAuthenticatedSupabase({
       isSupabaseConfigured: () => true,
       isClerkConfigured: () => true,
+      requiredScope: "references:read",
       getClerkAuth: async () => {
         throw new Error("boom");
       },
-      createClient: () => ({ tag: "client" }),
+      createClient: () => ({ tag: "rls" }),
+      createServiceRoleClient: () => ({ tag: "service" }),
     });
-    assert.equal(res.ok, false);
-    if (!res.ok) assert.equal(res.status, 503);
+    assert.equal(authThrows.ok, false);
+    if (!authThrows.ok) assert.equal(authThrows.status, 503);
+
+    const tokenThrows = await resolveAuthenticatedSupabase({
+      isSupabaseConfigured: () => true,
+      isClerkConfigured: () => true,
+      requiredScope: "references:read",
+      getClerkAuth: async () => ({
+        tokenType: "session_token",
+        isAuthenticated: true,
+        userId: "user_123",
+        getToken: async () => {
+          throw new Error("token service down");
+        },
+      }),
+      createClient: () => ({ tag: "rls" }),
+      createServiceRoleClient: () => ({ tag: "service" }),
+    });
+    assert.equal(tokenThrows.ok, false);
+    if (!tokenThrows.ok) assert.equal(tokenThrows.status, 503);
   });
 
-  it("forwards the Clerk session token getter to Supabase createClient", async () => {
+  it("forwards session token to RLS createClient and bypasses API key scope check", async () => {
     let capturedGetter: (() => Promise<string | null>) | null = null;
+    let serviceRoleCalled = false;
     const res = await resolveAuthenticatedSupabase({
       isSupabaseConfigured: () => true,
       isClerkConfigured: () => true,
+      requiredScope: "references:delete",
       getClerkAuth: async () => ({
+        tokenType: "session_token",
+        isAuthenticated: true,
         userId: "user_clerk_abc",
         getToken: async () => "session-jwt-value",
       }),
       createClient: (getAccessToken) => {
         capturedGetter = getAccessToken;
-        return { tag: "client" };
+        return { tag: "rls" };
+      },
+      createServiceRoleClient: () => {
+        serviceRoleCalled = true;
+        return { tag: "service" };
       },
     });
     assert.equal(res.ok, true);
-    if (res.ok) assert.equal(res.userId, "user_clerk_abc");
+    assert.equal(serviceRoleCalled, false);
+    if (res.ok) {
+      assert.equal(res.userId, "user_clerk_abc");
+      assert.equal(res.authMethod, "session_token");
+      assert.equal(res.scopes, null);
+      assert.deepEqual(res.supabase, { tag: "rls" });
+    }
     assert.ok(capturedGetter !== null);
     const token = await (capturedGetter as () => Promise<string | null>)();
     assert.equal(token, "session-jwt-value");
+  });
+
+  it("uses service-role client for a valid user-scoped API key with required scope", async () => {
+    let rlsCalled = false;
+    const res = await resolveAuthenticatedSupabase({
+      isSupabaseConfigured: () => true,
+      isClerkConfigured: () => true,
+      requiredScope: "references:write",
+      getClerkAuth: async () => ({
+        tokenType: "api_key",
+        isAuthenticated: true,
+        userId: "user_api_123",
+        scopes: ["references:read", "references:write"],
+      }),
+      createClient: () => {
+        rlsCalled = true;
+        return { tag: "rls" };
+      },
+      createServiceRoleClient: () => ({ tag: "service" }),
+    });
+    assert.equal(rlsCalled, false);
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.userId, "user_api_123");
+      assert.equal(res.authMethod, "api_key");
+      assert.deepEqual(res.scopes, ["references:read", "references:write"]);
+      assert.deepEqual(res.supabase, { tag: "service" });
+    }
+  });
+
+  it("returns 403 for org-scoped, unscoped, under-scoped, or missing-requiredScope API keys", async () => {
+    const orgKey = await resolveAuthenticatedSupabase({
+      isSupabaseConfigured: () => true,
+      isClerkConfigured: () => true,
+      requiredScope: "references:read",
+      getClerkAuth: async () => ({
+        tokenType: "api_key",
+        isAuthenticated: true,
+        userId: null,
+        scopes: ["*"],
+      }),
+      createClient: () => ({ tag: "rls" }),
+      createServiceRoleClient: () => ({ tag: "service" }),
+    });
+    assert.equal(orgKey.ok, false);
+    if (!orgKey.ok) assert.equal(orgKey.status, 403);
+
+    const emptyScopes = await resolveAuthenticatedSupabase({
+      isSupabaseConfigured: () => true,
+      isClerkConfigured: () => true,
+      requiredScope: "references:read",
+      getClerkAuth: async () => ({
+        tokenType: "api_key",
+        isAuthenticated: true,
+        userId: "user_api_123",
+        scopes: [],
+      }),
+      createClient: () => ({ tag: "rls" }),
+      createServiceRoleClient: () => ({ tag: "service" }),
+    });
+    assert.equal(emptyScopes.ok, false);
+    if (!emptyScopes.ok) assert.equal(emptyScopes.status, 403);
+
+    const readOnlyOnWrite = await resolveAuthenticatedSupabase({
+      isSupabaseConfigured: () => true,
+      isClerkConfigured: () => true,
+      requiredScope: "references:write",
+      getClerkAuth: async () => ({
+        tokenType: "api_key",
+        isAuthenticated: true,
+        userId: "user_api_123",
+        scopes: ["references:read"],
+      }),
+      createClient: () => ({ tag: "rls" }),
+      createServiceRoleClient: () => ({ tag: "service" }),
+    });
+    assert.equal(readOnlyOnWrite.ok, false);
+    if (!readOnlyOnWrite.ok) assert.equal(readOnlyOnWrite.status, 403);
+
+    const missingRequiredScope = await resolveAuthenticatedSupabase({
+      isSupabaseConfigured: () => true,
+      isClerkConfigured: () => true,
+      getClerkAuth: async () => ({
+        tokenType: "api_key",
+        isAuthenticated: true,
+        userId: "user_api_123",
+        scopes: ["*"],
+      }),
+      createClient: () => ({ tag: "rls" }),
+      createServiceRoleClient: () => ({ tag: "service" }),
+    });
+    assert.equal(missingRequiredScope.ok, false);
+    if (!missingRequiredScope.ok)
+      assert.equal(missingRequiredScope.status, 403);
+  });
+
+  it("returns 503 without local mode when service-role client is unavailable for a valid API key", async () => {
+    const res = await resolveAuthenticatedSupabase({
+      isSupabaseConfigured: () => true,
+      isClerkConfigured: () => true,
+      requiredScope: "references:read",
+      getClerkAuth: async () => ({
+        tokenType: "api_key",
+        isAuthenticated: true,
+        userId: "user_api_123",
+        scopes: ["references:read"],
+      }),
+      createClient: () => ({ tag: "rls" }),
+      createServiceRoleClient: () => null,
+    });
+    assert.equal(res.ok, false);
+    if (!res.ok) {
+      assert.equal(res.status, 503);
+      assert.equal(res.mode, undefined);
+    }
+  });
+});
+
+type RecordedCall = {
+  table: string;
+  op: "select" | "insert" | "update" | "delete" | "upsert";
+  filters: { op: string; col: string; val: unknown }[];
+  payload?: unknown;
+};
+
+function makeFakeSupabase(options: {
+  resolve: (call: RecordedCall) => {
+    data: unknown;
+    error: { message: string; code?: string } | null;
+  };
+  onRpc?: (name: string) => unknown;
+  onStorageSign?: (bucket: string, paths: string[]) => void;
+  onStorageRemove?: (bucket: string, paths: string[]) => void;
+}) {
+  const calls: RecordedCall[] = [];
+  let rpcCalled = false;
+
+  const client = {
+    rpc: async (name: string) => {
+      rpcCalled = true;
+      if (options.onRpc) {
+        return { data: options.onRpc(name), error: null };
+      }
+      throw new Error(`Unexpected RPC call: ${name}`);
+    },
+    storage: {
+      from: (bucket: string) => ({
+        createSignedUrls: async (paths: string[]) => {
+          options.onStorageSign?.(bucket, paths);
+          return {
+            data: paths.map((p) => ({ signedUrl: `https://signed/${p}` })),
+            error: null,
+          };
+        },
+        remove: async (paths: string[]) => {
+          options.onStorageRemove?.(bucket, paths);
+          return { data: paths, error: null };
+        },
+      }),
+    },
+    from: (table: string) => {
+      const call: RecordedCall = { table, op: "select", filters: [] };
+      const execute = async () => {
+        calls.push({ ...call, filters: [...call.filters] });
+        return options.resolve(call);
+      };
+      const builder = {
+        select: () => builder,
+        insert: (payload: unknown) => {
+          call.op = "insert";
+          call.payload = payload;
+          return builder;
+        },
+        update: (payload: unknown) => {
+          call.op = "update";
+          call.payload = payload;
+          return builder;
+        },
+        delete: () => {
+          call.op = "delete";
+          return builder;
+        },
+        upsert: (payload: unknown) => {
+          call.op = "upsert";
+          call.payload = payload;
+          return builder;
+        },
+        eq: (col: string, val: unknown) => {
+          call.filters.push({ op: "eq", col, val });
+          return builder;
+        },
+        in: (col: string, val: unknown) => {
+          call.filters.push({ op: "in", col, val });
+          return builder;
+        },
+        or: (expr: string) => {
+          call.filters.push({ op: "or", col: "or", val: expr });
+          return builder;
+        },
+        order: () => builder,
+        limit: () => builder,
+        maybeSingle: execute,
+        single: execute,
+        // biome-ignore lint/suspicious/noThenProperty: Mimic PostgREST PromiseLike query builder.
+        then: (
+          onFulfilled?: (value: unknown) => unknown,
+          onRejected?: (reason: unknown) => unknown,
+        ) => execute().then(onFulfilled, onRejected),
+      };
+      return builder;
+    },
+  };
+
+  return {
+    supabase: client as unknown as SupabaseClient,
+    calls,
+    wasRpcCalled: () => rpcCalled,
+  };
+}
+
+describe("repository service-role ownership hardening", () => {
+  const userId = "user_owner_1";
+  const unsortedId = "11111111-1111-4111-8111-111111111111";
+  const refId = "22222222-2222-4222-8222-222222222222";
+  const otherColId = "33333333-3333-4333-8333-333333333333";
+
+  it("ensureUnsortedCollection inserts directly with user_id in service-role mode and handles 23505 race", async () => {
+    let selectCount = 0;
+    const unsortedRow = {
+      id: unsortedId,
+      user_id: userId,
+      name: "Unsorted",
+      color_id: "stone",
+      custom_hex: null,
+      icon: "Inbox",
+      is_system: true,
+      system_key: "unsorted",
+      sort_order: 0,
+    };
+    const fake = makeFakeSupabase({
+      resolve: (call) => {
+        if (call.table === "collections" && call.op === "select") {
+          selectCount += 1;
+          return {
+            data: selectCount === 1 ? null : unsortedRow,
+            error: null,
+          };
+        }
+        if (call.table === "collections" && call.op === "insert") {
+          return {
+            data: null,
+            error: { message: "duplicate", code: "23505" },
+          };
+        }
+        return { data: null, error: null };
+      },
+    });
+
+    const col = await ensureUnsortedCollection(fake.supabase, userId, {
+      serviceRole: true,
+    });
+    assert.equal(fake.wasRpcCalled(), false);
+    assert.equal(col.id, unsortedId);
+    const insertCall = fake.calls.find((c) => c.op === "insert");
+    assert.ok(insertCall);
+    assert.equal(
+      (insertCall.payload as Record<string, unknown>).user_id,
+      userId,
+    );
+  });
+
+  it("updateCollection and deleteCollection refuse to mutate system collections and filter is_system=false", async () => {
+    const fake = makeFakeSupabase({
+      resolve: (call) => {
+        if (call.op === "select") {
+          return { data: { id: unsortedId, is_system: true }, error: null };
+        }
+        return { data: null, error: null };
+      },
+    });
+
+    await assert.rejects(
+      () =>
+        updateCollection(fake.supabase, userId, unsortedId, { name: "Hacked" }),
+      /cannot be modified/i,
+    );
+    await assert.rejects(
+      () => deleteCollection(fake.supabase, userId, unsortedId),
+      /cannot be deleted/i,
+    );
+
+    const fakeNormal = makeFakeSupabase({
+      resolve: (call) => {
+        if (call.op === "select") {
+          return { data: { id: otherColId, is_system: false }, error: null };
+        }
+        if (call.op === "update") {
+          return {
+            data: {
+              id: otherColId,
+              user_id: userId,
+              name: "Renamed",
+              color_id: "stone",
+              custom_hex: null,
+              icon: "Inbox",
+              is_system: false,
+              system_key: null,
+              sort_order: 100,
+            },
+            error: null,
+          };
+        }
+        return { data: null, error: null };
+      },
+    });
+    await updateCollection(fakeNormal.supabase, userId, otherColId, {
+      name: "Renamed",
+    });
+    await deleteCollection(fakeNormal.supabase, userId, otherColId);
+    const updateCall = fakeNormal.calls.find((c) => c.op === "update");
+    const deleteCall = fakeNormal.calls.find((c) => c.op === "delete");
+    assert.ok(
+      updateCall?.filters.some((f) => f.col === "user_id" && f.val === userId),
+    );
+    assert.ok(
+      updateCall?.filters.some((f) => f.col === "is_system" && f.val === false),
+    );
+    assert.ok(
+      deleteCall?.filters.some((f) => f.col === "user_id" && f.val === userId),
+    );
+    assert.ok(
+      deleteCall?.filters.some((f) => f.col === "is_system" && f.val === false),
+    );
+  });
+
+  it("createReference and updateReference reject collectionId not owned by userId", async () => {
+    const fake = makeFakeSupabase({
+      resolve: () => ({ data: null, error: null }),
+    });
+
+    await assert.rejects(
+      () =>
+        createReference(
+          fake.supabase,
+          userId,
+          {
+            sourceType: "note",
+            sourceUrl: null,
+            siteName: null,
+            title: "T",
+            userNote: "N",
+            why: "",
+            collectionId: otherColId,
+          },
+          unsortedId,
+        ),
+      /INVALID_COLLECTION/,
+    );
+    await assert.rejects(
+      () =>
+        updateReference(
+          fake.supabase,
+          userId,
+          refId,
+          { collectionId: otherColId },
+          unsortedId,
+        ),
+      /INVALID_COLLECTION/,
+    );
+  });
+
+  it("hydrateReferences and deleteReferences skip unsafe storage paths and foreign buckets", async () => {
+    const signed: string[] = [];
+    const removed: string[] = [];
+    const safePath = `${userId}/${refId}/ok.png`;
+    const refRow = {
+      id: refId,
+      user_id: userId,
+      collection_id: unsortedId,
+      source_type: "image",
+      source_url: null,
+      canonical_url: null,
+      original_url: null,
+      title: "Img",
+      description: null,
+      site_name: null,
+      preview_image_url: null,
+      user_note: null,
+      why: "",
+      source_quote: null,
+      original_source_quote: null,
+      status: "completed",
+      last_error: null,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+    const assets = [
+      {
+        id: "a1",
+        reference_id: refId,
+        kind: "preview_image",
+        bucket: "steal-assets",
+        storage_path: safePath,
+        mime_type: "image/png",
+        size_bytes: 10,
+        display_name: "ok.png",
+        duration_sec: null,
+      },
+      {
+        id: "a2",
+        reference_id: refId,
+        kind: "preview_image",
+        bucket: "steal-assets",
+        storage_path: "user_other/ref/stolen.png",
+        mime_type: "image/png",
+        size_bytes: 10,
+        display_name: "stolen.png",
+        duration_sec: null,
+      },
+      {
+        id: "a3",
+        reference_id: refId,
+        kind: "preview_image",
+        bucket: "other-bucket",
+        storage_path: safePath,
+        mime_type: "image/png",
+        size_bytes: 10,
+        display_name: "wrong-bucket.png",
+        duration_sec: null,
+      },
+    ];
+
+    const fake = makeFakeSupabase({
+      resolve: (call) => {
+        if (call.table === "references" && call.op === "select") {
+          return { data: refRow, error: null };
+        }
+        if (call.table === "reference_assets") {
+          return { data: assets, error: null };
+        }
+        return { data: [], error: null };
+      },
+      onStorageSign: (_bucket, paths) => signed.push(...paths),
+      onStorageRemove: (_bucket, paths) => removed.push(...paths),
+    });
+
+    await getReferenceById(fake.supabase, userId, refId, unsortedId);
+    assert.deepEqual(signed, [safePath]);
+
+    await deleteReferences(fake.supabase, userId, [refId]);
+    assert.deepEqual(removed, [safePath]);
+  });
+
+  it("searchReferences uses user_id-scoped queries instead of JWT RPC in service-role mode", async () => {
+    const fake = makeFakeSupabase({
+      resolve: (call) => {
+        if (call.table === "references") {
+          return {
+            data: [
+              {
+                id: refId,
+                user_id: userId,
+                collection_id: unsortedId,
+                source_type: "note",
+                source_url: null,
+                canonical_url: null,
+                original_url: null,
+                title: "Typography inspiration",
+                description: null,
+                site_name: null,
+                preview_image_url: null,
+                user_note: "Crisp Swiss grid notes",
+                why: "Spacing rhythm",
+                source_quote: null,
+                original_source_quote: null,
+                status: "completed",
+                last_error: null,
+                created_at: new Date().toISOString(),
+                updated_at: new Date().toISOString(),
+              },
+            ],
+            error: null,
+          };
+        }
+        if (call.table === "collections") {
+          return { data: [{ id: unsortedId, name: "Unsorted" }], error: null };
+        }
+        if (call.table === "transcripts") {
+          return {
+            data: [
+              { reference_id: refId, text: "talking about swiss layouts" },
+            ],
+            error: null,
+          };
+        }
+        return { data: [], error: null };
+      },
+    });
+
+    const matches = await searchReferences(
+      fake.supabase,
+      userId,
+      unsortedId,
+      { query: "swiss", kind: "all", limit: 20 },
+      { serviceRole: true },
+    );
+    assert.equal(fake.wasRpcCalled(), false);
+    assert.equal(matches.length, 1);
+    assert.deepEqual(matches[0].evidence, ["Note", "Transcript"]);
+    assert.equal(matches[0].snippet, "Crisp Swiss grid notes");
+
+    for (const call of fake.calls) {
+      assert.ok(
+        call.filters.some((f) => f.col === "user_id" && f.val === userId),
+        `Expected user_id filter on ${call.table}`,
+      );
+    }
+  });
+
+  it("searchReferences ignores JSON keys/syntax in lenses, matches uppercase unsorted IDs, and surfaces query errors", async () => {
+    const lensFake = makeFakeSupabase({
+      resolve: (call) => {
+        if (call.table === "references") {
+          return {
+            data: [
+              {
+                id: refId,
+                user_id: userId,
+                collection_id: null,
+                source_type: "note",
+                source_url: null,
+                canonical_url: null,
+                original_url: null,
+                title: "Layout study",
+                description: null,
+                site_name: null,
+                preview_image_url: null,
+                user_note: "Grid notes",
+                why: "",
+                source_quote: null,
+                original_source_quote: null,
+                status: "completed",
+                last_error: null,
+                created_at: new Date().toISOString(),
+                updated_at: new Date().toISOString(),
+              },
+            ],
+            error: null,
+          };
+        }
+        if (call.table === "reference_lenses") {
+          return {
+            data: [
+              {
+                reference_id: refId,
+                brief: "Strong rhythm",
+                steal_masterclass: [{ title: "Contrast", flag: true }],
+                receipts: [],
+                angles: [],
+                catch_items: [],
+              },
+            ],
+            error: null,
+          };
+        }
+        return { data: [], error: null };
+      },
+    });
+
+    const jsonKeyMatches = await searchReferences(
+      lensFake.supabase,
+      userId,
+      unsortedId,
+      { query: "true", kind: "all", collectionId: unsortedId.toUpperCase() },
+      { serviceRole: true },
+    );
+    assert.equal(jsonKeyMatches.length, 0);
+    const refCall = lensFake.calls.find((c) => c.table === "references");
+    assert.ok(
+      refCall?.filters.some(
+        (f) =>
+          f.op === "or" &&
+          String(f.val).includes(`collection_id.eq.${unsortedId}`) &&
+          String(f.val).includes("collection_id.is.null"),
+      ),
+    );
+
+    const errFake = makeFakeSupabase({
+      resolve: (call) => {
+        if (call.table === "references") {
+          return {
+            data: [
+              {
+                id: refId,
+                user_id: userId,
+                collection_id: unsortedId,
+                source_type: "note",
+                source_url: null,
+                canonical_url: null,
+                original_url: null,
+                title: "Layout study",
+                description: null,
+                site_name: null,
+                preview_image_url: null,
+                user_note: "Grid notes",
+                why: "",
+                source_quote: null,
+                original_source_quote: null,
+                status: "completed",
+                last_error: null,
+                created_at: new Date().toISOString(),
+                updated_at: new Date().toISOString(),
+              },
+            ],
+            error: null,
+          };
+        }
+        if (call.table === "transcripts") {
+          return { data: null, error: { message: "transcript query failed" } };
+        }
+        return { data: [], error: null };
+      },
+    });
+
+    await assert.rejects(
+      () =>
+        searchReferences(
+          errFake.supabase,
+          userId,
+          unsortedId,
+          { query: "grid", kind: "all" },
+          { serviceRole: true },
+        ),
+      /transcript query failed/,
+    );
+  });
+});
+
+describe("API routes declare requiredScope", () => {
+  it("every requireAuthenticatedSupabase call specifies a references:* scope", () => {
+    const routeFiles = [
+      "src/app/api/references/route.ts",
+      "src/app/api/references/[id]/route.ts",
+      "src/app/api/references/batch/route.ts",
+      "src/app/api/references/[id]/assets/route.ts",
+      "src/app/api/collections/route.ts",
+      "src/app/api/collections/[id]/route.ts",
+      "src/app/api/search/route.ts",
+      "src/app/api/preferences/route.ts",
+    ];
+    for (const file of routeFiles) {
+      const src = readFileSync(file, "utf8");
+      const matches = [
+        ...src.matchAll(/requireAuthenticatedSupabase\(([\s\S]*?)\)/g),
+      ];
+      assert.ok(matches.length > 0, `Expected auth call in ${file}`);
+      for (const m of matches) {
+        assert.match(
+          m[1],
+          /requiredScope:\s*"references:(read|write|delete)"/,
+          `Missing requiredScope in ${file}`,
+        );
+      }
+    }
   });
 });
 

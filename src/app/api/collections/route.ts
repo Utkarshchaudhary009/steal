@@ -4,11 +4,15 @@ import { requireAuthenticatedSupabase } from "@/lib/supabase/api-auth";
 import { parseCollectionCreate } from "@/lib/validation";
 
 export async function GET() {
-  const auth = await requireAuthenticatedSupabase();
+  const auth = await requireAuthenticatedSupabase({
+    requiredScope: "references:read",
+  });
   if (!auth.ok) return auth.response;
 
   try {
-    const collections = await listCollections(auth.supabase, auth.userId);
+    const collections = await listCollections(auth.supabase, auth.userId, {
+      serviceRole: auth.authMethod === "api_key",
+    });
     return NextResponse.json({ collections });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Database error";
@@ -17,7 +21,9 @@ export async function GET() {
 }
 
 export async function POST(request: Request) {
-  const auth = await requireAuthenticatedSupabase();
+  const auth = await requireAuthenticatedSupabase({
+    requiredScope: "references:write",
+  });
   if (!auth.ok) return auth.response;
 
   let body: unknown;

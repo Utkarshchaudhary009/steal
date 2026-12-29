@@ -8,7 +8,9 @@ import { requireAuthenticatedSupabase } from "@/lib/supabase/api-auth";
 import { parseReferenceCreate } from "@/lib/validation";
 
 export async function GET(request: Request) {
-  const auth = await requireAuthenticatedSupabase();
+  const auth = await requireAuthenticatedSupabase({
+    requiredScope: "references:read",
+  });
   if (!auth.ok) return auth.response;
 
   const { searchParams } = new URL(request.url);
@@ -16,7 +18,13 @@ export async function GET(request: Request) {
   const limit = Number.isFinite(limitRaw) ? limitRaw : 100;
 
   try {
-    const unsorted = await ensureUnsortedCollection(auth.supabase, auth.userId);
+    const unsorted = await ensureUnsortedCollection(
+      auth.supabase,
+      auth.userId,
+      {
+        serviceRole: auth.authMethod === "api_key",
+      },
+    );
     const items = await listReferences(
       auth.supabase,
       auth.userId,
@@ -31,7 +39,9 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
-  const auth = await requireAuthenticatedSupabase();
+  const auth = await requireAuthenticatedSupabase({
+    requiredScope: "references:write",
+  });
   if (!auth.ok) return auth.response;
 
   let body: unknown;
@@ -47,7 +57,13 @@ export async function POST(request: Request) {
   }
 
   try {
-    const unsorted = await ensureUnsortedCollection(auth.supabase, auth.userId);
+    const unsorted = await ensureUnsortedCollection(
+      auth.supabase,
+      auth.userId,
+      {
+        serviceRole: auth.authMethod === "api_key",
+      },
+    );
     const item = await createReference(
       auth.supabase,
       auth.userId,
@@ -57,6 +73,12 @@ export async function POST(request: Request) {
     return NextResponse.json({ item }, { status: 201 });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Database error";
+    if (message === "INVALID_COLLECTION") {
+      return NextResponse.json(
+        { error: "Collection not found" },
+        { status: 400 },
+      );
+    }
     return NextResponse.json({ error: message }, { status: 500 });
   }
 }

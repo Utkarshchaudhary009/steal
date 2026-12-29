@@ -4,7 +4,9 @@ import { requireAuthenticatedSupabase } from "@/lib/supabase/api-auth";
 import { isUuid } from "@/lib/validation";
 
 export async function POST(request: Request) {
-  const auth = await requireAuthenticatedSupabase();
+  const auth = await requireAuthenticatedSupabase({
+    requiredScope: "references:delete",
+  });
   if (!auth.ok) return auth.response;
 
   let body: unknown;

@@ -142,7 +142,9 @@ export async function POST(
   request: Request,
   context: { params: Promise<{ id: string }> },
 ) {
-  const auth = await requireAuthenticatedSupabase();
+  const auth = await requireAuthenticatedSupabase({
+    requiredScope: "references:write",
+  });
   if (!auth.ok) return auth.response;
 
   const { id: rawId } = await context.params;
@@ -372,7 +374,9 @@ export async function DELETE(
   request: Request,
   context: { params: Promise<{ id: string }> },
 ) {
-  const auth = await requireAuthenticatedSupabase();
+  const auth = await requireAuthenticatedSupabase({
+    requiredScope: "references:delete",
+  });
   if (!auth.ok) return auth.response;
 
   const { id: rawId } = await context.params;
@@ -397,6 +401,15 @@ export async function DELETE(
   }
 
   const row = asset as { id: string; bucket: string; storage_path: string };
+  if (
+    row.bucket !== STEAL_ASSETS_BUCKET ||
+    !isSafeUserAssetPath(row.storage_path, auth.userId, id)
+  ) {
+    return NextResponse.json(
+      { error: "Invalid storage path" },
+      { status: 400 },
+    );
+  }
   const { error: rmErr } = await auth.supabase.storage
     .from(row.bucket)
     .remove([row.storage_path]);

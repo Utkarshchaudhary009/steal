@@ -6,6 +6,7 @@ import type {
   SearchMatch,
   UserPreferences,
 } from "../types.ts";
+import { isSafeUserAssetPath, STEAL_ASSETS_BUCKET } from "../uploads.ts";
 import type {
   ValidCollectionInput,
   ValidReferenceCreate,
@@ -24,20 +25,87 @@ import {
 } from "./mappers.ts";
 
 const SIGNED_URL_TTL_SECONDS = 60 * 15;
+const MAX_SEARCH_QUERY_LENGTH = 200;
+
+export type RepositoryAuthOptions = {
+  /**
+   * Set to true when the caller uses the server-only service-role Supabase
+   * client (e.g., API key requests). Bypasses Postgres JWT-dependent RPCs
+   * (`auth.jwt() ->> 'sub'`) in favor of explicit `user_id`-scoped queries.
+   */
+  serviceRole?: boolean;
+};
+
+async function assertCollectionOwnedByUser(
+  supabase: SupabaseClient,
+  userId: string,
+  collectionId: string | null | undefined,
+): Promise<void> {
+  if (!collectionId) return;
+  const { data, error } = await supabase
+    .from("collections")
+    .select("id")
+    .eq("id", collectionId)
+    .eq("user_id", userId)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!data) throw new Error("INVALID_COLLECTION");
+}
 
 export async function ensureUnsortedCollection(
   supabase: SupabaseClient,
   userId: string,
+  options?: RepositoryAuthOptions,
 ): Promise<Collection> {
-  const { data: existing } = await supabase
+  const { data: existing, error: existingErr } = await supabase
     .from("collections")
     .select("*")
     .eq("user_id", userId)
     .eq("system_key", "unsorted")
     .maybeSingle();
 
+  if (existingErr) throw new Error(existingErr.message);
   if (existing) {
     return mapCollectionRow(existing as CollectionRow);
+  }
+
+  if (options?.serviceRole) {
+    const { data: inserted, error: insertErr } = await supabase
+      .from("collections")
+      .insert({
+        user_id: userId,
+        name: "Unsorted",
+        color_id: "stone",
+        icon: "Inbox",
+        is_system: true,
+        system_key: "unsorted",
+        sort_order: 0,
+      })
+      .select("*")
+      .single();
+
+    if (inserted) {
+      return mapCollectionRow(inserted as CollectionRow);
+    }
+
+    if (insertErr?.code === "23505") {
+      const { data: raced, error: raceErr } = await supabase
+        .from("collections")
+        .select("*")
+        .eq("user_id", userId)
+        .eq("system_key", "unsorted")
+        .single();
+      if (raceErr || !raced) {
+        throw new Error(
+          raceErr?.message || "Failed to load Unsorted collection",
+        );
+      }
+      return mapCollectionRow(raced as CollectionRow);
+    }
+
+    throw new Error(
+      insertErr?.message || "Failed to initialize Unsorted collection",
+    );
   }
 
   const { data: rpcId, error: rpcErr } = await supabase.rpc(
@@ -63,8 +131,9 @@ export async function ensureUnsortedCollection(
 export async function listCollections(
   supabase: SupabaseClient,
   userId: string,
+  options?: RepositoryAuthOptions,
 ): Promise<Collection[]> {
-  await ensureUnsortedCollection(supabase, userId);
+  await ensureUnsortedCollection(supabase, userId, options);
   const { data, error } = await supabase
     .from("collections")
     .select("*")
@@ -108,6 +177,19 @@ export async function updateCollection(
   id: string,
   patch: Partial<ValidCollectionInput>,
 ): Promise<Collection> {
+  const { data: target, error: targetErr } = await supabase
+    .from("collections")
+    .select("id, is_system")
+    .eq("id", id)
+    .eq("user_id", userId)
+    .maybeSingle();
+
+  if (targetErr) throw new Error(targetErr.message);
+  if (!target) throw new Error("NOT_FOUND");
+  if ((target as { is_system: boolean }).is_system) {
+    throw new Error("The Unsorted collection cannot be modified");
+  }
+
   const payload: Record<string, unknown> = {};
   if (patch.name !== undefined) payload.name = patch.name;
   if (patch.colorId !== undefined) payload.color_id = patch.colorId;
@@ -119,6 +201,7 @@ export async function updateCollection(
     .update(payload)
     .eq("id", id)
     .eq("user_id", userId)
+    .eq("is_system", false)
     .select("*")
     .maybeSingle();
 
@@ -132,13 +215,14 @@ export async function deleteCollection(
   userId: string,
   id: string,
 ): Promise<void> {
-  const { data: target } = await supabase
+  const { data: target, error: targetErr } = await supabase
     .from("collections")
     .select("id, is_system")
     .eq("id", id)
     .eq("user_id", userId)
     .maybeSingle();
 
+  if (targetErr) throw new Error(targetErr.message);
   if (!target) return;
   if ((target as { is_system: boolean }).is_system) {
     throw new Error("The Unsorted collection cannot be deleted");
@@ -149,7 +233,8 @@ export async function deleteCollection(
     .from("collections")
     .delete()
     .eq("id", id)
-    .eq("user_id", userId);
+    .eq("user_id", userId)
+    .eq("is_system", false);
 
   if (error) throw new Error(error.message);
 }
@@ -197,6 +282,12 @@ async function hydrateReferences(
   // Batch-sign private storage URLs in one round-trip per bucket.
   const byBucket = new Map<string, ReferenceAssetRow[]>();
   for (const a of assetRows) {
+    if (
+      a.bucket !== STEAL_ASSETS_BUCKET ||
+      !isSafeUserAssetPath(a.storage_path, userId, a.reference_id)
+    ) {
+      continue;
+    }
     if (
       a.kind === "preview_image" ||
       a.kind === "screenshot" ||
@@ -297,6 +388,7 @@ export async function createReference(
   input: ValidReferenceCreate,
   unsortedCollectionId: string,
 ): Promise<SavedItem> {
+  await assertCollectionOwnedByUser(supabase, userId, input.collectionId);
   const initialStatus = input.sourceType === "note" ? "completed" : "pending";
 
   const { data, error } = await supabase
@@ -383,8 +475,10 @@ export async function updateReference(
     }
     payload.source_quote = patch.sourceQuote;
   }
-  if (patch.collectionId !== undefined)
+  if (patch.collectionId !== undefined) {
+    await assertCollectionOwnedByUser(supabase, userId, patch.collectionId);
     payload.collection_id = patch.collectionId;
+  }
   if (patch.sourceUrl !== undefined) {
     payload.source_url = patch.sourceUrl;
     payload.site_name = patch.siteName ?? null;
@@ -418,14 +512,21 @@ export async function deleteReferences(
   // Clean up private Storage objects before removing reference rows so files are not orphaned.
   const { data: assets } = await supabase
     .from("reference_assets")
-    .select("bucket, storage_path")
+    .select("reference_id, bucket, storage_path")
     .eq("user_id", userId)
     .in("reference_id", ids);
   const byBucket = new Map<string, string[]>();
   for (const a of (assets ?? []) as {
+    reference_id: string;
     bucket: string;
     storage_path: string;
   }[]) {
+    if (
+      a.bucket !== STEAL_ASSETS_BUCKET ||
+      !isSafeUserAssetPath(a.storage_path, userId, a.reference_id)
+    ) {
+      continue;
+    }
     const list = byBucket.get(a.bucket) ?? [];
     list.push(a.storage_path);
     byBucket.set(a.bucket, list);
@@ -447,7 +548,39 @@ export async function deleteReferences(
   if (error) throw new Error(error.message);
 }
 
-export async function searchReferences(
+const IN_FILTER_CHUNK_SIZE = 100;
+
+function chunkArray<T>(items: T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    out.push(items.slice(i, i + size));
+  }
+  return out;
+}
+
+function collectJsonStrings(value: unknown, out: string[]): void {
+  if (typeof value === "string") {
+    out.push(value);
+  } else if (Array.isArray(value)) {
+    for (const item of value) {
+      collectJsonStrings(item, out);
+    }
+  } else if (value && typeof value === "object") {
+    for (const v of Object.values(value as Record<string, unknown>)) {
+      collectJsonStrings(v, out);
+    }
+  }
+}
+
+function includesInsensitive(
+  value: string | null | undefined,
+  needle: string,
+): boolean {
+  if (!value) return false;
+  return value.toLowerCase().includes(needle);
+}
+
+async function searchReferencesForServiceRole(
   supabase: SupabaseClient,
   userId: string,
   unsortedCollectionId: string,
@@ -458,6 +591,300 @@ export async function searchReferences(
     limit?: number;
   },
 ): Promise<SearchMatch[]> {
+  const limit = Math.max(1, Math.min(params.limit ?? 50, 100));
+  const trimmedQuery = params.query
+    .trim()
+    .slice(0, MAX_SEARCH_QUERY_LENGTH)
+    .trim();
+  const needle = trimmedQuery.toLowerCase();
+
+  let refQuery = supabase
+    .from("references")
+    .select("*")
+    .eq("user_id", userId)
+    .order("created_at", { ascending: false });
+
+  if (params.kind !== "all") {
+    refQuery = refQuery.eq("source_type", params.kind);
+  }
+
+  if (params.collectionId) {
+    const normalizedCollectionId = params.collectionId.toLowerCase();
+    if (normalizedCollectionId === unsortedCollectionId.toLowerCase()) {
+      refQuery = refQuery.or(
+        `collection_id.eq.${normalizedCollectionId},collection_id.is.null`,
+      );
+    } else {
+      refQuery = refQuery.eq("collection_id", normalizedCollectionId);
+    }
+  }
+
+  // Stage 1 limit: scans up to 500 newest rows per user with substring matching
+  // (no live migration required); replace with a service-role-only SQL RPC for full FTS.
+  refQuery = refQuery.limit(needle ? 500 : limit);
+
+  const { data: refData, error: refErr } = await refQuery;
+  if (refErr) throw new Error(refErr.message);
+
+  const refRows = (refData ?? []) as ReferenceRow[];
+  if (refRows.length === 0) return [];
+
+  if (!needle) {
+    const hydrated = await hydrateReferences(
+      supabase,
+      userId,
+      refRows,
+      unsortedCollectionId,
+    );
+    return hydrated.map((item) => ({
+      item,
+      evidence: [],
+      snippet: item.note || undefined,
+    }));
+  }
+
+  const idChunks = chunkArray(
+    refRows.map((r) => r.id),
+    IN_FILTER_CHUNK_SIZE,
+  );
+  const [collectionsRes, extractedChunks, transcriptChunks, lensChunks] =
+    await Promise.all([
+      supabase.from("collections").select("id, name").eq("user_id", userId),
+      Promise.all(
+        idChunks.map((chunk) =>
+          supabase
+            .from("extracted_content")
+            .select("reference_id, markdown, ocr_text, image_description")
+            .eq("user_id", userId)
+            .in("reference_id", chunk),
+        ),
+      ),
+      Promise.all(
+        idChunks.map((chunk) =>
+          supabase
+            .from("transcripts")
+            .select("reference_id, text")
+            .eq("user_id", userId)
+            .in("reference_id", chunk),
+        ),
+      ),
+      Promise.all(
+        idChunks.map((chunk) =>
+          supabase
+            .from("reference_lenses")
+            .select(
+              "reference_id, brief, steal_masterclass, receipts, angles, catch_items",
+            )
+            .eq("user_id", userId)
+            .in("reference_id", chunk),
+        ),
+      ),
+    ]);
+
+  if (collectionsRes.error) throw new Error(collectionsRes.error.message);
+  for (const res of extractedChunks) {
+    if (res.error) throw new Error(res.error.message);
+  }
+  for (const res of transcriptChunks) {
+    if (res.error) throw new Error(res.error.message);
+  }
+  for (const res of lensChunks) {
+    if (res.error) throw new Error(res.error.message);
+  }
+
+  const collectionNames = new Map<string, string>();
+  for (const c of (collectionsRes.data ?? []) as {
+    id: string;
+    name: string;
+  }[]) {
+    collectionNames.set(c.id, c.name);
+  }
+  const extractedByRef = new Map<
+    string,
+    {
+      reference_id: string;
+      markdown: string | null;
+      ocr_text: string | null;
+      image_description: string | null;
+    }
+  >();
+  for (const res of extractedChunks) {
+    for (const e of (res.data ?? []) as {
+      reference_id: string;
+      markdown: string | null;
+      ocr_text: string | null;
+      image_description: string | null;
+    }[]) {
+      extractedByRef.set(e.reference_id, e);
+    }
+  }
+  const transcriptByRef = new Map<string, string>();
+  for (const res of transcriptChunks) {
+    for (const t of (res.data ?? []) as {
+      reference_id: string;
+      text: string | null;
+    }[]) {
+      if (t.text) transcriptByRef.set(t.reference_id, t.text);
+    }
+  }
+  const lensByRef = new Map<
+    string,
+    {
+      reference_id: string;
+      brief: string | null;
+      steal_masterclass: unknown;
+      receipts: unknown;
+      angles: unknown;
+      catch_items: unknown;
+    }
+  >();
+  for (const res of lensChunks) {
+    for (const l of (res.data ?? []) as {
+      reference_id: string;
+      brief: string | null;
+      steal_masterclass: unknown;
+      receipts: unknown;
+      angles: unknown;
+      catch_items: unknown;
+    }[]) {
+      lensByRef.set(l.reference_id, l);
+    }
+  }
+
+  const matched: {
+    row: ReferenceRow;
+    evidence: string[];
+    snippet?: string;
+  }[] = [];
+
+  for (const r of refRows) {
+    const colName =
+      (r.collection_id ? collectionNames.get(r.collection_id) : undefined) ??
+      "Unsorted";
+    const ec = extractedByRef.get(r.id);
+    const transcript = transcriptByRef.get(r.id);
+    const lens = lensByRef.get(r.id);
+    const lensStrings: string[] = [];
+    if (lens) {
+      if (lens.brief) lensStrings.push(lens.brief);
+      collectJsonStrings(lens.steal_masterclass, lensStrings);
+      collectJsonStrings(lens.receipts, lensStrings);
+      collectJsonStrings(lens.angles, lensStrings);
+      collectJsonStrings(lens.catch_items, lensStrings);
+    }
+    const lensText = lensStrings.join(" ");
+
+    const evidence: string[] = [];
+    if (
+      includesInsensitive(r.title, needle) ||
+      includesInsensitive(r.description, needle)
+    ) {
+      evidence.push("Title");
+    }
+    if (
+      includesInsensitive(r.site_name, needle) ||
+      includesInsensitive(r.source_url, needle) ||
+      includesInsensitive(r.original_url, needle)
+    ) {
+      evidence.push("Link");
+    }
+    if (includesInsensitive(r.user_note, needle)) evidence.push("Note");
+    if (includesInsensitive(r.why, needle)) evidence.push("Why");
+    if (
+      includesInsensitive(r.source_quote, needle) ||
+      includesInsensitive(r.original_source_quote, needle)
+    ) {
+      evidence.push("Quote");
+    }
+    if (includesInsensitive(colName, needle)) evidence.push("Collection");
+    if (includesInsensitive(r.source_type, needle)) evidence.push("Type");
+
+    const extractedMatched =
+      ec !== undefined &&
+      (includesInsensitive(ec.markdown, needle) ||
+        includesInsensitive(ec.ocr_text, needle) ||
+        includesInsensitive(ec.image_description, needle));
+    if (extractedMatched) evidence.push("Extracted");
+
+    const transcriptMatched = includesInsensitive(transcript, needle);
+    if (transcriptMatched) evidence.push("Transcript");
+
+    const lensMatched =
+      lens !== undefined && includesInsensitive(lensText, needle);
+    if (lensMatched) evidence.push("Lens");
+
+    if (evidence.length === 0) continue;
+
+    let snippet: string | undefined;
+    if (includesInsensitive(r.user_note, needle) && r.user_note) {
+      snippet = r.user_note;
+    } else if (includesInsensitive(r.why, needle) && r.why) {
+      snippet = r.why;
+    } else if (includesInsensitive(r.source_quote, needle) && r.source_quote) {
+      snippet = r.source_quote;
+    } else if (transcriptMatched && transcript) {
+      snippet = transcript.slice(0, 220);
+    } else if (extractedMatched && ec) {
+      const source = includesInsensitive(ec.image_description, needle)
+        ? ec.image_description
+        : includesInsensitive(ec.ocr_text, needle)
+          ? ec.ocr_text
+          : ec.markdown || ec.image_description || ec.ocr_text;
+      snippet = source?.slice(0, 220) || undefined;
+    } else if (lensMatched && lens?.brief) {
+      snippet = lens.brief;
+    } else if (r.user_note) {
+      snippet = r.user_note;
+    }
+
+    matched.push({ row: r, evidence, snippet });
+    if (matched.length >= limit) break;
+  }
+
+  if (matched.length === 0) return [];
+
+  const hydrated = await hydrateReferences(
+    supabase,
+    userId,
+    matched.map((m) => m.row),
+    unsortedCollectionId,
+  );
+  const byId = new Map(hydrated.map((it) => [it.id, it]));
+
+  const out: SearchMatch[] = [];
+  for (const m of matched) {
+    const item = byId.get(m.row.id);
+    if (!item) continue;
+    out.push({
+      item,
+      evidence: m.evidence,
+      snippet: m.snippet,
+    });
+  }
+  return out;
+}
+
+export async function searchReferences(
+  supabase: SupabaseClient,
+  userId: string,
+  unsortedCollectionId: string,
+  params: {
+    query: string;
+    kind: ItemKind | "all";
+    collectionId?: string | null;
+    limit?: number;
+  },
+  options?: RepositoryAuthOptions,
+): Promise<SearchMatch[]> {
+  if (options?.serviceRole) {
+    return searchReferencesForServiceRole(
+      supabase,
+      userId,
+      unsortedCollectionId,
+      params,
+    );
+  }
+
   const { data, error } = await supabase.rpc("search_references", {
     p_query: params.query,
     p_kind: params.kind,
