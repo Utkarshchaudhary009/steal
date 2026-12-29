@@ -14,6 +14,7 @@ pub struct ResolvedConfig {
     pub config_dir: str,
     pub config_path: str,
     pub handles_path: str,
+    pub snapshot_path: str,
 }
 
 pub struct HandleEntry {
@@ -145,6 +146,7 @@ pub fn resolve_config(profile_flag: str, api_url_flag: str) -> Result<ResolvedCo
     let pdir: str = profile_dir(base_dir, profile)
     let cfg_path: str = "${pdir}/config.json"
     let handles_path: str = "${pdir}/handles.json"
+    let snapshot_path: str = "${pdir}/snapshot.json"
 
     let file_url: str = ""
     let file_key: str = ""
@@ -200,6 +202,7 @@ pub fn resolve_config(profile_flag: str, api_url_flag: str) -> Result<ResolvedCo
         config_dir: pdir,
         config_path: cfg_path,
         handles_path: handles_path,
+        snapshot_path: snapshot_path,
     })
 }
 
@@ -259,6 +262,35 @@ pub fn load_handles(cfg: ResolvedConfig) -> Vec<str> needs { std.sys.Fs } {
         .Some(raw) => handles_for_origin(raw, cfg.api_url),
         .None => Vec.new(),
     }
+}
+
+pub fn append_or_find_handle(ids: Vec<str>, new_id: str) -> (Vec<str>, u64) {
+    let out: Vec<str> = Vec.new()
+    for i in 0..ids.len() {
+        let cur: str = ids[i]
+        if cur == new_id {
+            return (ids.clone(), i)
+        }
+        out.push(cur.clone())
+    }
+    let idx: u64 = out.len()
+    out.push(new_id.clone())
+    (out, idx)
+}
+
+pub fn register_handle(cfg: ResolvedConfig, new_id: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    if new_id.trim().len() == 0u64 {
+        return .Err("cannot register empty reference id")
+    }
+    let existing: Vec<str> = load_handles(cfg)
+    let (updated, idx) = append_or_find_handle(existing, new_id)
+    save_handles(cfg, updated)?
+    .Ok(format_handle(idx))
+}
+
+pub fn clear_handles(cfg: ResolvedConfig) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let empty: Vec<str> = Vec.new()
+    save_handles(cfg, empty)
 }
 
 pub fn resolve_handle_index(token: str) -> Option<u64> {
@@ -326,4 +358,11 @@ test "profile api key and handle parsing" {
     assert loaded[0u64] == "id-1"
     assert handles_for_origin(hjson, "https://other.example.com").len() == 0u64
     assert handles_for_origin("{\"api_url\":\"\",\"ids\":[\"id-1\"]}", "").len() == 0u64
+
+    let (reg1, idx1) = append_or_find_handle(loaded, "id-3")
+    assert idx1 == 2u64
+    assert reg1.len() == 3u64
+    let (reg2, idx2) = append_or_find_handle(reg1, "id-2")
+    assert idx2 == 1u64
+    assert reg2.len() == 3u64
 }
