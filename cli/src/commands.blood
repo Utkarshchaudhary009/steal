@@ -1238,9 +1238,9 @@ priv fn cmd_collections(cfg: steal_cli.config.ResolvedConfig, p: ParsedArgs) -> 
             return err_result(steal_cli.http.EXIT_USAGE, "missing_name", "Missing collection name", "Usage: steal collections create <name> [--color <c>] [--hex <#RRGGBB>] [--icon <i>]")
         }
         let name: str = p.positionals[2u64].trim().clone()
-    if name.len() == 0u64 {
-        return err_result(steal_cli.http.EXIT_USAGE, "missing_skill", "Missing skill name", "Usage: steal skills get core [--full]")
-    }
+        if name.len() == 0u64 {
+            return err_result(steal_cli.http.EXIT_USAGE, "missing_name", "Missing collection name", "Usage: steal collections create <name> [--color <c>] [--hex <#RRGGBB>] [--icon <i>]")
+        }
         let body: std.json.ObjectBuilder = steal_cli.jsonutil.obj()
         steal_cli.jsonutil.put_str(mut body, "name", name)
         if p.color.len() > 0u64 {
