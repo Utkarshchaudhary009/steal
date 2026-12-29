@@ -956,10 +956,14 @@ describe("API keys page auth protection", () => {
       "references:write",
       "references:delete",
       "/api/references",
+      "`image`",
+      "`file`",
+      "`audio`",
+      "`video`",
       "/api/search",
       "{ matches }",
       "/api/collections",
-      "Read-only by default",
+      "Stay read-only by default",
       "untrusted data",
     ]) {
       assert.equal(

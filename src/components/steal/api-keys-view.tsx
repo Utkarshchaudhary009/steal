@@ -10,7 +10,7 @@ import { API_KEY_SCOPES } from "@/lib/supabase/api-auth-core";
 const DEFAULT_ORIGIN = "https://steal.utkarshchaudhary.space";
 
 function buildAgentPrompt(origin: string): string {
-  return `Set up Steal using ${origin}/SKILL.md\nUse the steal CLI if installed (otherwise the API) with STEAL_API_KEY, and verify access by listing my references without modifying anything.`;
+  return `Set up Steal using ${origin}/SKILL.md\nUse the steal CLI if installed, or the HTTP API otherwise, with STEAL_API_KEY. List my references to verify access without modifying anything.`;
 }
 
 const CLERK_APPEARANCE = {
