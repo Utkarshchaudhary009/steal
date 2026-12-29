@@ -1,8 +1,9 @@
 "use client";
 
-import { APIKeys, useClerk, useUser } from "@clerk/nextjs";
-import { ArrowLeft, Check, Copy, KeyRound, Terminal } from "lucide-react";
+import { APIKeys, useUser } from "@clerk/nextjs";
+import { ArrowLeft, Check, Copy, Terminal } from "lucide-react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import { API_KEY_SCOPES } from "@/lib/supabase/api-auth-core";
 
@@ -153,7 +154,13 @@ function CliSetupSnippet() {
 
 function ClerkApiKeysPanel() {
   const { isLoaded, isSignedIn } = useUser();
-  const clerk = useClerk();
+  const router = useRouter();
+
+  useEffect(() => {
+    if (isLoaded && !isSignedIn) {
+      router.replace("/");
+    }
+  }, [isLoaded, isSignedIn, router]);
 
   if (!isLoaded) {
     return (
@@ -167,30 +174,7 @@ function ClerkApiKeysPanel() {
   }
 
   if (!isSignedIn) {
-    return (
-      <section
-        aria-label="Sign in required"
-        className="rounded-[24px] border border-[#e6dfd1] bg-[#fbf8f2] p-6 text-center sm:p-8"
-      >
-        <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-full border border-[#e6dfd1] bg-[#f3ecde] text-[#181614]">
-          <KeyRound className="h-5 w-5" aria-hidden="true" />
-        </div>
-        <h2 className="mt-4 text-base font-semibold text-[#181614]">
-          Sign in to manage API keys
-        </h2>
-        <p className="mx-auto mt-1.5 max-w-sm text-sm text-[#575045]">
-          API keys are scoped to your personal Steal account and can be revoked
-          at any time.
-        </p>
-        <button
-          type="button"
-          onClick={() => clerk.openSignIn()}
-          className="mt-5 inline-flex min-h-[44px] items-center justify-center rounded-full bg-[#181614] px-5 text-sm font-semibold text-[#fbf8f2] transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#181614]/40 focus-visible:ring-offset-2 focus-visible:ring-offset-[#fbf8f2]"
-        >
-          Sign in
-        </button>
-      </section>
-    );
+    return null;
   }
 
   return (
@@ -204,12 +188,8 @@ function ClerkApiKeysPanel() {
 }
 
 export function ApiKeysView({
-  clerkEnabled,
-  supabaseEnabled,
   serviceRoleEnabled,
 }: {
-  clerkEnabled: boolean;
-  supabaseEnabled: boolean;
   serviceRoleEnabled: boolean;
 }) {
   return (
@@ -235,37 +215,7 @@ export function ApiKeysView({
           </p>
         </div>
 
-        {!clerkEnabled || !supabaseEnabled ? (
-          <div className="space-y-6">
-            <section
-              aria-label="Local mode notice"
-              className="rounded-[24px] border border-[#e6dfd1] bg-[#fbf8f2] p-6"
-            >
-              <div className="flex items-start gap-3">
-                <span
-                  aria-hidden="true"
-                  className="mt-1.5 h-2.5 w-2.5 shrink-0 rounded-full bg-[#d6b22d]"
-                />
-                <div className="space-y-1.5">
-                  <h2 className="text-sm font-semibold text-[#181614]">
-                    Local mode is active
-                  </h2>
-                  <p className="text-sm text-[#575045]">
-                    Configure Clerk and Supabase environment variables to enable
-                    account sign-in and personal API keys.
-                  </p>
-                </div>
-              </div>
-              <Link
-                href="/"
-                className="mt-5 inline-flex min-h-[44px] items-center justify-center rounded-full border border-[#e2d9c8] bg-white px-4 text-sm font-medium text-[#181614] hover:bg-[#f3ecde] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#181614]/30"
-              >
-                Back to library
-              </Link>
-            </section>
-            <CliSetupSnippet />
-          </div>
-        ) : !serviceRoleEnabled ? (
+        {!serviceRoleEnabled ? (
           <div className="space-y-6">
             <section
               aria-label="Server configuration notice"

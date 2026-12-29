@@ -911,6 +911,30 @@ describe("repository service-role ownership hardening", () => {
   });
 });
 
+describe("API keys page auth protection", () => {
+  it("proxy.ts and /api-keys page block unauthenticated and local-mode access with 404", () => {
+    const proxySrc = readFileSync("src/proxy.ts", "utf8");
+    assert.match(proxySrc, /createRouteMatcher\(\["\/api-keys\(\.\*\)"\]\)/);
+    assert.match(proxySrc, /isApiKeysRoute\(req\)/);
+    assert.match(proxySrc, /isSupabaseConfigured\(\)/);
+    assert.match(proxySrc, /status:\s*404/);
+    assert.match(proxySrc, /"Cache-Control":\s*"private, no-store"/);
+
+    const pageSrc = readFileSync("src/app/api-keys/page.tsx", "utf8");
+    assert.match(pageSrc, /await connection\(\)/);
+    assert.match(pageSrc, /await auth\(\)/);
+    assert.match(pageSrc, /notFound\(\)/);
+
+    const viewSrc = readFileSync(
+      "src/components/steal/api-keys-view.tsx",
+      "utf8",
+    );
+    assert.match(viewSrc, /router\.replace\("\/"\)/);
+    assert.equal(viewSrc.includes("Sign in to manage API keys"), false);
+    assert.equal(viewSrc.includes("Local mode is active"), false);
+  });
+});
+
 describe("API routes declare requiredScope", () => {
   it("every requireAuthenticatedSupabase call specifies a references:* scope", () => {
     const routeFiles = [
