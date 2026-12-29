@@ -118,6 +118,17 @@ pub fn write_private_file(dir: str, path: str, content: str) -> Result<(), str> 
     chmod_mode(path, "600")
 }
 
+pub fn validate_api_url(raw: str) -> Result<str, str> {
+    let clean: str = steal_cli.url_guard.strip_trailing_slash(raw.trim().clone())
+    if steal_cli.url_guard.has_query_or_fragment(clean) {
+        return .Err("invalid API URL: must not contain query string or fragment")
+    }
+    match steal_cli.url_guard.validate_service_endpoint(clean) {
+        .Ok(u) => .Ok(steal_cli.url_guard.strip_trailing_slash(u)),
+        .Err(err) => .Err("invalid API URL (${steal_cli.url_guard.error_code(err)}): use public https:// or loopback http://"),
+    }
+}
+
 pub fn resolve_config(profile_flag: str, api_url_flag: str) -> Result<ResolvedConfig, str> needs { std.sys.Env, std.sys.Fs } {
     let profile_env: str = env_trimmed("STEAL_PROFILE")
     let profile: str = if profile_flag.trim().len() > 0u64 {
@@ -164,14 +175,7 @@ pub fn resolve_config(profile_flag: str, api_url_flag: str) -> Result<ResolvedCo
         raw_url = DEFAULT_API_URL.clone()
         url_src = "default"
     }
-    let clean_url: str = steal_cli.url_guard.strip_trailing_slash(raw_url)
-    if steal_cli.url_guard.has_query_or_fragment(clean_url) {
-        return .Err("invalid API URL: must not contain query string or fragment")
-    }
-    match steal_cli.url_guard.validate_service_endpoint(clean_url) {
-        .Ok(u) => clean_url = steal_cli.url_guard.strip_trailing_slash(u),
-        .Err(err) => return .Err("invalid API URL (${steal_cli.url_guard.error_code(err)}): use public https:// or loopback http://"),
-    }
+    let clean_url: str = validate_api_url(raw_url)?
 
     let clean_file_url: str = steal_cli.url_guard.strip_trailing_slash(file_url)
     let env_key: str = env_trimmed("STEAL_API_KEY")
@@ -214,8 +218,9 @@ pub fn urls_same_origin_base(a: str, b: str) -> bool {
 }
 
 pub fn save_config(cfg: ResolvedConfig, api_url: str, api_key: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let clean_url: str = validate_api_url(api_url)?
     let o: std.json.ObjectBuilder = steal_cli.jsonutil.obj()
-    steal_cli.jsonutil.put_str(mut o, "api_url", steal_cli.url_guard.strip_trailing_slash(api_url))
+    steal_cli.jsonutil.put_str(mut o, "api_url", clean_url)
     if api_key.len() > 0u64 {
         steal_cli.jsonutil.put_str(mut o, "api_key", api_key)
     }
@@ -235,18 +240,23 @@ pub fn save_handles(cfg: ResolvedConfig, ids: Vec<str>) -> Result<(), str> needs
     write_private_file(cfg.config_dir, cfg.handles_path, body)
 }
 
+pub fn handles_for_origin(raw: str, active_api_url: str) -> Vec<str> {
+    if active_api_url.trim().len() == 0u64 { return Vec.new() }
+    match steal_cli.jsonutil.parse(raw) {
+        .Some(v) => {
+            // Scope cached handles strictly to the active API origin.
+            if !urls_same_origin_base(steal_cli.jsonutil.str_or_empty(v, "api_url"), active_api_url) {
+                return Vec.new()
+            }
+            steal_cli.jsonutil.str_vec_field(v, "ids")
+        },
+        .None => Vec.new(),
+    }
+}
+
 pub fn load_handles(cfg: ResolvedConfig) -> Vec<str> needs { std.sys.Fs } {
     match read_text_opt(cfg.handles_path) {
-        .Some(raw) => match steal_cli.jsonutil.parse(raw) {
-            .Some(v) => {
-                // Scope cached handles strictly to the active API origin.
-                if steal_cli.jsonutil.str_or_empty(v, "api_url") != cfg.api_url {
-                    return Vec.new()
-                }
-                steal_cli.jsonutil.str_vec_field(v, "ids")
-            },
-            .None => Vec.new(),
-        },
+        .Some(raw) => handles_for_origin(raw, cfg.api_url),
         .None => Vec.new(),
     }
 }
@@ -302,4 +312,18 @@ test "profile api key and handle parsing" {
     assert mask_secret("ak_secret_value") == "set (15 chars)"
     assert urls_same_origin_base("https://Example.COM/", "https://example.com")
     assert !urls_same_origin_base("https://a.example.com", "https://b.example.com")
+
+    assert validate_api_url("https://Example.COM/") == .Ok("https://Example.COM")
+    assert validate_api_url("http://127.0.0.1:4096/") == .Ok("http://127.0.0.1:4096")
+    assert validate_api_url("http://example.com").is_err()
+    assert validate_api_url("https://example.com?foo=bar").is_err()
+    assert validate_api_url("https://example.com#frag").is_err()
+    assert validate_api_url("https://user:pass@example.com").is_err()
+
+    let hjson: str = "{\"api_url\":\"https://Example.COM/\",\"ids\":[\"id-1\",\"id-2\"]}"
+    let loaded: Vec<str> = handles_for_origin(hjson, "https://example.com")
+    assert loaded.len() == 2u64
+    assert loaded[0u64] == "id-1"
+    assert handles_for_origin(hjson, "https://other.example.com").len() == 0u64
+    assert handles_for_origin("{\"api_url\":\"\",\"ids\":[\"id-1\"]}", "").len() == 0u64
 }

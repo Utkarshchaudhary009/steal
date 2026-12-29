@@ -4,6 +4,7 @@ pub struct ParsedArgs {
     pub json: bool,
     pub wrap_untrusted: bool,
     pub raw_output: bool,
+    pub full: bool,
     pub help: bool,
     pub version: bool,
     pub yes: bool,
@@ -48,6 +49,7 @@ priv fn empty_parsed() -> ParsedArgs {
         json: false,
         wrap_untrusted: false,
         raw_output: false,
+        full: false,
         help: false,
         version: false,
         yes: false,
@@ -211,6 +213,11 @@ pub fn parse_args(args: Vec<str>) -> ParsedArgs {
             i += 1u64
             continue
         }
+        if a == "--full" {
+            p.full = true
+            i += 1u64
+            continue
+        }
         if a == "-h" || a == "--help" {
             p.help = true
             i += 1u64
@@ -307,7 +314,7 @@ pub fn is_valid_color(c: str) -> bool {
 }
 
 pub fn help_text() -> str {
-    "steal ${steal_cli.config.CLI_VERSION} — personal inspiration library CLI\n\nWorkflow:\n  1. Check setup:  steal auth status   (or set STEAL_API_KEY)\n  2. Find items:   steal search \"design systems\"  |  steal list\n  3. Inspect one:  steal show @r1 [--lens brief]\n  4. Save fast:    steal add https://example.com  |  steal add \"quick thought\"\n\nCommands:\n  auth status                          Check API URL, key source, and connectivity\n  auth login [--no-verify]             Read API key from stdin and store with 0600 mode\n  auth logout                          Remove stored API key from active profile\n  list [--collection <id|name>] [--kind <k>] [--limit <1..100>]\n                                       List recent references (caches @r1..@rN handles)\n  search <query> [--kind <k>] [--collection <id|name>] [--limit <1..50>]\n                                       Evidence-backed search (server cap: 50)\n  show <@rN|id|prefix> [--lens <name>] Show full reference details or one lens\n  add <url|text> [--title] [--note] [--why] [--collection] [--kind]\n                                       Capture a link or note (no tags required)\n  edit <@rN|id|prefix> [--title] [--note] [--why] [--quote] [--url] [--collection]\n                                       Update an existing reference\n  rm <@rN|id|prefix> --yes             Delete a reference (requires --yes)\n  collections [list]                   List collections\n  collections create <name> [--color <c>] [--hex <#RRGGBB>] [--icon <i>]\n  collections rm <id|name> --yes       Delete a collection (requires --yes)\n  doctor                               Run connectivity, config, and auth checks\n  batch [--bail]                       Run NDJSON command arrays from stdin\n  version                              Print version\n  help                                 Print this help\n\nGlobal flags:\n  --json              Emit deterministic { ok, data, error } JSON envelope\n  --api-url <url>     Override API base URL (default: ${steal_cli.config.DEFAULT_API_URL})\n  --profile <name>    Config profile name (default: default)\n  --max-output <n>    Truncate human output to n bytes (UTF-8 safe)\n  --wrap-untrusted    Wrap external/extracted text in <untrusted_source> tags\n  --raw               Print unformatted text in show (no untrusted wrappers)\n\nEnvironment:\n  STEAL_API_KEY       Bearer API key (preferred for agents/CI; never pass as flag)\n  STEAL_API_URL       API base URL (public https:// or loopback http://)\n  STEAL_PROFILE       Active profile name\n  STEAL_CONFIG_DIR    Override config directory\n\nExit codes:\n  0 ok · 1 runtime/API · 2 usage/config · 3 not found · 4 auth/scope · 5 conflict\n"
+    "steal ${steal_cli.config.CLI_VERSION} — personal inspiration library CLI\n\nAgent skill docs (embedded, no auth required):\n  steal skills get core [--full]       Quickstart loop, --json contract, exit codes, safety rules\n\nWorkflow:\n  1. Check setup:  steal auth status   (or set STEAL_API_KEY)\n  2. Find items:   steal search \"design systems\"  |  steal list\n  3. Inspect one:  steal show @r1 [--lens brief]\n  4. Save fast:    steal add https://example.com  |  steal add \"quick thought\"\n\nCommands:\n  skills [list]                        List embedded skill documents\n  skills get <name> [--full]           Print embedded skill markdown (e.g. core)\n  skills path                          Show installed/expected SKILL.md path\n  auth status                          Check API URL, key source, and connectivity\n  auth login [--no-verify]             Read API key from stdin and store with 0600 mode\n  auth logout                          Remove stored API key from active profile\n  list [--collection <id|name>] [--kind <k>] [--limit <1..100>]\n                                       List recent references (caches @r1..@rN handles)\n  search <query> [--kind <k>] [--collection <id|name>] [--limit <1..50>]\n                                       Evidence-backed search (server cap: 50)\n  show <@rN|id|prefix> [--lens <name>] Show full reference details or one lens\n  add <url|text> [--title] [--note] [--why] [--collection] [--kind]\n                                       Capture a link or note (no tags required)\n  edit <@rN|id|prefix> [--title] [--note] [--why] [--quote] [--url] [--collection]\n                                       Update an existing reference\n  rm <@rN|id|prefix> --yes             Delete a reference (requires --yes)\n  collections [list]                   List collections\n  collections create <name> [--color <c>] [--hex <#RRGGBB>] [--icon <i>]\n  collections rm <id|name> --yes       Delete a collection (requires --yes)\n  doctor                               Run connectivity, config, and auth checks\n  batch [--bail]                       Run NDJSON command arrays from stdin\n  version                              Print version\n  help                                 Print this help\n\nGlobal flags:\n  --json              Emit deterministic { ok, data, error } JSON envelope\n  --api-url <url>     Override API base URL (default: ${steal_cli.config.DEFAULT_API_URL})\n  --profile <name>    Config profile name (default: default)\n  --max-output <n>    Truncate human output to n bytes (UTF-8 safe)\n  --wrap-untrusted    Wrap external/extracted text in <untrusted_source> tags\n  --raw               Print unformatted text in show (no untrusted wrappers)\n\nEnvironment:\n  STEAL_API_KEY       Bearer API key (preferred for agents/CI; never pass as flag)\n  STEAL_API_URL       API base URL (public https:// or loopback http://)\n  STEAL_PROFILE       Active profile name\n  STEAL_CONFIG_DIR    Override config directory\n\nExit codes:\n  0 ok · 1 runtime/API · 2 usage/config · 3 not found · 4 auth/scope · 5 conflict\n"
 }
 
 priv fn ok_result(move data: std.json.Value, human: str, max_output: u64) -> CmdResult {
@@ -383,8 +390,34 @@ priv fn lookup_collection_name(cols: std.json.Value, id: str) -> str {
     ""
 }
 
-priv fn resolve_collection_id(cfg: steal_cli.config.ResolvedConfig, selector: str) -> Result<str, CmdResult> needs { std.sys.Fs, std.sys.Process } {
+pub fn validate_collection_selector(selector: str) -> Result<str, str> {
     let sel: str = selector.trim().clone()
+    if sel.len() == 0u64 {
+        return .Err("Collection selector cannot be empty")
+    }
+    .Ok(sel)
+}
+
+pub fn validate_rm_target_count(positional_len: u64) -> Result<(), str> {
+    if positional_len < 2u64 {
+        return .Err("missing_target")
+    }
+    if positional_len > 2u64 {
+        return .Err("too_many_targets")
+    }
+    .Ok(())
+}
+
+priv fn resolve_collection_id(cfg: steal_cli.config.ResolvedConfig, selector: str) -> Result<str, CmdResult> needs { std.sys.Fs, std.sys.Process } {
+    let sel: str = match validate_collection_selector(selector) {
+        .Ok(s) => s,
+        .Err(msg) => return .Err(err_result(
+            steal_cli.http.EXIT_USAGE,
+            "invalid_collection",
+            msg,
+            "Pass a collection name, UUID, or 'unsorted'.",
+        )),
+    }
     let sel_low: str = to_lower_ascii(sel)
     if sel_low == "unsorted" {
         let cols: std.json.Value = fetch_collections(cfg)?
@@ -636,8 +669,18 @@ priv fn cmd_auth_login(cfg: steal_cli.config.ResolvedConfig, p: ParsedArgs) -> C
     )
 }
 
+pub fn logout_keep_url(file_url: str, active_url: str) -> str {
+    if file_url.trim().len() > 0u64 {
+        match steal_cli.config.validate_api_url(file_url) {
+            .Ok(clean) => return clean,
+            .Err(_) => (),
+        }
+    }
+    active_url.clone()
+}
+
 priv fn cmd_auth_logout(cfg: steal_cli.config.ResolvedConfig) -> CmdResult needs { std.sys.Fs, std.sys.Process } {
-    let keep_url: str = if cfg.file_url.len() > 0u64 { cfg.file_url } else { cfg.api_url }
+    let keep_url: str = logout_keep_url(cfg.file_url, cfg.api_url)
     match steal_cli.config.save_config(cfg, keep_url, "") {
         .Ok(_) => (),
         .Err(err) => return err_result(steal_cli.http.EXIT_RUNTIME, "config_write_failed", err, ""),
@@ -758,7 +801,7 @@ priv fn cmd_list(cfg: steal_cli.config.ResolvedConfig, p: ParsedArgs) -> CmdResu
         return err_result(steal_cli.http.EXIT_USAGE, "invalid_kind", "Invalid kind '${p.kind}'", "Valid kinds: link, note, image, file, audio, video.")
     }
     let col_filter: str = ""
-    if p.collection.len() > 0u64 {
+    if p.has_collection {
         col_filter = match resolve_collection_id(cfg, p.collection) {
             .Ok(cid) => cid,
             .Err(r) => return r,
@@ -839,7 +882,7 @@ priv fn cmd_search(cfg: steal_cli.config.ResolvedConfig, p: ParsedArgs) -> CmdRe
     if p.kind.len() > 0u64 {
         qs = "${qs}&kind=${steal_cli.url_guard.percent_encode(p.kind)}"
     }
-    if p.collection.len() > 0u64 {
+    if p.has_collection {
         let col_id: str = match resolve_collection_id(cfg, p.collection) {
             .Ok(cid) => cid,
             .Err(r) => return r,
@@ -1019,7 +1062,7 @@ priv fn cmd_add(cfg: steal_cli.config.ResolvedConfig, p: ParsedArgs) -> CmdResul
     if note_val.len() > 0u64 { steal_cli.jsonutil.put_str(mut body, "note", note_val) }
     if p.has_why { steal_cli.jsonutil.put_str(mut body, "why", p.why) }
     if url_val.len() > 0u64 { steal_cli.jsonutil.put_str(mut body, "url", url_val) }
-    if p.collection.len() > 0u64 {
+    if p.has_collection {
         let col_id: str = match resolve_collection_id(cfg, p.collection) {
             .Ok(cid) => cid,
             .Err(r) => return r,
@@ -1126,8 +1169,19 @@ priv fn cmd_edit(cfg: steal_cli.config.ResolvedConfig, p: ParsedArgs) -> CmdResu
 }
 
 priv fn cmd_rm(cfg: steal_cli.config.ResolvedConfig, p: ParsedArgs) -> CmdResult needs { std.sys.Fs, std.sys.Process } {
-    if p.positionals.len() < 2u64 {
-        return err_result(steal_cli.http.EXIT_USAGE, "missing_target", "Missing reference handle or ID", "Usage: steal rm <@rN|id|prefix> --yes")
+    match validate_rm_target_count(p.positionals.len()) {
+        .Ok(_) => (),
+        .Err(code) => {
+            if code == "missing_target" {
+                return err_result(steal_cli.http.EXIT_USAGE, "missing_target", "Missing reference handle or ID", "Usage: steal rm <@rN|id|prefix> --yes")
+            }
+            return err_result(
+                steal_cli.http.EXIT_USAGE,
+                "too_many_targets",
+                "steal rm accepts exactly one target per invocation",
+                "Pass one handle or ID: steal rm <@rN|id|prefix> --yes",
+            )
+        },
     }
     if !p.yes {
         return err_result(
@@ -1184,6 +1238,9 @@ priv fn cmd_collections(cfg: steal_cli.config.ResolvedConfig, p: ParsedArgs) -> 
             return err_result(steal_cli.http.EXIT_USAGE, "missing_name", "Missing collection name", "Usage: steal collections create <name> [--color <c>] [--hex <#RRGGBB>] [--icon <i>]")
         }
         let name: str = p.positionals[2u64].trim().clone()
+    if name.len() == 0u64 {
+        return err_result(steal_cli.http.EXIT_USAGE, "missing_skill", "Missing skill name", "Usage: steal skills get core [--full]")
+    }
         let body: std.json.ObjectBuilder = steal_cli.jsonutil.obj()
         steal_cli.jsonutil.put_str(mut body, "name", name)
         if p.color.len() > 0u64 {
@@ -1224,6 +1281,14 @@ priv fn cmd_collections(cfg: steal_cli.config.ResolvedConfig, p: ParsedArgs) -> 
     if sub == "rm" {
         if p.positionals.len() < 3u64 {
             return err_result(steal_cli.http.EXIT_USAGE, "missing_target", "Missing collection ID or name", "Usage: steal collections rm <id|name> --yes")
+        }
+        if p.positionals.len() > 3u64 {
+            return err_result(
+                steal_cli.http.EXIT_USAGE,
+                "too_many_targets",
+                "steal collections rm accepts exactly one target per invocation",
+                "Pass one collection ID or name: steal collections rm <id|name> --yes",
+            )
         }
         if !p.yes {
             return err_result(
@@ -1370,6 +1435,92 @@ priv fn cmd_batch(parent: ParsedArgs) -> CmdResult needs { std.sys.Env, std.sys.
     }
 }
 
+priv fn cmd_skills_list(p: ParsedArgs) -> CmdResult {
+    if p.positionals.len() > 2u64 {
+        return err_result(steal_cli.http.EXIT_USAGE, "too_many_args", "steal skills list takes no extra arguments", "Usage: steal skills list")
+    }
+    let items: Vec<steal_cli.skills.SkillInfo> = steal_cli.skills.list_skills()
+    let lines: Vec<str> = Vec.new()
+    let json_items: buf<std.json.Value> = steal_cli.jsonutil.arr()
+    for i in 0..items.len() {
+        let s: steal_cli.skills.SkillInfo = items[i]
+        let full_tag: str = if s.has_full { " [--full]" } else { "" }
+        lines.push("${s.name}${full_tag}  ${s.summary}")
+        let o: std.json.ObjectBuilder = steal_cli.jsonutil.obj()
+        steal_cli.jsonutil.put_str(mut o, "name", s.name)
+        steal_cli.jsonutil.put_str(mut o, "summary", s.summary)
+        steal_cli.jsonutil.put_bool(mut o, "has_full", s.has_full)
+        steal_cli.jsonutil.push_value(mut json_items, steal_cli.jsonutil.finish(move o))
+    }
+    let d: std.json.ObjectBuilder = steal_cli.jsonutil.obj()
+    steal_cli.jsonutil.put_u64(mut d, "count", items.len())
+    steal_cli.jsonutil.put_value(mut d, "skills", steal_cli.jsonutil.list(move json_items))
+    ok_result(steal_cli.jsonutil.finish(move d), std.text.join(lines, "\n"), p.max_output)
+}
+
+priv fn cmd_skills_get(p: ParsedArgs) -> CmdResult {
+    if p.positionals.len() < 3u64 {
+        return err_result(steal_cli.http.EXIT_USAGE, "missing_skill", "Missing skill name", "Usage: steal skills get core [--full]")
+    }
+    if p.positionals.len() > 3u64 {
+        return err_result(steal_cli.http.EXIT_USAGE, "too_many_args", "steal skills get accepts exactly one skill name", "Usage: steal skills get core [--full]")
+    }
+    let name: str = p.positionals[2u64].trim().clone()
+    if name.len() == 0u64 {
+        return err_result(steal_cli.http.EXIT_USAGE, "missing_skill", "Missing skill name", "Usage: steal skills get core [--full]")
+    }
+    let doc: str = match steal_cli.skills.get_skill_doc(name, p.full) {
+        .Some(content) => content,
+        .None => return err_result(
+            steal_cli.http.EXIT_NOT_FOUND,
+            "skill_not_found",
+            "Skill '${name}' not found",
+            "Run `steal skills list` to see embedded skills.",
+        ),
+    }
+    let d: std.json.ObjectBuilder = steal_cli.jsonutil.obj()
+    steal_cli.jsonutil.put_str(mut d, "name", to_lower_ascii(name))
+    steal_cli.jsonutil.put_bool(mut d, "full", p.full)
+    steal_cli.jsonutil.put_str(mut d, "content", doc)
+    ok_result(steal_cli.jsonutil.finish(move d), doc, p.max_output)
+}
+
+priv fn cmd_skills(p: ParsedArgs) -> CmdResult needs { std.sys.Env, std.sys.Fs } {
+    let sub: str = if p.positionals.len() >= 2u64 { p.positionals[1u64] } else { "list" }
+    if sub == "list" {
+        return cmd_skills_list(p)
+    }
+    if sub == "get" {
+        return cmd_skills_get(p)
+    }
+    if sub == "path" {
+        if p.positionals.len() > 2u64 {
+            return err_result(steal_cli.http.EXIT_USAGE, "too_many_args", "steal skills path takes no extra arguments", "Usage: steal skills path")
+        }
+        let report: steal_cli.skills.SkillPathReport = steal_cli.skills.find_skill_path()
+        let json_cands: buf<std.json.Value> = steal_cli.jsonutil.arr()
+        for i in 0..report.candidates.len() {
+            steal_cli.jsonutil.push_str(mut json_cands, report.candidates[i])
+        }
+        let d: std.json.ObjectBuilder = steal_cli.jsonutil.obj()
+        steal_cli.jsonutil.put_bool(mut d, "installed", report.installed)
+        if report.installed {
+            steal_cli.jsonutil.put_str(mut d, "path", report.path)
+        } else {
+            steal_cli.jsonutil.put_null(mut d, "path")
+        }
+        steal_cli.jsonutil.put_str(mut d, "expected_path", report.expected_path)
+        steal_cli.jsonutil.put_value(mut d, "candidates", steal_cli.jsonutil.list(move json_cands))
+        let human: str = if report.installed {
+            report.path.clone()
+        } else {
+            "not installed (expected: ${report.expected_path})"
+        }
+        return ok_result(steal_cli.jsonutil.finish(move d), human, p.max_output)
+    }
+    err_result(steal_cli.http.EXIT_USAGE, "unknown_subcommand", "Unknown skills subcommand '${sub}'", "Valid subcommands: list, get, path.")
+}
+
 priv fn dispatch_single(p: ParsedArgs, in_batch: bool) -> CmdResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     if p.has_secret_flag {
         return err_result(
@@ -1404,6 +1555,9 @@ priv fn dispatch_single(p: ParsedArgs, in_batch: bool) -> CmdResult needs { std.
         steal_cli.jsonutil.put_str(mut d, "version", steal_cli.config.CLI_VERSION)
         steal_cli.jsonutil.put_str(mut d, "help", help_text())
         return ok_result(steal_cli.jsonutil.finish(move d), help_text(), 0u64)
+    }
+    if cmd == "skills" {
+        return cmd_skills(p)
     }
     if cmd == "batch" {
         if in_batch {
@@ -1522,4 +1676,93 @@ test "parse_batch_argv accepts arrays and objects and rejects bad lines" {
     assert parse_batch_argv("{\"nope\":1}").is_err()
     assert parse_batch_argv("[1,2]").is_err()
     assert parse_batch_argv("not json").is_err()
+}
+
+test "skills commands, rm arity guard, and collection selector guard" {
+    // rm rejects missing and extra targets
+    assert validate_rm_target_count(1u64).is_err()
+    assert validate_rm_target_count(2u64).is_ok()
+    assert validate_rm_target_count(3u64).is_err()
+
+    // collection selector rejects empty and whitespace-only values
+    assert validate_collection_selector("").is_err()
+    assert validate_collection_selector("   \t ").is_err()
+    assert validate_collection_selector("  Design ") == .Ok("Design")
+
+    // --full parses cleanly
+    let fa: Vec<str> = Vec.new()
+    fa.push("skills")
+    fa.push("get")
+    fa.push("core")
+    fa.push("--full")
+    fa.push("--json")
+    let pf: ParsedArgs = parse_args(fa)
+    assert pf.full
+    assert pf.json
+    assert pf.parse_error == ""
+
+    // help points to steal skills get core
+    assert help_text().contains("steal skills get core")
+
+    // skills list returns core in ok envelope
+    let la: Vec<str> = Vec.new()
+    la.push("skills")
+    la.push("list")
+    let lr: CmdResult = cmd_skills_list(parse_args(la))
+    assert lr.exit_code == steal_cli.http.EXIT_OK
+    assert lr.json_out.contains("\"core\"")
+    assert lr.stdout.contains("core")
+
+    // skills get core (summary) and --full
+    let ca: Vec<str> = Vec.new()
+    ca.push("skills")
+    ca.push("get")
+    ca.push("core")
+    let cr: CmdResult = cmd_skills_get(parse_args(ca))
+    assert cr.exit_code == steal_cli.http.EXIT_OK
+    assert cr.json_out.contains("\"full\":false")
+    assert cr.stdout.contains("Core loop")
+
+    let cfa: Vec<str> = Vec.new()
+    cfa.push("skills")
+    cfa.push("get")
+    cfa.push("core")
+    cfa.push("--full")
+    let cfr: CmdResult = cmd_skills_get(parse_args(cfa))
+    assert cfr.exit_code == steal_cli.http.EXIT_OK
+    assert cfr.json_out.contains("\"full\":true")
+    assert cfr.stdout.len() > cr.stdout.len()
+
+    // skills get --max-output truncates human output
+    let ma: Vec<str> = Vec.new()
+    ma.push("skills")
+    ma.push("get")
+    ma.push("core")
+    ma.push("--max-output")
+    ma.push("60")
+    let mr: CmdResult = cmd_skills_get(parse_args(ma))
+    assert mr.exit_code == steal_cli.http.EXIT_OK
+    assert mr.stdout.len() <= 60u64
+
+    // unknown skill returns exit 3; empty skill name returns exit 2
+    let ea: Vec<str> = Vec.new()
+    ea.push("skills")
+    ea.push("get")
+    ea.push("   ")
+    let er: CmdResult = cmd_skills_get(parse_args(ea))
+    assert er.exit_code == steal_cli.http.EXIT_USAGE
+    assert er.stderr.contains("missing_skill")
+
+    let ua: Vec<str> = Vec.new()
+    ua.push("skills")
+    ua.push("get")
+    ua.push("missing")
+    let ur: CmdResult = cmd_skills_get(parse_args(ua))
+    assert ur.exit_code == steal_cli.http.EXIT_NOT_FOUND
+    assert ur.stderr.contains("skill_not_found")
+    assert ur.json_out.contains("\"skill_not_found\"")
+
+    // logout falls back to active_url when stored file_url is invalid
+    assert logout_keep_url("http://legacy.example.com", "https://steal.example.com") == "https://steal.example.com"
+    assert logout_keep_url("https://custom.example.com/", "https://steal.example.com") == "https://custom.example.com"
 }
