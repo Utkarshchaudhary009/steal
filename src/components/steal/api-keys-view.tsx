@@ -1,7 +1,7 @@
 "use client";
 
 import { APIKeys, useUser } from "@clerk/nextjs";
-import { ArrowLeft, Check, Copy, Terminal } from "lucide-react";
+import { ArrowLeft, Check, Copy, ExternalLink, Sparkles } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
@@ -9,10 +9,8 @@ import { API_KEY_SCOPES } from "@/lib/supabase/api-auth-core";
 
 const DEFAULT_ORIGIN = "https://steal.utkarshchaudhary.space";
 
-function buildCliSnippet(origin: string): string {
-  return `export STEAL_API_KEY="YOUR_API_KEY"
-curl -H "Authorization: Bearer $STEAL_API_KEY" \\
-  "${origin}/api/references"`;
+function buildAgentPrompt(origin: string): string {
+  return `Set up Steal using ${origin}/SKILL.md\nUse the steal CLI if installed (otherwise the API) with STEAL_API_KEY, and verify access by listing my references without modifying anything.`;
 }
 
 const CLERK_APPEARANCE = {
@@ -45,7 +43,7 @@ const CLERK_APPEARANCE = {
   },
 } as const;
 
-function CliSetupSnippet() {
+function AgentPromptSetup() {
   const [origin, setOrigin] = useState(DEFAULT_ORIGIN);
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState(false);
@@ -60,11 +58,11 @@ function CliSetupSnippet() {
     };
   }, []);
 
-  const snippet = buildCliSnippet(origin);
+  const prompt = buildAgentPrompt(origin);
 
   async function handleCopy() {
     try {
-      await navigator.clipboard.writeText(snippet);
+      await navigator.clipboard.writeText(prompt);
       setCopyError(false);
       setCopied(true);
       if (resetTimerRef.current !== null) {
@@ -81,23 +79,28 @@ function CliSetupSnippet() {
 
   return (
     <section
-      aria-labelledby="cli-setup-heading"
+      aria-labelledby="agent-setup-heading"
       className="rounded-[24px] border border-[#e6dfd1] bg-[#fbf8f2] p-5 shadow-[0_10px_28px_-22px_rgba(24,20,14,0.25)]"
     >
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
-          <Terminal className="h-4 w-4 text-[#575045]" aria-hidden="true" />
-          <h2
-            id="cli-setup-heading"
-            className="text-sm font-semibold text-[#181614]"
-          >
-            CLI &amp; agent setup
-          </h2>
+        <div className="space-y-0.5">
+          <div className="flex items-center gap-2">
+            <Sparkles className="h-4 w-4 text-[#575045]" aria-hidden="true" />
+            <h2
+              id="agent-setup-heading"
+              className="text-sm font-semibold text-[#181614]"
+            >
+              Agent setup
+            </h2>
+          </div>
+          <p className="text-xs text-[#575045]">
+            Paste this prompt into Claude Code, Cursor, Codex, or any AI agent.
+          </p>
         </div>
         <button
           type="button"
           onClick={handleCopy}
-          aria-label={copied ? "Copied CLI snippet" : "Copy CLI snippet"}
+          aria-label={copied ? "Copied agent prompt" : "Copy agent prompt"}
           className="inline-flex min-h-[44px] items-center gap-1.5 rounded-full border border-[#e2d9c8] bg-white px-3.5 text-xs font-medium text-[#181614] transition-colors hover:bg-[#f3ecde] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#181614]/30"
         >
           {copied ? (
@@ -111,7 +114,7 @@ function CliSetupSnippet() {
           ) : (
             <>
               <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-              Copy snippet
+              Copy prompt
             </>
           )}
         </button>
@@ -119,15 +122,31 @@ function CliSetupSnippet() {
 
       {copyError && (
         <p className="mt-2 text-xs text-red-700" role="alert">
-          Could not copy automatically. Select and copy the snippet below.
+          Could not copy automatically. Select and copy the prompt below.
         </p>
       )}
+      <output className="sr-only" aria-live="polite">
+        {copied ? "Agent prompt copied to clipboard." : ""}
+      </output>
 
-      <pre className="mt-3 overflow-x-auto rounded-2xl border border-[#e6dfd1] bg-[#181614] p-4 font-mono text-xs leading-relaxed text-[#fbf8f2]">
-        <code>{snippet}</code>
-      </pre>
+      <p className="mt-3 whitespace-pre-line break-words rounded-2xl border border-[#e6dfd1] bg-[#181614] p-4 text-[13px] leading-relaxed text-[#fbf8f2]">
+        {prompt}
+      </p>
 
-      <div className="mt-4 space-y-2 border-t border-[#ece5d7] pt-3.5">
+      <div className="mt-1 flex items-center justify-start">
+        <a
+          href="/SKILL.md"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="-ml-2 inline-flex min-h-[44px] items-center gap-1.5 rounded-full px-2 text-xs font-medium text-[#575045] transition-colors hover:bg-[#f3ecde] hover:text-[#181614] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#181614]/30"
+        >
+          <span>View SKILL.md</span>
+          <span className="sr-only"> (opens in a new tab)</span>
+          <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+        </a>
+      </div>
+
+      <div className="mt-1 space-y-2 border-t border-[#ece5d7] pt-3.5">
         <p className="text-xs font-medium text-[#181614]">
           Required API scopes
         </p>
@@ -182,7 +201,7 @@ function ClerkApiKeysPanel() {
       <div className="w-full">
         <APIKeys showDescription appearance={CLERK_APPEARANCE} />
       </div>
-      <CliSetupSnippet />
+      <AgentPromptSetup />
     </div>
   );
 }
@@ -246,7 +265,7 @@ export function ApiKeysView({
                 Back to library
               </Link>
             </section>
-            <CliSetupSnippet />
+            <AgentPromptSetup />
           </div>
         ) : (
           <ClerkApiKeysPanel />

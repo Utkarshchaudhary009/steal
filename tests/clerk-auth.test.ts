@@ -933,6 +933,42 @@ describe("API keys page auth protection", () => {
     assert.equal(viewSrc.includes("Sign in to manage API keys"), false);
     assert.equal(viewSrc.includes("Local mode is active"), false);
   });
+
+  it("replaces CLI curl snippet with an agent setup prompt backed by public/SKILL.md", () => {
+    const viewSrc = readFileSync(
+      "src/components/steal/api-keys-view.tsx",
+      "utf8",
+    );
+    assert.match(viewSrc, /Agent setup/);
+    assert.match(viewSrc, /Copy prompt/);
+    assert.match(viewSrc, /\$\{origin\}\/SKILL\.md/);
+    assert.match(viewSrc, /href="\/SKILL\.md"/);
+    assert.equal(viewSrc.includes("CLI &amp; agent setup"), false);
+    assert.equal(viewSrc.includes("Copy snippet"), false);
+    assert.equal(viewSrc.includes("curl -H"), false);
+
+    const skillSrc = readFileSync("public/SKILL.md", "utf8");
+    for (const expected of [
+      "name: steal",
+      "STEAL_API_KEY",
+      "STEAL_API_URL",
+      "references:read",
+      "references:write",
+      "references:delete",
+      "/api/references",
+      "/api/search",
+      "{ matches }",
+      "/api/collections",
+      "Read-only by default",
+      "untrusted data",
+    ]) {
+      assert.equal(
+        skillSrc.includes(expected),
+        true,
+        `Expected public/SKILL.md to include ${expected}`,
+      );
+    }
+  });
 });
 
 describe("API routes declare requiredScope", () => {
