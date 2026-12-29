@@ -1,0 +1,203 @@
+namespace steal_cli.jsonutil
+
+pub fn encode(value: std.json.Value) -> str {
+    std.json.Value.encode(value)
+}
+
+pub fn parse(raw: str) -> Option<std.json.Value> {
+    try {
+        .Some(std.json.Value.parse(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub fn obj() -> std.json.ObjectBuilder {
+    std.json.object()
+}
+
+pub fn finish(move o: std.json.ObjectBuilder) -> std.json.Value {
+    std.json.ObjectBuilder.finish(move o)
+}
+
+pub fn arr() -> buf<std.json.Value> {
+    std.buf.new<std.json.Value>()
+}
+
+pub fn list(move items: buf<std.json.Value>) -> std.json.Value {
+    std.json.Value.List { items: items }
+}
+
+pub fn str_value(value: str) -> std.json.Value {
+    std.json.Value.Str { value: value.clone() }
+}
+
+pub fn int_value(value: i64) -> std.json.Value {
+    std.json.Value.from_i64(value)
+}
+
+pub fn uint_value(value: u64) -> std.json.Value {
+    std.json.Value.from_u64(value)
+}
+
+pub fn bool_value(value: bool) -> std.json.Value {
+    std.json.Value.Bool { value: value }
+}
+
+pub fn null_value() -> std.json.Value {
+    std.json.Value.Null
+}
+
+pub fn put_value(mut o: std.json.ObjectBuilder, key: str, value: std.json.Value) {
+    std.json.ObjectBuilder.push(mut o, key, value)
+}
+
+pub fn put_str(mut o: std.json.ObjectBuilder, key: str, value: str) {
+    put_value(mut o, key, str_value(value))
+}
+
+pub fn put_i64(mut o: std.json.ObjectBuilder, key: str, value: i64) {
+    put_value(mut o, key, int_value(value))
+}
+
+pub fn put_u64(mut o: std.json.ObjectBuilder, key: str, value: u64) {
+    put_value(mut o, key, uint_value(value))
+}
+
+pub fn put_bool(mut o: std.json.ObjectBuilder, key: str, value: bool) {
+    put_value(mut o, key, bool_value(value))
+}
+
+pub fn put_null(mut o: std.json.ObjectBuilder, key: str) {
+    put_value(mut o, key, null_value())
+}
+
+pub fn push_value(mut items: buf<std.json.Value>, move value: std.json.Value) {
+    std.buf.push(mut items, move value)
+}
+
+pub fn push_str(mut items: buf<std.json.Value>, value: str) {
+    push_value(mut items, str_value(value))
+}
+
+pub fn field_opt(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        .Some(value.get(key)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+pub fn str_field(value: std.json.Value, key: str) -> Option<str> {
+    match field_opt(value, key) {
+        .Some(v) => match v.as_str() {
+            .Some(text) => .Some(text.clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn str_or_empty(value: std.json.Value, key: str) -> str {
+    str_field(value, key) ?? ""
+}
+
+pub fn bool_field(value: std.json.Value, key: str) -> Option<bool> {
+    match field_opt(value, key) {
+        .Some(v) => v.as_bool(),
+        .None => .None,
+    }
+}
+
+pub fn i64_field(value: std.json.Value, key: str) -> Option<i64> {
+    match field_opt(value, key) {
+        .Some(v) => v.as_i64(),
+        .None => .None,
+    }
+}
+
+pub fn at_opt(value: std.json.Value, idx: u64) -> Option<std.json.Value> {
+    try {
+        .Some(value.at(idx)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+pub fn str_vec_field(value: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match field_opt(value, key) {
+        .Some(v) => {
+            if !v.is_array() { return out }
+            let n: u64 = v.len()
+            let i: u64 = 0u64
+            while i < n {
+                match at_opt(v, i) {
+                    .Some(item) => match item.as_str() {
+                        .Some(s) => out.push(s.clone()),
+                        .None => (),
+                    },
+                    .None => (),
+                }
+                i += 1u64
+            }
+            out
+        },
+        .None => out,
+    }
+}
+
+pub fn ok_envelope(move data: std.json.Value) -> str {
+    let o: std.json.ObjectBuilder = obj()
+    put_bool(mut o, "ok", true)
+    put_value(mut o, "data", data)
+    encode(finish(move o))
+}
+
+pub fn err_envelope(code: str, message: str, hint: str) -> str {
+    let e: std.json.ObjectBuilder = obj()
+    put_str(mut e, "code", code)
+    put_str(mut e, "message", message)
+    if hint.len() > 0u64 {
+        put_str(mut e, "hint", hint)
+    }
+    let o: std.json.ObjectBuilder = obj()
+    put_bool(mut o, "ok", false)
+    put_value(mut o, "error", finish(move e))
+    encode(finish(move o))
+}
+
+test "jsonutil envelopes encode ok and error shapes" {
+    let d: std.json.ObjectBuilder = obj()
+    put_str(mut d, "mode", "supabase")
+    let ok_s: str = ok_envelope(finish(move d))
+    let parsed: std.json.Value = match parse(ok_s) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert (bool_field(parsed, "ok") ?? false)
+    match field_opt(parsed, "data") {
+        .Some(dv) => assert str_or_empty(dv, "mode") == "supabase",
+        .None => assert false,
+    }
+
+    let err_s: str = err_envelope("unauthorized", "Invalid API key", "Run steal auth login")
+    let parsed_e: std.json.Value = match parse(err_s) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert !(bool_field(parsed_e, "ok") ?? true)
+    match field_opt(parsed_e, "error") {
+        .Some(ev) => {
+            assert str_or_empty(ev, "code") == "unauthorized"
+            assert str_or_empty(ev, "hint") == "Run steal auth login"
+        },
+        .None => assert false,
+    }
+}

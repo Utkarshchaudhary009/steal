@@ -1,0 +1,352 @@
+namespace steal_cli.http
+
+pub const EXIT_OK: u8 = 0u8
+pub const EXIT_RUNTIME: u8 = 1u8
+pub const EXIT_USAGE: u8 = 2u8
+pub const EXIT_NOT_FOUND: u8 = 3u8
+pub const EXIT_AUTH: u8 = 4u8
+pub const EXIT_CONFLICT: u8 = 5u8
+
+pub struct HttpResponse {
+    pub ok: bool,
+    pub status: u64,
+    pub body: str,
+    pub error_code: str,
+    pub error_message: str,
+    pub hint: str,
+    pub exit_code: u8,
+}
+
+pub fn make_private_tmpdir() -> Option<str> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("mktemp")
+    std.sys.arg(mut cmd, "-d")
+    let out: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if !(out.status is .Code { code: 0u8 }) { return .None }
+    let dir: str = out.stdout.trim().clone()
+    if dir.len() == 0u64 { .None } else { .Some(dir) }
+}
+
+pub fn remove_dir_quiet(dir: str) needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("rm")
+    std.sys.arg(mut cmd, "-rf")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, dir)
+    let _ok: bool = try {
+        let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+        out.status is .Code { code: 0u8 }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn escape_curl_config(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 92u8 || b == 34u8 { out.push_byte(92u8) }
+        if b >= 0x20u8 && b != 0x7fu8 { out.push_byte(b) }
+    }
+    out.into_str_lossy()
+}
+
+pub fn redact_secret(text: str, secret: str) -> str {
+    if secret.len() == 0u64 || !text.contains(secret) {
+        return text.clone()
+    }
+    text.replace(secret, "[REDACTED]")
+}
+
+pub fn parse_http_status(raw: str) -> u64 {
+    let trimmed: str = raw.trim().clone()
+    if trimmed.len() == 0u64 || trimmed.len() > 3u64 { return 0u64 }
+    let val: u64 = 0u64
+    for i in 0..trimmed.len() {
+        let b: u8 = trimmed.byte(i)
+        if b < 48u8 || b > 57u8 { return 0u64 }
+        val = val * 10u64 + (b - 48u8).to_u64()
+    }
+    val
+}
+
+pub fn api_error_message(body: str, fallback: str) -> str {
+    match steal_cli.jsonutil.parse(body) {
+        .Some(v) => {
+            let msg: str = steal_cli.jsonutil.str_or_empty(v, "error")
+            if msg.len() > 0u64 { msg } else { fallback.clone() }
+        },
+        .None => fallback.clone(),
+    }
+}
+
+pub fn map_http_response(status: u64, body: str, api_key: str) -> HttpResponse {
+    if status >= 200u64 && status < 300u64 {
+        return HttpResponse {
+            ok: true,
+            status: status,
+            body: body.clone(),
+            error_code: "",
+            error_message: "",
+            hint: "",
+            exit_code: EXIT_OK,
+        }
+    }
+    let raw_msg: str = api_error_message(body, "HTTP ${std.text.show(status)}")
+    let msg: str = redact_secret(raw_msg, api_key)
+    if status == 400u64 {
+        return HttpResponse {
+            ok: false,
+            status: status,
+            body: "",
+            error_code: "bad_request",
+            error_message: msg,
+            hint: "Check command arguments and try again.",
+            exit_code: EXIT_USAGE,
+        }
+    }
+    if status == 401u64 {
+        return HttpResponse {
+            ok: false,
+            status: status,
+            body: "",
+            error_code: "unauthorized",
+            error_message: msg,
+            hint: "Set STEAL_API_KEY or run `steal auth login`.",
+            exit_code: EXIT_AUTH,
+        }
+    }
+    if status == 403u64 {
+        return HttpResponse {
+            ok: false,
+            status: status,
+            body: "",
+            error_code: "forbidden",
+            error_message: msg,
+            hint: "Your API key is missing the required scope (references:read, references:write, or references:delete).",
+            exit_code: EXIT_AUTH,
+        }
+    }
+    if status == 404u64 {
+        return HttpResponse {
+            ok: false,
+            status: status,
+            body: "",
+            error_code: "not_found",
+            error_message: msg,
+            hint: "Verify the reference handle or ID with `steal list` or `steal search`.",
+            exit_code: EXIT_NOT_FOUND,
+        }
+    }
+    if status == 409u64 {
+        return HttpResponse {
+            ok: false,
+            status: status,
+            body: "",
+            error_code: "conflict",
+            error_message: msg,
+            hint: "",
+            exit_code: EXIT_CONFLICT,
+        }
+    }
+    if status == 503u64 {
+        return HttpResponse {
+            ok: false,
+            status: status,
+            body: "",
+            error_code: "service_unavailable",
+            error_message: msg,
+            hint: "Check server configuration or run `steal doctor`.",
+            exit_code: EXIT_RUNTIME,
+        }
+    }
+    HttpResponse {
+        ok: false,
+        status: status,
+        body: "",
+        error_code: "api_error",
+        error_message: msg,
+        hint: "Run `steal doctor` to check API connectivity.",
+        exit_code: EXIT_RUNTIME,
+    }
+}
+
+pub fn fail_response(code: str, message: str, hint: str, exit_code: u8) -> HttpResponse {
+    HttpResponse {
+        ok: false,
+        status: 0u64,
+        body: "",
+        error_code: code.clone(),
+        error_message: message.clone(),
+        hint: hint.clone(),
+        exit_code: exit_code,
+    }
+}
+
+pub fn curl_available() -> bool needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("curl")
+    std.sys.arg(mut cmd, "--version")
+    try {
+        let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+        out.status is .Code { code: 0u8 }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn request(method: str, url: str, api_key: str, body: str, use_auth: bool) -> HttpResponse needs { std.sys.Fs, std.sys.Process } {
+    match steal_cli.url_guard.validate_service_endpoint(url) {
+        .Ok(_) => (),
+        .Err(err) => return fail_response(
+            steal_cli.url_guard.error_code(err),
+            "Blocked unsafe API URL",
+            "Use public https:// or loopback http:// (127.0.0.1, localhost, [::1]).",
+            EXIT_USAGE,
+        ),
+    }
+    if use_auth {
+        if api_key.len() == 0u64 {
+            return fail_response(
+                "missing_api_key",
+                "No API key configured",
+                "Set STEAL_API_KEY or run `steal auth login` (create a key at /api-keys).",
+                EXIT_AUTH,
+            )
+        }
+        if !steal_cli.config.is_valid_api_key(api_key) {
+            return fail_response(
+                "invalid_api_key",
+                "API key contains invalid characters or length",
+                "Create a fresh key at /api-keys and check for stray quotes or whitespace.",
+                EXIT_USAGE,
+            )
+        }
+    }
+
+    let tmp_dir: str = match make_private_tmpdir() {
+        .Some(d) => d,
+        .None => return fail_response("temp_dir_failed", "Failed to create private temporary directory", "", EXIT_RUNTIME),
+    }
+    let resp_path: str = "${tmp_dir}/resp.json"
+    let cmd: std.sys.Command = std.sys.command("curl")
+    // Disable user ~/.curlrc so it cannot inject redirects, insecure TLS, verbose header dumps, or write-out overrides.
+    std.sys.arg(mut cmd, "-q")
+    std.sys.arg(mut cmd, "-sS")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "30")
+    std.sys.arg(mut cmd, "--max-redirs")
+    std.sys.arg(mut cmd, "0")
+    std.sys.arg(mut cmd, "--proto")
+    std.sys.arg(mut cmd, "=http,https")
+    std.sys.arg(mut cmd, "--max-filesize")
+    std.sys.arg(mut cmd, "8388608")
+    std.sys.arg(mut cmd, "-X")
+    std.sys.arg(mut cmd, method)
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, resp_path)
+    std.sys.arg(mut cmd, "-w")
+    std.sys.arg(mut cmd, "%{http_code}")
+
+    if use_auth {
+        // Keep bearer token out of process argv via a private 0700 temp curl config file.
+        let cfg_path: str = "${tmp_dir}/curl.cfg"
+        let escaped_key: str = escape_curl_config(api_key)
+        let cfg_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+        cfg_bytes.push_str("header = \"Authorization: Bearer ${escaped_key}\"\n")
+        try {
+            std.sys.Fs.write_atomic(cfg_path, cfg_bytes.view_of())?
+        } catch {
+            std.sys.IoError { .. } => {
+                remove_dir_quiet(tmp_dir)
+                return fail_response("auth_stage_failed", "Failed to stage HTTP auth config", "", EXIT_RUNTIME)
+            },
+        }
+        std.sys.arg(mut cmd, "--config")
+        std.sys.arg(mut cmd, cfg_path)
+    }
+
+    if body.len() > 0u64 {
+        let req_path: str = "${tmp_dir}/req.json"
+        let body_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len())
+        body_bytes.push_str(body)
+        try {
+            std.sys.Fs.write_atomic(req_path, body_bytes.view_of())?
+        } catch {
+            std.sys.IoError { .. } => {
+                remove_dir_quiet(tmp_dir)
+                return fail_response("body_stage_failed", "Failed to stage HTTP request body", "", EXIT_RUNTIME)
+            },
+        }
+        std.sys.arg(mut cmd, "-H")
+        std.sys.arg(mut cmd, "Content-Type: application/json")
+        std.sys.arg(mut cmd, "--data-binary")
+        std.sys.arg(mut cmd, "@${req_path}")
+    }
+
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, url)
+
+    let run_res: Result<std.sys.Output, str> = try {
+        .Ok(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => .Err("curl executable unavailable or failed to spawn"),
+    }
+
+    let resp_body: str = match steal_cli.config.read_text_opt(resp_path) {
+        .Some(t) => t,
+        .None => "",
+    }
+    remove_dir_quiet(tmp_dir)
+
+    let out: std.sys.Output = match run_res {
+        .Ok(o) => o,
+        .Err(err) => return fail_response("network_error", redact_secret(err, api_key), "Verify `curl` is installed and run `steal doctor`.", EXIT_RUNTIME),
+    }
+
+    let status: u64 = parse_http_status(out.stdout)
+    if !(out.status is .Code { code: 0u8 }) {
+        let stderr_msg: str = redact_secret(out.stderr.trim().clone(), api_key)
+        let msg: str = if stderr_msg.len() > 0u64 {
+            stderr_msg
+        } else if status > 0u64 {
+            "HTTP transfer failed after status ${std.text.show(status)}"
+        } else {
+            "HTTP request failed"
+        }
+        return fail_response("network_error", msg, "Check STEAL_API_URL and connectivity with `steal doctor`.", EXIT_RUNTIME)
+    }
+
+    map_http_response(status, resp_body, api_key)
+}
+
+test "status mapping and secret redaction" {
+    let ok_r: HttpResponse = map_http_response(200u64, "{\"items\":[]}", "sk_super_secret")
+    assert ok_r.ok
+    assert ok_r.exit_code == EXIT_OK
+
+    let unauth: HttpResponse = map_http_response(401u64, "{\"error\":\"Unauthorized\"}", "sk_super_secret")
+    assert !unauth.ok
+    assert unauth.exit_code == EXIT_AUTH
+    assert unauth.error_code == "unauthorized"
+
+    let forb: HttpResponse = map_http_response(403u64, "{\"error\":\"Missing required scope: references:delete\"}", "sk_super_secret")
+    assert !forb.ok
+    assert forb.exit_code == EXIT_AUTH
+    assert forb.error_code == "forbidden"
+
+    let nf: HttpResponse = map_http_response(404u64, "{\"error\":\"Not found\"}", "sk_super_secret")
+    assert !nf.ok
+    assert nf.exit_code == EXIT_NOT_FOUND
+
+    let bad: HttpResponse = map_http_response(400u64, "{\"error\":\"bad sk_super_secret\"}", "sk_super_secret")
+    assert bad.exit_code == EXIT_USAGE
+    assert bad.error_message == "bad [REDACTED]"
+    assert !bad.error_message.contains("sk_super_secret")
+
+    assert parse_http_status("201\n") == 201u64
+    assert parse_http_status("000") == 0u64
+    assert parse_http_status("bad") == 0u64
+    assert escape_curl_config("a\"b\\c\n") == "a\\\"b\\\\c"
+}
