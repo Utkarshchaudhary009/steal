@@ -934,15 +934,17 @@ describe("API keys page auth protection", () => {
     assert.equal(viewSrc.includes("Local mode is active"), false);
   });
 
-  it("replaces CLI curl snippet with an agent setup prompt backed by public/SKILL.md", () => {
+  it("replaces CLI curl snippet with a one-line agent setup pill backed by public/SKILL.md", () => {
     const viewSrc = readFileSync(
       "src/components/steal/api-keys-view.tsx",
       "utf8",
     );
     assert.match(viewSrc, /Agent setup/);
+    assert.match(viewSrc, /Set up Steal: \$\{origin\}\/SKILL\.md/);
     assert.match(viewSrc, /Copy prompt/);
-    assert.match(viewSrc, /\$\{origin\}\/SKILL\.md/);
-    assert.match(viewSrc, /href="\/SKILL\.md"/);
+    assert.equal(viewSrc.includes("View SKILL.md"), false);
+    assert.equal(viewSrc.includes("Required API scopes"), false);
+    assert.equal(viewSrc.includes("API_KEY_SCOPES"), false);
     assert.equal(viewSrc.includes("CLI &amp; agent setup"), false);
     assert.equal(viewSrc.includes("Copy snippet"), false);
     assert.equal(viewSrc.includes("curl -H"), false);
@@ -952,6 +954,9 @@ describe("API keys page auth protection", () => {
       "name: steal",
       "STEAL_API_KEY",
       "STEAL_API_URL",
+      "steal doctor --json",
+      "--no-save",
+      "returns `404` when signed out",
       "references:read",
       "references:write",
       "references:delete",
@@ -960,9 +965,14 @@ describe("API keys page auth protection", () => {
       "`file`",
       "`audio`",
       "`video`",
+      "`{ item }`",
+      "`{ preferences }`",
       "/api/search",
       "{ matches }",
       "/api/collections",
+      "signed storage URLs",
+      "jq -r",
+      "What to report to the user",
       "Stay read-only by default",
       "untrusted data",
     ]) {
