@@ -1,18 +1,74 @@
+export const API_KEY_SCOPES = [
+  "references:read",
+  "references:write",
+  "references:delete",
+] as const;
+
+export type ApiKeyScope = (typeof API_KEY_SCOPES)[number];
+
+export type AuthMethod = "session_token" | "api_key";
+
+export type ClerkAuthSnapshot =
+  | {
+      tokenType: "session_token";
+      isAuthenticated: true;
+      userId: string | null;
+      getToken: () => Promise<string | null>;
+    }
+  | {
+      tokenType: "api_key";
+      isAuthenticated: true;
+      userId: string | null;
+      scopes: string[] | null;
+    }
+  | {
+      tokenType: string | null;
+      isAuthenticated: false;
+    };
+
 export type ResolvedAuthResult<TClient> =
-  | { ok: true; supabase: TClient; userId: string }
-  | { ok: false; status: 401 | 503; error: string; mode?: "local" };
+  | {
+      ok: true;
+      supabase: TClient;
+      userId: string;
+      authMethod: AuthMethod;
+      scopes: string[] | null;
+    }
+  | { ok: false; status: 401 | 403 | 503; error: string; mode?: "local" };
 
 export type AuthDeps<TClient> = {
   isSupabaseConfigured: () => boolean;
   isClerkConfigured: () => boolean;
-  getClerkAuth: () => Promise<{
-    userId: string | null;
-    getToken: () => Promise<string | null>;
-  }>;
+  requiredScope?: ApiKeyScope;
+  getClerkAuth: () => Promise<ClerkAuthSnapshot>;
   createClient: (
     getAccessToken: () => Promise<string | null>,
   ) => TClient | null;
+  createServiceRoleClient: () => TClient | null;
 };
+
+/**
+ * Checks whether an API key's granted scopes satisfy `requiredScope`.
+ * Fails closed: empty, missing, or malformed scope lists never grant access.
+ * Supports exact matches (`references:read`), namespace wildcards (`references:*`),
+ * and the global wildcard (`*`).
+ */
+export function hasApiKeyScope(
+  scopes: readonly string[] | null | undefined,
+  requiredScope: ApiKeyScope,
+): boolean {
+  if (!Array.isArray(scopes) || scopes.length === 0) return false;
+  const [namespace] = requiredScope.split(":");
+  const namespaceWildcard = `${namespace}:*`;
+  return scopes.some((raw) => {
+    if (typeof raw !== "string") return false;
+    const scope = raw.trim();
+    if (!scope) return false;
+    return (
+      scope === requiredScope || scope === "*" || scope === namespaceWildcard
+    );
+  });
+}
 
 export async function resolveAuthenticatedSupabase<TClient>(
   deps: AuthDeps<TClient>,
@@ -26,16 +82,9 @@ export async function resolveAuthenticatedSupabase<TClient>(
     };
   }
 
-  let userId: string | null = null;
-  let token: string | null = null;
-  let getToken: (() => Promise<string | null>) | null = null;
+  let clerkAuth: ClerkAuthSnapshot;
   try {
-    const clerkAuth = await deps.getClerkAuth();
-    userId = clerkAuth.userId;
-    if (userId) {
-      getToken = clerkAuth.getToken;
-      token = await getToken();
-    }
+    clerkAuth = await deps.getClerkAuth();
   } catch {
     return {
       ok: false,
@@ -44,20 +93,91 @@ export async function resolveAuthenticatedSupabase<TClient>(
     };
   }
 
-  if (!userId || !token || !getToken) {
+  if (!clerkAuth.isAuthenticated) {
     return { ok: false, status: 401, error: "Unauthorized" };
   }
 
-  const capturedGetToken = getToken;
-  const supabase = deps.createClient(() => capturedGetToken());
-  if (!supabase) {
+  if (clerkAuth.tokenType === "api_key") {
+    const userId = clerkAuth.userId?.trim() || null;
+    if (!userId || !userId.startsWith("user_")) {
+      return {
+        ok: false,
+        status: 403,
+        error: "User-scoped API key required",
+      };
+    }
+
+    if (
+      !deps.requiredScope ||
+      !hasApiKeyScope(clerkAuth.scopes, deps.requiredScope)
+    ) {
+      return {
+        ok: false,
+        status: 403,
+        error: deps.requiredScope
+          ? `Missing required scope: ${deps.requiredScope}`
+          : "Forbidden",
+      };
+    }
+
+    const supabase = deps.createServiceRoleClient();
+    if (!supabase) {
+      return {
+        ok: false,
+        status: 503,
+        error: "Service-role database client is not configured",
+      };
+    }
+
+    const scopes = Array.isArray(clerkAuth.scopes) ? [...clerkAuth.scopes] : [];
     return {
-      ok: false,
-      status: 503,
-      error: "Supabase client unavailable",
-      mode: "local",
+      ok: true,
+      supabase,
+      userId,
+      authMethod: "api_key",
+      scopes,
     };
   }
 
-  return { ok: true, supabase, userId };
+  if (clerkAuth.tokenType === "session_token") {
+    const userId = clerkAuth.userId;
+    if (!userId) {
+      return { ok: false, status: 401, error: "Unauthorized" };
+    }
+
+    let token: string | null = null;
+    try {
+      token = await clerkAuth.getToken();
+    } catch {
+      return {
+        ok: false,
+        status: 503,
+        error: "Authentication service unavailable",
+      };
+    }
+    if (!token) {
+      return { ok: false, status: 401, error: "Unauthorized" };
+    }
+
+    const capturedGetToken = clerkAuth.getToken;
+    const supabase = deps.createClient(() => capturedGetToken());
+    if (!supabase) {
+      return {
+        ok: false,
+        status: 503,
+        error: "Supabase client unavailable",
+        mode: "local",
+      };
+    }
+
+    return {
+      ok: true,
+      supabase,
+      userId,
+      authMethod: "session_token",
+      scopes: null,
+    };
+  }
+
+  return { ok: false, status: 401, error: "Unauthorized" };
 }

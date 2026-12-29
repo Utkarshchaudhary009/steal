@@ -4,7 +4,9 @@ import { requireAuthenticatedSupabase } from "@/lib/supabase/api-auth";
 import { parsePreferencesPatch } from "@/lib/validation";
 
 export async function GET() {
-  const auth = await requireAuthenticatedSupabase();
+  const auth = await requireAuthenticatedSupabase({
+    requiredScope: "references:read",
+  });
   if (!auth.ok) return auth.response;
 
   try {
@@ -17,7 +19,9 @@ export async function GET() {
 }
 
 export async function PATCH(request: Request) {
-  const auth = await requireAuthenticatedSupabase();
+  const auth = await requireAuthenticatedSupabase({
+    requiredScope: "references:write",
+  });
   if (!auth.ok) return auth.response;
 
   let body: unknown;

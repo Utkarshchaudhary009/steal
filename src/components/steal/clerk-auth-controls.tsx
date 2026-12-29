@@ -1,7 +1,8 @@
 "use client";
 
 import { useClerk, useUser } from "@clerk/nextjs";
-import { Cloud, LogOut } from "lucide-react";
+import { Cloud, KeyRound, LogOut } from "lucide-react";
+import Link from "next/link";
 import { useEffect, useRef } from "react";
 
 /**
@@ -59,6 +60,14 @@ export function ClerkAuthControls({
           <Cloud className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
           Synced
         </div>
+        <Link
+          href="/api-keys"
+          onClick={() => onCloseMenu?.()}
+          className="flex min-h-[44px] w-full items-center justify-between rounded-xl px-2.5 text-xs font-medium text-[#575045] hover:bg-[#f0e9db] hover:text-[#181614] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#181614]/30"
+        >
+          <span>API keys</span>
+          <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
+        </Link>
         <button
           type="button"
           aria-label="Sign out"

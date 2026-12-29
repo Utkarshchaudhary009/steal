@@ -8,7 +8,9 @@ import type { ItemKind } from "@/lib/types";
 import { isUuid, VALID_ITEM_KINDS } from "@/lib/validation";
 
 export async function GET(request: Request) {
-  const auth = await requireAuthenticatedSupabase();
+  const auth = await requireAuthenticatedSupabase({
+    requiredScope: "references:read",
+  });
   if (!auth.ok) return auth.response;
 
   const { searchParams } = new URL(request.url);
@@ -25,15 +27,21 @@ export async function GET(request: Request) {
       { status: 400 },
     );
   }
-  const collectionId = rawCol ?? null;
+  const collectionId = rawCol ? rawCol.toLowerCase() : null;
 
   try {
-    const unsorted = await ensureUnsortedCollection(auth.supabase, auth.userId);
+    const repoOptions = { serviceRole: auth.authMethod === "api_key" };
+    const unsorted = await ensureUnsortedCollection(
+      auth.supabase,
+      auth.userId,
+      repoOptions,
+    );
     const matches = await searchReferences(
       auth.supabase,
       auth.userId,
       unsorted.id,
       { query, kind, collectionId, limit: 50 },
+      repoOptions,
     );
     return NextResponse.json({ matches });
   } catch (err) {

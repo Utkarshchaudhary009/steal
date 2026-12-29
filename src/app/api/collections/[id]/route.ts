@@ -7,7 +7,9 @@ export async function PATCH(
   request: Request,
   context: { params: Promise<{ id: string }> },
 ) {
-  const auth = await requireAuthenticatedSupabase();
+  const auth = await requireAuthenticatedSupabase({
+    requiredScope: "references:write",
+  });
   if (!auth.ok) return auth.response;
 
   const { id } = await context.params;
@@ -46,6 +48,9 @@ export async function PATCH(
         { status: 404 },
       );
     }
+    if (message.includes("cannot be modified")) {
+      return NextResponse.json({ error: message }, { status: 400 });
+    }
     return NextResponse.json({ error: message }, { status: 500 });
   }
 }
@@ -54,7 +59,9 @@ export async function DELETE(
   _request: Request,
   context: { params: Promise<{ id: string }> },
 ) {
-  const auth = await requireAuthenticatedSupabase();
+  const auth = await requireAuthenticatedSupabase({
+    requiredScope: "references:delete",
+  });
   if (!auth.ok) return auth.response;
 
   const { id } = await context.params;

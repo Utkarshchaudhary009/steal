@@ -12,7 +12,9 @@ export async function GET(
   _request: Request,
   context: { params: Promise<{ id: string }> },
 ) {
-  const auth = await requireAuthenticatedSupabase();
+  const auth = await requireAuthenticatedSupabase({
+    requiredScope: "references:read",
+  });
   if (!auth.ok) return auth.response;
 
   const { id } = await context.params;
@@ -24,7 +26,13 @@ export async function GET(
   }
 
   try {
-    const unsorted = await ensureUnsortedCollection(auth.supabase, auth.userId);
+    const unsorted = await ensureUnsortedCollection(
+      auth.supabase,
+      auth.userId,
+      {
+        serviceRole: auth.authMethod === "api_key",
+      },
+    );
     const item = await getReferenceById(
       auth.supabase,
       auth.userId,
@@ -45,7 +53,9 @@ export async function PATCH(
   request: Request,
   context: { params: Promise<{ id: string }> },
 ) {
-  const auth = await requireAuthenticatedSupabase();
+  const auth = await requireAuthenticatedSupabase({
+    requiredScope: "references:write",
+  });
   if (!auth.ok) return auth.response;
 
   const { id } = await context.params;
@@ -69,7 +79,13 @@ export async function PATCH(
   }
 
   try {
-    const unsorted = await ensureUnsortedCollection(auth.supabase, auth.userId);
+    const unsorted = await ensureUnsortedCollection(
+      auth.supabase,
+      auth.userId,
+      {
+        serviceRole: auth.authMethod === "api_key",
+      },
+    );
     const item = await updateReference(
       auth.supabase,
       auth.userId,
@@ -80,6 +96,12 @@ export async function PATCH(
     return NextResponse.json({ item });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Database error";
+    if (message === "INVALID_COLLECTION") {
+      return NextResponse.json(
+        { error: "Collection not found" },
+        { status: 400 },
+      );
+    }
     if (message === "NOT_FOUND") {
       return NextResponse.json(
         { error: "Reference not found" },
@@ -94,7 +116,9 @@ export async function DELETE(
   _request: Request,
   context: { params: Promise<{ id: string }> },
 ) {
-  const auth = await requireAuthenticatedSupabase();
+  const auth = await requireAuthenticatedSupabase({
+    requiredScope: "references:delete",
+  });
   if (!auth.ok) return auth.response;
 
   const { id } = await context.params;
