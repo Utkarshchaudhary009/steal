@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  AlertCircle,
   ArrowLeft,
   Check,
   ChevronDown,
@@ -8,7 +9,9 @@ import {
   ExternalLink,
   Files,
   Link2,
+  Loader2,
   Plus,
+  RefreshCw,
   RotateCcw,
   Trash2,
   X,
@@ -18,8 +21,11 @@ import { useState } from "react";
 import { resolveCollectionColor } from "@/lib/colors";
 import {
   formatBytes,
+  formatRelativeTime,
   getDomain,
+  hasVisibleExtractedContent,
   hasWhyChip,
+  isRetryableItemKind,
   toggleWhyChip,
   WHY_CHIPS,
 } from "@/lib/items";
@@ -28,6 +34,9 @@ import { AudioStrip } from "./audio-strip";
 import { KindGlyph } from "./icons";
 import { InlineEditableText } from "./inline-editable-text";
 import { INLINE_FIELD_CLASS, TACTILE_LIGHT } from "./tactile";
+
+const EXTRACT_PREVIEW_CHARS = 800;
+const STUCK_RETRY_THRESHOLD_MS = 2 * 60 * 1000;
 
 export function ItemDetailView({
   item,
@@ -38,6 +47,12 @@ export function ItemDetailView({
   collectionPickerOpen,
   setCollectionPickerOpen,
   detailMediaInputRef,
+  detailLoading = false,
+  detailError = null,
+  retrying = false,
+  retryFeedback = null,
+  onReloadDetail,
+  onRetry,
   onBack,
   onCopy,
   onDelete,
@@ -54,6 +69,12 @@ export function ItemDetailView({
   collectionPickerOpen: boolean;
   setCollectionPickerOpen: React.Dispatch<React.SetStateAction<boolean>>;
   detailMediaInputRef: React.RefObject<HTMLInputElement | null>;
+  detailLoading?: boolean;
+  detailError?: string | null;
+  retrying?: boolean;
+  retryFeedback?: { message: string; error?: boolean } | null;
+  onReloadDetail?: () => void;
+  onRetry?: () => void;
   onBack: () => void;
   onCopy: () => void;
   onDelete: () => void;
@@ -65,7 +86,27 @@ export function ItemDetailView({
   const [editingReceiptKey, setEditingReceiptKey] = useState<string | null>(
     null,
   );
+  const [markdownExpanded, setMarkdownExpanded] = useState(false);
+  const [ocrExpanded, setOcrExpanded] = useState(false);
+
   const hasAttachments = (item.attachments?.length ?? 0) > 0;
+  const extracted = item.extractedContent;
+  const showExtracted = hasVisibleExtractedContent(extracted);
+  const rawStatus =
+    item.rawStatus ??
+    (item.status === "failed"
+      ? "failed"
+      : item.status === "queued"
+        ? "pending"
+        : "completed");
+  const canRetry = Boolean(onRetry) && isRetryableItemKind(item.kind);
+  const isAttentionStatus = rawStatus === "failed" || rawStatus === "partial";
+  const isQueuedStatus = rawStatus === "pending" || rawStatus === "processing";
+  const createdTs = item.createdAtIso ? Date.parse(item.createdAtIso) : NaN;
+  const isStuckCandidate =
+    isQueuedStatus &&
+    (Number.isNaN(createdTs) ||
+      Date.now() - createdTs > STUCK_RETRY_THRESHOLD_MS);
 
   return (
     <div
@@ -277,6 +318,78 @@ export function ItemDetailView({
           </div>
         </div>
 
+        {canRetry && (isAttentionStatus || isQueuedStatus) && (
+          <section
+            aria-live="polite"
+            className={`rounded-[20px] border p-4 ${
+              rawStatus === "failed"
+                ? "border-rose-200 bg-rose-50/90 text-rose-950"
+                : rawStatus === "partial"
+                  ? "border-amber-200 bg-amber-50/90 text-amber-950"
+                  : "border-[#e8d99a] bg-[#fbf5df] text-[#3f3512]"
+            }`}
+          >
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="min-w-0 space-y-1">
+                <p className="flex items-center gap-2 text-[13px] font-semibold">
+                  {isQueuedStatus ? (
+                    <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-[#b7941a] motion-reduce:animate-none" />
+                  ) : (
+                    <AlertCircle className="h-4 w-4 shrink-0" />
+                  )}
+                  <span>
+                    {rawStatus === "failed"
+                      ? "Processing failed"
+                      : rawStatus === "partial"
+                        ? "Partially processed"
+                        : rawStatus === "processing"
+                          ? "Processing…"
+                          : "Queued for processing"}
+                  </span>
+                </p>
+                {item.lastError && (
+                  <p className="break-words font-mono text-[11.5px] opacity-80">
+                    {item.lastError}
+                  </p>
+                )}
+              </div>
+              {(isAttentionStatus || isStuckCandidate) && (
+                <button
+                  type="button"
+                  onClick={onRetry}
+                  disabled={retrying}
+                  className={`inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1.5 rounded-full px-4 text-xs font-semibold transition-colors disabled:opacity-60 ${
+                    isAttentionStatus
+                      ? "border border-[#181614] border-b-2 border-b-black bg-[#1b1a17] text-white active:translate-y-[1px] active:border-b"
+                      : `text-[#4a443b] ${TACTILE_LIGHT}`
+                  }`}
+                >
+                  {retrying ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" />
+                  ) : (
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  )}
+                  {retrying
+                    ? "Queuing…"
+                    : isAttentionStatus
+                      ? "Retry processing"
+                      : "Retry if stuck"}
+                </button>
+              )}
+            </div>
+            {retryFeedback && (
+              <p
+                role={retryFeedback.error ? "alert" : "status"}
+                className={`mt-2.5 text-xs font-medium ${
+                  retryFeedback.error ? "text-rose-800" : "text-emerald-800"
+                }`}
+              >
+                {retryFeedback.message}
+              </p>
+            )}
+          </section>
+        )}
+
         {item.voiceMemo && (
           <section className="space-y-2.5 rounded-[20px] border border-[#e6dfd1] bg-white p-4">
             <p className="text-[11.5px] font-medium text-[#6a6359]">
@@ -466,6 +579,150 @@ export function ItemDetailView({
           </div>
         )}
 
+        {detailError && !detailLoading && (
+          <section
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-[20px] border border-rose-200 bg-rose-50/80 px-4 py-3 text-xs text-rose-900"
+          >
+            <span className="min-w-0 break-words">{detailError}</span>
+            {onReloadDetail && (
+              <button
+                type="button"
+                onClick={onReloadDetail}
+                className="inline-flex min-h-[40px] shrink-0 items-center gap-1 rounded-full border border-rose-300 bg-white px-3 text-xs font-semibold text-rose-900 hover:bg-rose-50"
+              >
+                <RefreshCw className="h-3 w-3" />
+                Reload
+              </button>
+            )}
+          </section>
+        )}
+
+        {detailLoading && !showExtracted && (
+          <section
+            aria-live="polite"
+            aria-label="Loading extracted content"
+            className="space-y-2.5 rounded-[20px] border border-[#e6dfd1] bg-[#fbf8f1] p-4"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11.5px] font-medium text-[#6a6359]">
+                Loading extracted content…
+              </span>
+            </div>
+            <div className="space-y-2" aria-hidden="true">
+              <div className="h-3 w-2/3 animate-pulse rounded-full bg-[#ebe3d5] motion-reduce:animate-none" />
+              <div className="h-3 w-full animate-pulse rounded-full bg-[#efe8db] motion-reduce:animate-none" />
+              <div className="h-3 w-4/5 animate-pulse rounded-full bg-[#efe8db] motion-reduce:animate-none" />
+            </div>
+          </section>
+        )}
+
+        {showExtracted && extracted && (
+          <section className="space-y-3 rounded-[20px] border border-[#e6dfd1] bg-[#fbf8f1] p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <p className="text-[12px] font-semibold text-[#181614]">
+                  Extracted content
+                </p>
+                <span className="rounded-full bg-[#efe7d8] px-2 py-0.5 text-[10px] font-medium text-[#5c5344]">
+                  Derived
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#6a6359]">
+                {extracted.extractor && (
+                  <span className="rounded-full border border-[#e3dbcd] bg-white px-2 py-0.5 font-mono text-[10.5px] text-[#4a443b]">
+                    {extracted.extractor}
+                  </span>
+                )}
+                {extracted.extractedAt && (
+                  <span>{formatRelativeTime(extracted.extractedAt)}</span>
+                )}
+              </div>
+            </div>
+
+            {extracted.imageDescription.trim() && (
+              <div className="space-y-1">
+                <p className="text-[11px] font-medium text-[#6a6359]">
+                  Image description
+                </p>
+                <p className="whitespace-pre-wrap break-words text-[13.5px] leading-relaxed text-[#24211d]">
+                  {extracted.imageDescription}
+                </p>
+              </div>
+            )}
+
+            {extracted.imageTags.length > 0 && (
+              <div className="space-y-1.5">
+                <p className="text-[11px] font-medium text-[#6a6359]">Tags</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {[...new Set(extracted.imageTags)].map((tag) => (
+                    <span
+                      key={tag}
+                      className="rounded-full border border-[#e3dbcd] bg-white px-2.5 py-0.5 text-[11px] font-medium text-[#4a443b]"
+                    >
+                      {tag}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {extracted.ocrText.trim() && (
+              <div className="space-y-1.5">
+                <p className="text-[11px] font-medium text-[#6a6359]">
+                  OCR text
+                </p>
+                <div className="max-h-[420px] overflow-y-auto rounded-xl border border-[#e6dfd1] bg-white p-3">
+                  <pre className="whitespace-pre-wrap break-words font-mono text-[12.5px] leading-relaxed text-[#24211d]">
+                    {ocrExpanded ||
+                    extracted.ocrText.length <= EXTRACT_PREVIEW_CHARS
+                      ? extracted.ocrText
+                      : `${extracted.ocrText.slice(0, EXTRACT_PREVIEW_CHARS).trimEnd()}…`}
+                  </pre>
+                </div>
+                {extracted.ocrText.length > EXTRACT_PREVIEW_CHARS && (
+                  <button
+                    type="button"
+                    aria-expanded={ocrExpanded}
+                    onClick={() => setOcrExpanded((v) => !v)}
+                    className="inline-flex min-h-[40px] items-center rounded-full px-2.5 text-[11.5px] font-semibold text-[#4a443b] hover:bg-[#efe7d8]"
+                  >
+                    {ocrExpanded ? "Show less" : "Show full OCR text"}
+                  </button>
+                )}
+              </div>
+            )}
+
+            {extracted.markdown.trim() && (
+              <div className="space-y-1.5">
+                <p className="text-[11px] font-medium text-[#6a6359]">
+                  Page text
+                </p>
+                <div className="max-h-[420px] overflow-y-auto rounded-xl border border-[#e6dfd1] bg-white p-3">
+                  <pre className="whitespace-pre-wrap break-words font-sans text-[13.5px] leading-relaxed text-[#24211d]">
+                    {markdownExpanded ||
+                    extracted.markdown.length <= EXTRACT_PREVIEW_CHARS
+                      ? extracted.markdown
+                      : `${extracted.markdown.slice(0, EXTRACT_PREVIEW_CHARS).trimEnd()}…`}
+                  </pre>
+                </div>
+                {extracted.markdown.length > EXTRACT_PREVIEW_CHARS && (
+                  <button
+                    type="button"
+                    aria-expanded={markdownExpanded}
+                    onClick={() => setMarkdownExpanded((v) => !v)}
+                    className="inline-flex min-h-[40px] items-center rounded-full px-2.5 text-[11.5px] font-semibold text-[#4a443b] hover:bg-[#efe7d8]"
+                  >
+                    {markdownExpanded
+                      ? "Show less"
+                      : "Show full extracted text"}
+                  </button>
+                )}
+              </div>
+            )}
+          </section>
+        )}
+
         {item.lenses && item.lenses.length > 0 && (
           <section className="space-y-3">
             {item.lenses
@@ -615,6 +872,36 @@ export function ItemDetailView({
               </div>
             )}
           </section>
+        )}
+
+        {canRetry && !isAttentionStatus && !isQueuedStatus && (
+          <div className="flex flex-col items-start gap-2 border-t border-[#e9e2d5] pt-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="min-w-0">
+              {retryFeedback && (
+                <p
+                  role={retryFeedback.error ? "alert" : "status"}
+                  className={`text-xs font-medium ${
+                    retryFeedback.error ? "text-rose-700" : "text-emerald-700"
+                  }`}
+                >
+                  {retryFeedback.message}
+                </p>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={onRetry}
+              disabled={retrying}
+              className={`inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-full px-3.5 text-xs font-medium text-[#575045] disabled:opacity-60 ${TACTILE_LIGHT}`}
+            >
+              {retrying ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" />
+              )}
+              {retrying ? "Queuing…" : "Reprocess"}
+            </button>
+          </div>
         )}
       </div>
     </div>
