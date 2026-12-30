@@ -5,7 +5,10 @@ import {
   listReferences,
 } from "@/lib/db/repository";
 import { requireAuthenticatedSupabase } from "@/lib/supabase/api-auth";
-import { parseReferenceCreate } from "@/lib/validation";
+import {
+  parseReferenceCreate,
+  parseReferenceListQuery,
+} from "@/lib/validation";
 
 export async function GET(request: Request) {
   const auth = await requireAuthenticatedSupabase({
@@ -14,8 +17,10 @@ export async function GET(request: Request) {
   if (!auth.ok) return auth.response;
 
   const { searchParams } = new URL(request.url);
-  const limitRaw = Number.parseInt(searchParams.get("limit") ?? "100", 10);
-  const limit = Number.isFinite(limitRaw) ? limitRaw : 100;
+  const parsed = parseReferenceListQuery(searchParams);
+  if (!parsed.ok) {
+    return NextResponse.json({ error: parsed.error }, { status: 400 });
+  }
 
   try {
     const unsorted = await ensureUnsortedCollection(
@@ -29,11 +34,22 @@ export async function GET(request: Request) {
       auth.supabase,
       auth.userId,
       unsorted.id,
-      limit,
+      parsed.data.limit,
+      {
+        kind: parsed.data.kind,
+        collectionId: parsed.data.collectionId,
+        offset: parsed.data.offset,
+      },
     );
     return NextResponse.json({ items });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Database error";
+    if (message === "INVALID_COLLECTION") {
+      return NextResponse.json(
+        { error: "Collection not found" },
+        { status: 400 },
+      );
+    }
     return NextResponse.json({ error: message }, { status: 500 });
   }
 }

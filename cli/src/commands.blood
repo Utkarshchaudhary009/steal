@@ -919,6 +919,20 @@ priv fn dry_run_result(spec: DryRunSpec) -> CmdResult {
     ok_result(steal_cli.jsonutil.finish(move d), std.text.join(lines, "\n"), spec.max_output)
 }
 
+pub fn build_references_url(api_url: str, limit: u64, kind: str, collection_id: str, offset: u64) -> str {
+    let qs: str = "limit=${std.text.show(limit)}"
+    if offset > 0u64 {
+        qs = "${qs}&offset=${std.text.show(offset)}"
+    }
+    if kind.len() > 0u64 && kind != "all" {
+        qs = "${qs}&kind=${steal_cli.url_guard.percent_encode(kind)}"
+    }
+    if collection_id.len() > 0u64 && collection_id != "unsorted" {
+        qs = "${qs}&collectionId=${steal_cli.url_guard.percent_encode(collection_id)}"
+    }
+    "${api_url}/api/references?${qs}"
+}
+
 priv fn cmd_list(cfg: steal_cli.config.ResolvedConfig, p: ParsedArgs, use_color: bool) -> CmdResult needs { std.sys.Fs, std.sys.Process } {
     if p.kind.len() > 0u64 && p.kind != "all" && !is_valid_kind(p.kind) {
         return err_result(steal_cli.http.EXIT_USAGE, "invalid_kind", "Invalid kind '${p.kind}'", "Valid kinds: link, note, image, file, audio, video.")
@@ -934,10 +948,9 @@ priv fn cmd_list(cfg: steal_cli.config.ResolvedConfig, p: ParsedArgs, use_color:
             .Err(r) => return r,
         }
     }
-    let fetch_limit: u64 = if p.kind.len() > 0u64 || col_filter.len() > 0u64 { 200u64 } else { p.limit }
     let resp: steal_cli.http.HttpResponse = steal_cli.http.request(steal_cli.http.HttpRequest {
         method: "GET",
-        url: "${cfg.api_url}/api/references?limit=${std.text.show(fetch_limit)}",
+        url: build_references_url(cfg.api_url, p.limit, p.kind, col_filter, 0u64),
         api_key: cfg.api_key.clone(),
         body: "",
         use_auth: true,
@@ -1024,10 +1037,9 @@ priv fn cmd_snapshot(cfg: steal_cli.config.ResolvedConfig, p: ParsedArgs, use_co
             .Err(r) => return r,
         }
     }
-    let fetch_limit: u64 = if p.kind.len() > 0u64 || col_filter.len() > 0u64 { 200u64 } else { p.limit }
     let resp: steal_cli.http.HttpResponse = steal_cli.http.request(steal_cli.http.HttpRequest {
         method: "GET",
-        url: "${cfg.api_url}/api/references?limit=${std.text.show(fetch_limit)}",
+        url: build_references_url(cfg.api_url, p.limit, p.kind, col_filter, 0u64),
         api_key: cfg.api_key.clone(),
         body: "",
         use_auth: true,
@@ -1159,10 +1171,9 @@ priv fn cmd_diff(cfg: steal_cli.config.ResolvedConfig, p: ParsedArgs, use_color:
             .Err(r) => return r,
         }
     }
-    let fetch_limit: u64 = if p.kind.len() > 0u64 || col_filter.len() > 0u64 { 200u64 } else { p.limit }
     let resp: steal_cli.http.HttpResponse = steal_cli.http.request(steal_cli.http.HttpRequest {
         method: "GET",
-        url: "${cfg.api_url}/api/references?limit=${std.text.show(fetch_limit)}",
+        url: build_references_url(cfg.api_url, p.limit, p.kind, col_filter, 0u64),
         api_key: cfg.api_key.clone(),
         body: "",
         use_auth: true,
@@ -2683,4 +2694,11 @@ test "new flags dry-run completions and typo hints" {
     assert comp_r.json_out.contains("\"shell\":\"bash\"")
 
     assert unknown_flag_hint("unknown flag: --compct").contains("Did you mean '--compact'?")
+}
+
+test "build_references_url encodes server-side filters and offset" {
+    assert build_references_url("https://steal.example.com", 25u64, "", "", 0u64) == "https://steal.example.com/api/references?limit=25"
+    assert build_references_url("https://steal.example.com", 50u64, "all", "unsorted", 0u64) == "https://steal.example.com/api/references?limit=50"
+    assert build_references_url("https://steal.example.com", 100u64, "video", "11111111-2222-3333-4444-555555555555", 0u64) == "https://steal.example.com/api/references?limit=100&kind=video&collectionId=11111111-2222-3333-4444-555555555555"
+    assert build_references_url("https://steal.example.com", 10u64, "note", "col id&x=1", 40u64) == "https://steal.example.com/api/references?limit=10&offset=40&kind=note&collectionId=col%20id%26x%3D1"
 }
