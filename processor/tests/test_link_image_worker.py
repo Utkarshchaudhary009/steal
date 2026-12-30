@@ -5,6 +5,7 @@ import datetime as dt
 import http.server
 import json
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -70,26 +71,52 @@ def make_mock_supabase_handler(state: MockSupabaseState):
             for key, vals in query.items():
                 if key in ("select", "order", "limit", "offset", "on_conflict"):
                     continue
+                if key == "or":
+                    for v in vals:
+                        filters.append(("__or__", "or", v))
+                    continue
                 for v in vals:
                     if "." in v:
                         op, target = v.split(".", 1)
                         filters.append((key, op, target))
             return filters
 
+        def _match_atom(self, row: dict, key: str, op: str, target: str) -> bool:
+            val = row.get(key)
+            if op == "eq":
+                clean_target = target[1:-1] if len(target) >= 2 and target[0] == '"' and target[-1] == '"' else target
+                return val is not None and str(val) == clean_target
+            if op == "is":
+                if target == "null":
+                    return val is None
+                return False
+            if op == "lt":
+                return val is not None and str(val) < target
+            if op == "in":
+                if not (target.startswith("(") and target.endswith(")")):
+                    return False
+                allowed = {part.strip() for part in target[1:-1].split(",") if part.strip()}
+                return str(val) in allowed
+            return True
+
         def _match(self, row: dict, filters: list[tuple[str, str, str]]) -> bool:
             for key, op, target in filters:
-                val = row.get(key)
-                if op == "eq" and str(val) != target:
-                    return False
-                if op == "lt":
-                    if val is None or str(val) >= target:
-                        return False
-                if op == "in":
+                if key == "__or__":
                     if not (target.startswith("(") and target.endswith(")")):
                         return False
-                    allowed = {part.strip() for part in target[1:-1].split(",") if part.strip()}
-                    if str(val) not in allowed:
+                    clauses = [part.strip() for part in target[1:-1].split(",") if part.strip()]
+                    matched_any = False
+                    for clause in clauses:
+                        c_key, rest = clause.split(".", 1)
+                        c_op, c_target = rest.split(".", 1)
+                        if self._match_atom(row, c_key, c_op, c_target):
+                            matched_any = True
+                            break
+                    if not matched_any:
                         return False
+                    continue
+                if not self._match_atom(row, key, op, target):
+                    return False
             return True
 
         def do_GET(self) -> None:
@@ -111,10 +138,13 @@ def make_mock_supabase_handler(state: MockSupabaseState):
                 if parsed.path == "/rest/v1/processing_jobs":
                     state.last_job_queries.append(self.path)
                     rows = [dict(r) for r in state.jobs if self._match(r, filters)]
-                    if qs.get("order") == ["created_at.asc"]:
-                        rows.sort(key=lambda r: r.get("created_at", ""))
-                    elif qs.get("order") == ["created_at.desc"]:
-                        rows.sort(key=lambda r: r.get("created_at", ""), reverse=True)
+                    order = (qs.get("order") or [""])[0]
+                    if order.startswith("created_at.asc"):
+                        rows.sort(key=lambda r: (r.get("created_at", ""), r.get("id", "")))
+                    elif order.startswith("created_at.desc"):
+                        rows.sort(key=lambda r: (r.get("created_at", ""), r.get("id", "")), reverse=True)
+                    elif order.startswith("updated_at.asc"):
+                        rows.sort(key=lambda r: (r.get("updated_at", ""), r.get("id", "")))
                     if "offset" in qs:
                         rows = rows[int(qs["offset"][0]):]
                     if "limit" in qs:
@@ -129,6 +159,18 @@ def make_mock_supabase_handler(state: MockSupabaseState):
                     rows = [dict(r) for r in state.references.values() if self._match(r, filters)]
                     if "limit" in qs:
                         rows = rows[:int(qs["limit"][0])]
+                    self._send(200, rows)
+                    return
+                if parsed.path == "/rest/v1/extracted_content":
+                    rows = [dict(r) for r in state.extracted_content.values() if self._match(r, filters)]
+                    self._send(200, rows)
+                    return
+                if parsed.path == "/rest/v1/reference_lenses":
+                    rows = [dict(r) for r in state.reference_lenses.values() if self._match(r, filters)]
+                    self._send(200, rows)
+                    return
+                if parsed.path == "/rest/v1/transcripts":
+                    rows = [dict(r) for r in state.transcripts.values() if self._match(r, filters)]
                     self._send(200, rows)
                     return
             self._send(404, {"error": "not_found"})
@@ -214,6 +256,10 @@ class LinkImageHelperTests(unittest.TestCase):
         self.assertFalse(job_worker.is_valid_http_url("https://user:pass@example.com"))
         self.assertFalse(job_worker.is_valid_http_url("https://example.com/\nheader"))
         self.assertFalse(job_worker.is_valid_http_url("https://example.com/" + "a" * 2048))
+        self.assertFalse(job_worker.is_valid_http_url("http://example.com:99999/"))
+        self.assertFalse(job_worker.is_valid_http_url("http://example.com:abc/"))
+        self.assertFalse(job_worker.is_valid_http_url("http://example.com:0/"))
+        self.assertFalse(job_worker.is_valid_http_url("http://[fe80::1%25eth0]/"))
 
     def test_derive_sibling_endpoint(self) -> None:
         self.assertEqual(
@@ -293,6 +339,37 @@ class LinkImageHelperTests(unittest.TestCase):
         for forbidden in ("source_url", "original_url", "user_note", "why", "title", "preview_image_url"):
             self.assertNotIn(forbidden, patch)
 
+    def test_resolve_and_validate_public_url(self) -> None:
+        self.assertEqual(job_worker.resolve_and_validate_public_url("http://127.0.0.1/admin"), (False, "url_blocked_ip"))
+        self.assertEqual(job_worker.resolve_and_validate_public_url("http://169.254.169.254/latest"), (False, "url_blocked_ip"))
+        self.assertEqual(job_worker.resolve_and_validate_public_url("http://[::ffff:127.0.0.1]/"), (False, "url_blocked_ip"))
+        self.assertEqual(job_worker.resolve_and_validate_public_url("http://224.0.0.1/"), (False, "url_blocked_ip"))
+        self.assertEqual(job_worker.resolve_and_validate_public_url("http://[ff02::1]/"), (False, "url_blocked_ip"))
+        self.assertEqual(job_worker.resolve_and_validate_public_url("http://[64:ff9b::7f00:1]/"), (False, "url_blocked_ip"))
+        self.assertEqual(job_worker.resolve_and_validate_public_url("http://[64:ff9b::a9fe:a9fe]/"), (False, "url_blocked_ip"))
+        self.assertEqual(job_worker.resolve_and_validate_public_url("http://example.com:99999/"), (False, "invalid_url"))
+        self.assertEqual(job_worker.resolve_and_validate_public_url("http://[fe80::1%25eth0]/"), (False, "invalid_url"))
+        self.assertEqual(job_worker.resolve_and_validate_public_url("https://localhost/x"), (False, "url_blocked_host"))
+        self.assertEqual(job_worker.resolve_and_validate_public_url("https://printer.local/"), (False, "url_blocked_host"))
+        self.assertEqual(job_worker.resolve_and_validate_public_url("ftp://example.com/"), (False, "invalid_url"))
+        with mock.patch.object(
+            job_worker.socket,
+            "getaddrinfo",
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+        ):
+            self.assertEqual(job_worker.resolve_and_validate_public_url("https://example.com/post"), (True, ""))
+        with mock.patch.object(
+            job_worker.socket,
+            "getaddrinfo",
+            return_value=[
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 443)),
+            ],
+        ):
+            self.assertEqual(job_worker.resolve_and_validate_public_url("https://rebind.example.com/"), (False, "url_blocked_ip"))
+        with mock.patch.object(job_worker.socket, "getaddrinfo", side_effect=socket.gaierror("offline")):
+            self.assertEqual(job_worker.resolve_and_validate_public_url("https://missing.example.com/"), (False, "dns_lookup_failed"))
+
     def test_sanitize_error_code_blocks_urls_and_secrets(self) -> None:
         self.assertEqual(
             job_worker.sanitize_error_code("OPENCODE_URL is not configured", fallback="lens_generation_failed"),
@@ -319,9 +396,20 @@ class LinkImageJobWorkerTests(unittest.TestCase):
             worker_id="w-test",
             process_url_endpoint="http://127.0.0.1:1/process-url",
             read_image_endpoint="http://127.0.0.1:1/read-image",
+            retry_backoff_base_seconds=5.0,
         )
+        self._orig_getaddrinfo = socket.getaddrinfo
+
+        def _fake_getaddrinfo(host, port, *args, **kwargs):
+            if host in ("127.0.0.1", "localhost", "::1"):
+                return self._orig_getaddrinfo(host, port, *args, **kwargs)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 443))]
+
+        self._dns_patcher = mock.patch.object(socket, "getaddrinfo", side_effect=_fake_getaddrinfo)
+        self._dns_patcher.start()
 
     def tearDown(self) -> None:
+        self._dns_patcher.stop()
         self.mock_sb.shutdown()
         self.mock_sb.server_close()
         self.sb_thread.join(timeout=2)
@@ -861,6 +949,11 @@ class LinkImageJobWorkerTests(unittest.TestCase):
                 self.assertEqual(self.worker.process_one(), "failed")
         self.assertIn("ref-ib", self.state.extracted_content)
         self.assertEqual(self.state.references["ref-ib"]["status"], "processing")
+        self.assertEqual(self.state.jobs[0]["last_error"], "reference_update_failed")
+
+        self.assertEqual(self.worker.process_one(), "idle")
+        self.assertEqual(self.state.references["ref-ib"]["status"], "completed")
+        self.assertEqual(self.state.jobs[0]["status"], "completed")
 
         self.state.jobs.clear()
         self.state.assets.clear()
@@ -901,6 +994,162 @@ class LinkImageJobWorkerTests(unittest.TestCase):
         self.assertEqual(self.state.jobs[1]["status"], "pending")
         self.assertEqual(self.state.jobs[2]["status"], "completed")
         self.assertTrue(any("job_type=in.(process_link,read_image,transcribe_media)" in q for q in self.state.last_job_queries))
+
+    def test_persistent_scan_cursor_reaches_middle_and_backoff_delays_retries(self) -> None:
+        worker = job_worker.TranscriptionJobWorker(
+            self.db,
+            "http://127.0.0.1:1/transcribe",
+            "secret",
+            worker_id="w-cur",
+            candidate_window=2,
+            retry_backoff_base_seconds=30.0,
+        )
+        for i in range(52):
+            rid = f"r-pre-{i:03d}"
+            self.state.references[rid] = {"id": rid, "user_id": "u1", "status": "pending", "last_error": None}
+            self.state.jobs.append({"id": f"j-pre-{i:03d}", "reference_id": rid, "user_id": "u1", "job_type": "read_image", "status": "pending", "attempts": 0, "max_attempts": 3, "created_at": f"2026-12-30T00:{i:02d}:00+00:00"})
+
+        self.state.references["r-mid"] = {
+            "id": "r-mid",
+            "user_id": "u1",
+            "source_url": "https://example.com/mid",
+            "original_url": "https://example.com/mid",
+            "status": "pending",
+            "last_error": None,
+        }
+        self.state.jobs.append({"id": "j-mid", "reference_id": "r-mid", "user_id": "u1", "job_type": "process_link", "status": "pending", "attempts": 0, "max_attempts": 3, "created_at": "2026-12-30T01:00:00+00:00"})
+
+        for i in range(25):
+            rid = f"r-post-{i:03d}"
+            self.state.references[rid] = {"id": rid, "user_id": "u1", "status": "pending", "last_error": None}
+            self.state.jobs.append({"id": f"j-post-{i:03d}", "reference_id": rid, "user_id": "u1", "job_type": "read_image", "status": "pending", "attempts": 0, "max_attempts": 3, "created_at": f"2026-12-30T02:{i:02d}:00+00:00"})
+
+        with mock.patch.object(
+            job_worker,
+            "call_process_url_endpoint",
+            return_value=(200, {"ok": True, "status": "completed", "extracted": {"extractor": "blood-browser", "markdown": "middle"}, "lenses": {"model": "m", "brief": "ok", "steal_masterclass": [], "receipts": [], "angles": [], "catch": []}, "error": ""}),
+        ):
+            self.assertEqual(worker.process_one(), "waiting_for_assets")
+            self.assertEqual(worker._scan_offset, 50)
+            self.assertEqual(worker.process_one(), "completed")
+        self.assertEqual(self.state.extracted_content["r-mid"]["markdown"], "middle")
+        self.assertEqual(worker._scan_offset, 50)
+        self.assertEqual(worker.process_one(), "waiting_for_assets")
+        self.assertEqual(worker._scan_offset, 0)
+
+        worker._schedule_retry_backoff("huge-attempts", 2000)
+        self.assertIn("huge-attempts", worker._retry_not_before)
+        for i in range(job_worker.MAX_BACKOFF_ENTRIES + 50):
+            worker._schedule_retry_backoff(f"bo-{i}", 1)
+        self.assertLessEqual(len(worker._retry_not_before), job_worker.MAX_BACKOFF_ENTRIES)
+
+        self.state.jobs.clear()
+        self.state.references["r-bo"] = {
+            "id": "r-bo",
+            "user_id": "u1",
+            "source_url": "https://example.com/bo",
+            "original_url": "https://example.com/bo",
+            "status": "pending",
+            "last_error": None,
+        }
+        self.state.jobs.append({"id": "j-bo", "reference_id": "r-bo", "user_id": "u1", "job_type": "process_link", "status": "pending", "attempts": 0, "max_attempts": 3, "created_at": "2026-12-30T03:00:00+00:00"})
+        with mock.patch.object(job_worker, "call_process_url_endpoint", return_value=(504, {"error": "processor_timeout"})):
+            self.assertEqual(worker.process_one(), "requeued")
+            self.assertEqual(self.state.jobs[0]["attempts"], 1)
+            self.assertEqual(worker.process_one(), "waiting_for_assets")
+            self.assertEqual(self.state.jobs[0]["attempts"], 1)
+
+        orig_backfill = self.worker._backfill_reference_field_if_empty
+        self.state.jobs.clear()
+        self.state.references["r-cond"] = {
+            "id": "r-cond",
+            "user_id": "u1",
+            "source_url": "https://example.com/cond",
+            "original_url": "https://example.com/cond",
+            "title": None,
+            "description": None,
+            "status": "pending",
+            "last_error": None,
+        }
+        self.state.jobs.append({"id": "j-cond", "reference_id": "r-cond", "user_id": "u1", "job_type": "process_link", "status": "pending", "attempts": 0, "max_attempts": 3, "created_at": "2026-12-30T04:00:00+00:00"})
+
+        def race_on_patch(ref_id, user_id, field_name, value):
+            if field_name == "title":
+                self.state.references[ref_id]["title"] = "Saved Right Before Patch"
+            return orig_backfill(ref_id, user_id, field_name, value)
+
+        with mock.patch.object(self.worker, "_backfill_reference_field_if_empty", side_effect=race_on_patch):
+            with mock.patch.object(
+                job_worker,
+                "call_process_url_endpoint",
+                return_value=(200, {"ok": True, "status": "partial", "extracted": {"extractor": "blood-browser", "title": "Must Not Win", "description": "Safe fill"}, "lenses": None, "error": "lens_err"}),
+            ):
+                self.assertEqual(self.worker.process_one(), "partial")
+        self.assertEqual(self.state.references["r-cond"]["title"], "Saved Right Before Patch")
+        self.assertEqual(self.state.references["r-cond"]["description"], "Safe fill")
+        self.assertEqual(self.state.references["r-cond"]["status"], "partial")
+
+    def test_reconcile_stranded_references_guards_status_and_upgrades_lenses(self) -> None:
+        self.state.references["r-done"] = {"id": "r-done", "user_id": "u1", "status": "completed", "last_error": None}
+        self.state.extracted_content["r-done"] = {"reference_id": "r-done", "user_id": "u1", "extractor": "blood-browser", "markdown": "ok"}
+        self.state.jobs.append({
+            "id": "j-done",
+            "reference_id": "r-done",
+            "user_id": "u1",
+            "job_type": "process_link",
+            "status": "failed",
+            "last_error": "lenses_upsert_failed",
+        })
+        self.state.references["r-upg"] = {"id": "r-upg", "user_id": "u1", "status": "processing", "last_error": None}
+        self.state.extracted_content["r-upg"] = {"reference_id": "r-upg", "user_id": "u1", "extractor": "blood-browser", "markdown": "ok"}
+        self.state.reference_lenses["r-upg"] = {"reference_id": "r-upg", "user_id": "u1", "model": "m", "brief": "b"}
+        self.state.jobs.append({
+            "id": "j-upg",
+            "reference_id": "r-upg",
+            "user_id": "u1",
+            "job_type": "process_link",
+            "status": "failed",
+            "last_error": "lenses_upsert_failed",
+        })
+        self.state.references["r-tr"] = {"id": "r-tr", "user_id": "u1", "status": "processing", "last_error": None}
+        self.state.transcripts["r-tr"] = {"reference_id": "r-tr", "user_id": "u1", "text": "hello"}
+        self.state.jobs.append({
+            "id": "j-tr",
+            "reference_id": "r-tr",
+            "user_id": "u1",
+            "job_type": "transcribe_media",
+            "status": "failed",
+            "last_error": "reference_update_failed",
+        })
+        self.assertEqual(self.worker.reconcile_stranded_references(), 3)
+        self.assertEqual(self.state.references["r-done"]["status"], "completed")
+        self.assertIsNone(self.state.references["r-done"]["last_error"])
+        self.assertEqual(self.state.references["r-upg"]["status"], "completed")
+        self.assertEqual(self.state.jobs[1]["status"], "completed")
+        self.assertEqual(self.state.references["r-tr"]["status"], "completed")
+
+    def test_empty_200_response_body_reports_processor_invalid_json(self) -> None:
+        class EmptyHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:
+                return
+
+            def do_POST(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), EmptyHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            code, data = job_worker.call_process_url_endpoint(f"http://127.0.0.1:{port}/process-url", "sec", "https://example.com")
+            self.assertEqual(code, 200)
+            self.assertEqual(data["error"], "processor_invalid_json")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2)
 
     def test_end_to_end_with_worker_server_handler(self) -> None:
         orig_secret = worker_server.SHARED_SECRET

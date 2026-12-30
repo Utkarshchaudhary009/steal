@@ -18,10 +18,12 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime as dt
+import ipaddress
 import json
 import os
 import re
 import signal
+import socket
 import sys
 import threading
 import time
@@ -37,9 +39,16 @@ DOWNLOAD_CHUNK_BYTES = 64 * 1024
 DEFAULT_POLL_SECONDS = 5.0
 DEFAULT_STALE_MINUTES = 15
 DEFAULT_CANDIDATE_WINDOW = 20
+DEFAULT_RETRY_BACKOFF_BASE_SECONDS = 5.0
+MAX_RETRY_BACKOFF_SECONDS = 60.0
+MAX_BACKOFF_ENTRIES = 512
+NAT64_WELL_KNOWN_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
 STORAGE_BUCKET = "steal-assets"
 SUPPORTED_JOB_TYPES = ("process_link", "read_image", "transcribe_media")
 SUPPORTED_JOB_TYPES_FILTER = f"in.({','.join(SUPPORTED_JOB_TYPES)})"
+BACKOFF_JOB_TYPES = frozenset({"process_link", "read_image"})
+RECONCILABLE_ERRORS = ("reference_update_failed", "lenses_upsert_failed")
+RECONCILABLE_ERRORS_FILTER = f"in.({','.join(RECONCILABLE_ERRORS)})"
 ALLOWED_IMAGE_MIMES = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif"})
 IMAGE_KIND_PRIORITY = {"original": 0, "screenshot": 1, "preview_image": 2, "attachment": 3}
 TERMINAL_URL_ERRORS = frozenset({
@@ -149,13 +158,64 @@ def is_valid_http_url(raw: str) -> bool:
         return False
     try:
         parsed = urllib.parse.urlparse(raw)
+        port = parsed.port
     except ValueError:
         return False
     if parsed.scheme.lower() not in ("http", "https"):
         return False
-    if not parsed.hostname or parsed.username is not None or parsed.password is not None:
+    if port is not None and (port < 1 or port > 65535):
+        return False
+    if not parsed.hostname or "%" in parsed.hostname or parsed.username is not None or parsed.password is not None:
         return False
     return True
+
+
+def _is_global_ip(raw_ip: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(raw_ip)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif ip in NAT64_WELL_KNOWN_PREFIX:
+            return False
+    if ip.is_multicast or ip.is_reserved:
+        return False
+    return ip.is_global
+
+
+def resolve_and_validate_public_url(raw_url: str) -> tuple[bool, str]:
+    if not is_valid_http_url(raw_url):
+        return False, "invalid_url"
+    parsed = urllib.parse.urlparse(raw_url)
+    host = (parsed.hostname or "").strip().rstrip(".").lower()
+    if not host:
+        return False, "url_empty_host"
+    if host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
+        return False, "url_blocked_host"
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        if _is_global_ip(host):
+            return True, ""
+        return False, "url_blocked_ip"
+    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return False, "dns_lookup_failed"
+    if not infos:
+        return False, "dns_lookup_failed"
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            return False, "url_blocked_ip"
+        if not _is_global_ip(str(sockaddr[0])):
+            return False, "url_blocked_ip"
+    return True, ""
 
 
 def _derive_sibling_endpoint(base_endpoint: str, target_path: str) -> str:
@@ -383,7 +443,12 @@ def _post_json_endpoint(
     try:
         with opener.open(req, timeout=timeout) as resp:
             raw = resp.read(4 * 1024 * 1024)
-            parsed = json.loads(raw.decode("utf-8"))
+            if not raw.strip():
+                return resp.status, {"status": "failed", "error": "processor_invalid_json"}
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                return resp.status, {"status": "failed", "error": "processor_invalid_json"}
             if not isinstance(parsed, dict):
                 return resp.status, {"status": "failed", "error": "processor_invalid_json"}
             return resp.status, parsed
@@ -473,6 +538,7 @@ class TranscriptionJobWorker:
         candidate_window: int = DEFAULT_CANDIDATE_WINDOW,
         process_url_endpoint: str | None = None,
         read_image_endpoint: str | None = None,
+        retry_backoff_base_seconds: float = DEFAULT_RETRY_BACKOFF_BASE_SECONDS,
     ):
         self.db = db
         self.transcribe_url = transcribe_url
@@ -482,6 +548,10 @@ class TranscriptionJobWorker:
         self.worker_id = worker_id or f"steal-worker-{uuid.uuid4().hex[:12]}"
         self.stale_minutes = max(1, stale_minutes)
         self.candidate_window = max(1, min(100, candidate_window))
+        self.retry_backoff_base_seconds = max(0.0, retry_backoff_base_seconds)
+        self._retry_not_before: dict[str, float] = {}
+        self._scan_offset = 0
+        self._reconcile_offset = 0
 
     def _update_job_guarded(
         self,
@@ -511,11 +581,14 @@ class TranscriptionJobWorker:
         status: str,
         last_error: str | None,
         extra_fields: dict | None = None,
+        only_if_status: str | None = None,
     ) -> bool:
         body: dict = {"status": status, "last_error": last_error}
         if extra_fields:
             body.update(extra_fields)
         q = f"/rest/v1/references?id=eq.{_q(reference_id)}&user_id=eq.{_q(user_id)}"
+        if only_if_status:
+            q += f"&status=eq.{_q(only_if_status)}"
         code, _ = self.db.request_json(
             "PATCH",
             q,
@@ -523,6 +596,30 @@ class TranscriptionJobWorker:
             extra_headers={"Prefer": "return=minimal"},
         )
         return code in (200, 204)
+
+    def _backfill_reference_field_if_empty(
+        self,
+        reference_id: str,
+        user_id: str,
+        field_name: str,
+        value: str,
+    ) -> bool:
+        q = (
+            f"/rest/v1/references?id=eq.{_q(reference_id)}"
+            f"&user_id=eq.{_q(user_id)}"
+            f"&or=({field_name}.is.null,{field_name}.eq.{_q('\"\"')})"
+        )
+        code, _ = self.db.request_json(
+            "PATCH",
+            q,
+            body={field_name: value},
+            extra_headers={"Prefer": "return=minimal"},
+        )
+        return code in (200, 204)
+
+    def _apply_metadata_backfill(self, reference_id: str, user_id: str, meta_patch: dict[str, str]) -> None:
+        for field_name, value in meta_patch.items():
+            self._backfill_reference_field_if_empty(reference_id, user_id, field_name, value)
 
     def _get_reference(self, reference_id: str, user_id: str) -> tuple[dict | None, str]:
         q = (
@@ -643,6 +740,107 @@ class TranscriptionJobWorker:
                     recovered += 1
         return recovered
 
+    def _has_row(self, table: str, reference_id: str, user_id: str) -> bool:
+        q = (
+            f"/rest/v1/{table}?select=reference_id"
+            f"&reference_id=eq.{_q(reference_id)}"
+            f"&user_id=eq.{_q(user_id)}"
+            "&limit=1"
+        )
+        code, rows = self.db.request_json("GET", q)
+        return code == 200 and isinstance(rows, list) and len(rows) == 1
+
+    def reconcile_stranded_references(self) -> int:
+        q = (
+            "/rest/v1/processing_jobs?select=id,reference_id,user_id,job_type,last_error"
+            f"&job_type={SUPPORTED_JOB_TYPES_FILTER}"
+            "&status=eq.failed"
+            f"&last_error={RECONCILABLE_ERRORS_FILTER}"
+            "&order=updated_at.asc,id.asc"
+            f"&limit={self.candidate_window}"
+            f"&offset={self._reconcile_offset}"
+        )
+        code, rows = self.db.request_json("GET", q)
+        if code != 200 or not isinstance(rows, list):
+            return 0
+        if len(rows) < self.candidate_window:
+            self._reconcile_offset = 0
+        else:
+            self._reconcile_offset += self.candidate_window
+        reconciled = 0
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            job_id = str(row.get("id") or "")
+            ref_id = str(row.get("reference_id") or "")
+            user_id = str(row.get("user_id") or "")
+            job_type = str(row.get("job_type") or "")
+            last_error = str(row.get("last_error") or "")
+            if not (job_id and ref_id and user_id and last_error in RECONCILABLE_ERRORS):
+                continue
+            if job_type == "transcribe_media":
+                if not self._has_row("transcripts", ref_id, user_id):
+                    continue
+                target_status = "completed"
+                target_error: str | None = None
+            elif job_type == "read_image":
+                if not self._has_row("extracted_content", ref_id, user_id):
+                    continue
+                target_status = "completed"
+                target_error = None
+            elif job_type == "process_link":
+                if not self._has_row("extracted_content", ref_id, user_id):
+                    continue
+                if self._has_row("reference_lenses", ref_id, user_id):
+                    target_status = "completed"
+                    target_error = None
+                else:
+                    target_status = "partial"
+                    target_error = "lenses_upsert_failed" if last_error == "lenses_upsert_failed" else "lenses_missing"
+            else:
+                continue
+            claim_q = (
+                f"/rest/v1/processing_jobs?id=eq.{_q(job_id)}"
+                "&status=eq.failed"
+                f"&last_error=eq.{_q(last_error)}"
+            )
+            c_code, c_rows = self.db.request_json(
+                "PATCH",
+                claim_q,
+                body={
+                    "status": "running",
+                    "locked_by": self.worker_id,
+                    "locked_at": iso_utc(),
+                },
+                extra_headers={"Prefer": "return=representation"},
+            )
+            if not (c_code == 200 and isinstance(c_rows, list) and len(c_rows) == 1 and c_rows[0].get("locked_by") == self.worker_id):
+                continue
+            if not self._update_reference(ref_id, user_id, target_status, target_error, only_if_status="processing"):
+                self._update_job_guarded(
+                    job_id,
+                    self.worker_id,
+                    {
+                        "status": "failed",
+                        "last_error": last_error,
+                        "locked_at": None,
+                        "locked_by": None,
+                    },
+                )
+                continue
+            if self._update_job_guarded(
+                job_id,
+                self.worker_id,
+                {
+                    "status": target_status,
+                    "last_error": target_error,
+                    "locked_at": None,
+                    "locked_by": None,
+                },
+            ):
+                reconciled += 1
+        return reconciled
+
     def _list_assets(self, reference_id: str, user_id: str) -> list[dict]:
         q = (
             "/rest/v1/reference_assets?select=id,reference_id,user_id,kind,bucket,storage_path,mime_type,size_bytes"
@@ -691,6 +889,37 @@ class TranscriptionJobWorker:
             },
         )
 
+    def _prune_retry_backoff(self, now: float) -> None:
+        if len(self._retry_not_before) < MAX_BACKOFF_ENTRIES:
+            return
+        expired = [jid for jid, ts in self._retry_not_before.items() if ts <= now]
+        for jid in expired:
+            self._retry_not_before.pop(jid, None)
+        while len(self._retry_not_before) >= MAX_BACKOFF_ENTRIES:
+            oldest_key = min(self._retry_not_before, key=self._retry_not_before.__getitem__)
+            self._retry_not_before.pop(oldest_key, None)
+
+    def _schedule_retry_backoff(self, job_id: str, attempts: int) -> None:
+        if self.retry_backoff_base_seconds <= 0.0:
+            return
+        now = time.monotonic()
+        self._prune_retry_backoff(now)
+        exp = min(30, max(0, attempts - 1))
+        delay = min(MAX_RETRY_BACKOFF_SECONDS, self.retry_backoff_base_seconds * (2.0 ** exp))
+        self._retry_not_before[job_id] = now + delay
+
+    def _clear_retry_backoff(self, job_id: str) -> None:
+        self._retry_not_before.pop(job_id, None)
+
+    def _is_backed_off(self, job_id: str) -> bool:
+        deadline = self._retry_not_before.get(job_id)
+        if deadline is None:
+            return False
+        if time.monotonic() >= deadline:
+            self._retry_not_before.pop(job_id, None)
+            return False
+        return True
+
     def _fail_terminal(
         self,
         job_id: str,
@@ -700,6 +929,7 @@ class TranscriptionJobWorker:
         mark_reference_failed: bool = True,
         fallback: str = "processing_failed",
     ) -> str:
+        self._clear_retry_backoff(job_id)
         safe_err = sanitize_error_code(err, fallback=fallback)
         updated = self._update_job_guarded(
             job_id,
@@ -725,10 +955,12 @@ class TranscriptionJobWorker:
         err: str,
         mark_reference_failed: bool = True,
         fallback: str = "transcription_failed",
+        apply_backoff: bool = False,
     ) -> str:
         safe_err = sanitize_error_code(err, fallback=fallback)
         terminal = attempts >= max_attempts
         if terminal:
+            self._clear_retry_backoff(job_id)
             updated = self._update_job_guarded(
                 job_id,
                 self.worker_id,
@@ -752,23 +984,30 @@ class TranscriptionJobWorker:
                 "locked_by": None,
             },
         )
+        if updated and apply_backoff:
+            self._schedule_retry_backoff(job_id, attempts)
+        elif not updated:
+            self._clear_retry_backoff(job_id)
         return "requeued" if updated else "lock_lost"
 
     def _iter_pending_jobs(self, max_pages: int = 25):
         seen_ids: set[str] = set()
         hit_page_cap = False
+        start_offset = self._scan_offset
+        next_offset = 0
         for page in range(max_pages):
-            offset = page * self.candidate_window
+            offset = start_offset + page * self.candidate_window
             q = (
                 "/rest/v1/processing_jobs?select=id,reference_id,user_id,job_type,status,attempts,max_attempts,created_at"
                 f"&job_type={SUPPORTED_JOB_TYPES_FILTER}"
                 "&status=eq.pending"
-                "&order=created_at.asc"
+                "&order=created_at.asc,id.asc"
                 f"&limit={self.candidate_window}"
                 f"&offset={offset}"
             )
             code, jobs = self.db.request_json("GET", q)
             if code != 200 or not isinstance(jobs, list) or not jobs:
+                next_offset = 0
                 break
             for job in jobs:
                 if isinstance(job, dict):
@@ -777,15 +1016,18 @@ class TranscriptionJobWorker:
                         seen_ids.add(jid)
                 yield job
             if len(jobs) < self.candidate_window:
+                next_offset = 0
                 break
             if page == max_pages - 1:
                 hit_page_cap = True
-        if hit_page_cap:
+                next_offset = offset + self.candidate_window
+        self._scan_offset = next_offset
+        if hit_page_cap or start_offset > 0:
             q = (
                 "/rest/v1/processing_jobs?select=id,reference_id,user_id,job_type,status,attempts,max_attempts,created_at"
                 f"&job_type={SUPPORTED_JOB_TYPES_FILTER}"
                 "&status=eq.pending"
-                "&order=created_at.desc"
+                "&order=created_at.desc,id.desc"
                 f"&limit={self.candidate_window}"
             )
             code, jobs = self.db.request_json("GET", q)
@@ -800,15 +1042,18 @@ class TranscriptionJobWorker:
         if ref is None:
             if ref_err == "reference_not_found":
                 return self._fail_terminal(job_id, ref_id, user_id, ref_err, mark_reference_failed=False)
-            return self._fail_or_retry(job_id, ref_id, user_id, attempts, max_attempts, ref_err, fallback="process_url_failed")
+            return self._fail_or_retry(job_id, ref_id, user_id, attempts, max_attempts, ref_err, fallback="process_url_failed", apply_backoff=True)
 
         raw_source = str(ref.get("source_url") or "").strip()
         raw_original = str(ref.get("original_url") or "").strip()
         target_url = raw_source or raw_original
         if not target_url:
             return self._fail_terminal(job_id, ref_id, user_id, "missing_url", fallback="process_url_failed")
-        if not is_valid_http_url(target_url):
-            return self._fail_terminal(job_id, ref_id, user_id, "invalid_url", fallback="process_url_failed")
+        url_ok, url_err = resolve_and_validate_public_url(target_url)
+        if not url_ok:
+            if url_err in TERMINAL_URL_ERRORS:
+                return self._fail_terminal(job_id, ref_id, user_id, url_err, fallback="process_url_failed")
+            return self._fail_or_retry(job_id, ref_id, user_id, attempts, max_attempts, url_err, fallback="process_url_failed", apply_backoff=True)
 
         http_code, res = call_process_url_endpoint(self.process_url_endpoint, self.shared_secret, target_url)
         if http_code == 503 and res.get("error") == "busy":
@@ -823,10 +1068,10 @@ class TranscriptionJobWorker:
         if http_code == 200 and res.get("ok") is True and status in ("completed", "partial"):
             extracted = res.get("extracted")
             if not isinstance(extracted, dict):
-                return self._fail_or_retry(job_id, ref_id, user_id, attempts, max_attempts, "invalid_processor_response", fallback="process_url_failed")
+                return self._fail_or_retry(job_id, ref_id, user_id, attempts, max_attempts, "invalid_processor_response", fallback="process_url_failed", apply_backoff=True)
             extractor = str(extracted.get("extractor") or "").strip()[:64]
             if not extractor:
-                return self._fail_or_retry(job_id, ref_id, user_id, attempts, max_attempts, "invalid_processor_response", fallback="process_url_failed")
+                return self._fail_or_retry(job_id, ref_id, user_id, attempts, max_attempts, "invalid_processor_response", fallback="process_url_failed", apply_backoff=True)
             markdown = extracted.get("markdown")
             markdown_text = markdown if isinstance(markdown, str) else ""
 
@@ -838,7 +1083,7 @@ class TranscriptionJobWorker:
                 user_id,
                 {"extractor": extractor, "markdown": markdown_text},
             ):
-                return self._fail_or_retry(job_id, ref_id, user_id, attempts, max_attempts, "extracted_content_upsert_failed", fallback="process_url_failed")
+                return self._fail_or_retry(job_id, ref_id, user_id, attempts, max_attempts, "extracted_content_upsert_failed", fallback="process_url_failed", apply_backoff=True)
 
             lenses = res.get("lenses")
             final_status = "completed"
@@ -865,11 +1110,13 @@ class TranscriptionJobWorker:
                             "lenses_upsert_failed",
                             mark_reference_failed=False,
                             fallback="process_url_failed",
+                            apply_backoff=True,
                         )
                         if outcome == "failed":
                             fresh_ref, _ = self._get_reference(ref_id, user_id)
-                            meta_patch = build_reference_metadata_patch(fresh_ref, extracted) if fresh_ref is not None else {}
-                            self._update_reference(ref_id, user_id, "partial", "lenses_upsert_failed", extra_fields=meta_patch)
+                            if fresh_ref is not None:
+                                self._apply_metadata_backfill(ref_id, user_id, build_reference_metadata_patch(fresh_ref, extracted))
+                            self._update_reference(ref_id, user_id, "partial", "lenses_upsert_failed")
                         return outcome
             else:
                 final_status = "partial"
@@ -879,8 +1126,9 @@ class TranscriptionJobWorker:
                 return "lock_lost"
 
             fresh_ref, _ = self._get_reference(ref_id, user_id)
-            meta_patch = build_reference_metadata_patch(fresh_ref, extracted) if fresh_ref is not None else {}
-            if not self._update_reference(ref_id, user_id, final_status, final_error, extra_fields=meta_patch):
+            if fresh_ref is not None:
+                self._apply_metadata_backfill(ref_id, user_id, build_reference_metadata_patch(fresh_ref, extracted))
+            if not self._update_reference(ref_id, user_id, final_status, final_error):
                 return self._fail_or_retry(
                     job_id,
                     ref_id,
@@ -890,7 +1138,9 @@ class TranscriptionJobWorker:
                     "reference_update_failed",
                     mark_reference_failed=False,
                     fallback="process_url_failed",
+                    apply_backoff=True,
                 )
+            self._clear_retry_backoff(job_id)
             ok = self._update_job_guarded(
                 job_id,
                 self.worker_id,
@@ -907,7 +1157,7 @@ class TranscriptionJobWorker:
             return self._fail_terminal(job_id, ref_id, user_id, err_code, fallback="process_url_failed")
 
         raw_err = err_code or (f"process_url_http_{http_code}" if http_code else "process_url_failed")
-        return self._fail_or_retry(job_id, ref_id, user_id, attempts, max_attempts, raw_err, fallback="process_url_failed")
+        return self._fail_or_retry(job_id, ref_id, user_id, attempts, max_attempts, raw_err, fallback="process_url_failed", apply_backoff=True)
 
     def _handle_read_image(
         self,
@@ -929,7 +1179,7 @@ class TranscriptionJobWorker:
         if image_bytes is None:
             if dl_err in TERMINAL_IMAGE_ERRORS:
                 return self._fail_terminal(job_id, ref_id, user_id, dl_err, fallback="read_image_failed")
-            return self._fail_or_retry(job_id, ref_id, user_id, attempts, max_attempts, dl_err, fallback="read_image_failed")
+            return self._fail_or_retry(job_id, ref_id, user_id, attempts, max_attempts, dl_err, fallback="read_image_failed", apply_backoff=True)
 
         http_code, res = call_read_image_endpoint(self.read_image_endpoint, self.shared_secret, image_bytes, mime_type)
         if http_code == 503 and res.get("error") == "busy":
@@ -962,7 +1212,7 @@ class TranscriptionJobWorker:
                     "image_tags": image_tags,
                 },
             ):
-                return self._fail_or_retry(job_id, ref_id, user_id, attempts, max_attempts, "extracted_content_upsert_failed", fallback="read_image_failed")
+                return self._fail_or_retry(job_id, ref_id, user_id, attempts, max_attempts, "extracted_content_upsert_failed", fallback="read_image_failed", apply_backoff=True)
 
             if not self._update_job_guarded(job_id, self.worker_id, {"status": "running", "last_error": None}):
                 return "lock_lost"
@@ -977,7 +1227,9 @@ class TranscriptionJobWorker:
                     "reference_update_failed",
                     mark_reference_failed=False,
                     fallback="read_image_failed",
+                    apply_backoff=True,
                 )
+            self._clear_retry_backoff(job_id)
             ok = self._update_job_guarded(
                 job_id,
                 self.worker_id,
@@ -994,7 +1246,7 @@ class TranscriptionJobWorker:
             return self._fail_terminal(job_id, ref_id, user_id, err_code, fallback="read_image_failed")
 
         raw_err = err_code or (f"read_image_http_{http_code}" if http_code else "read_image_failed")
-        return self._fail_or_retry(job_id, ref_id, user_id, attempts, max_attempts, raw_err, fallback="read_image_failed")
+        return self._fail_or_retry(job_id, ref_id, user_id, attempts, max_attempts, raw_err, fallback="read_image_failed", apply_backoff=True)
 
     def _handle_transcribe_media(
         self,
@@ -1068,6 +1320,7 @@ class TranscriptionJobWorker:
 
     def process_one(self) -> str:
         self.recover_stale_locks()
+        self.reconcile_stranded_references()
         saw_any = False
 
         for job in self._iter_pending_jobs():
@@ -1076,10 +1329,13 @@ class TranscriptionJobWorker:
                 return "stopping"
             if not isinstance(job, dict):
                 continue
+            job_id_cand = str(job.get("id") or "")
             job_type = str(job.get("job_type") or "")
             ref_id = str(job.get("reference_id") or "")
             user_id = str(job.get("user_id") or "")
             if job_type not in SUPPORTED_JOB_TYPES or not (ref_id and user_id):
+                continue
+            if job_type in BACKOFF_JOB_TYPES and job_id_cand and self._is_backed_off(job_id_cand):
                 continue
 
             asset: dict | None = None
@@ -1114,7 +1370,7 @@ class TranscriptionJobWorker:
 
     def run_forever(self, poll_seconds: float = DEFAULT_POLL_SECONDS) -> int:
         continue_outcomes = (
-            {"completed", "partial", "requeued", "failed", "reference_not_found"}
+            {"completed", "partial", "failed", "reference_not_found"}
             | TERMINAL_URL_ERRORS
             | TERMINAL_IMAGE_ERRORS
             | TERMINAL_MEDIA_ERRORS
