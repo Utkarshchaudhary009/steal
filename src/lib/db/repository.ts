@@ -1,4 +1,5 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { isRetryableItemKind } from "../items.ts";
 import type {
   Collection,
   ItemKind,
@@ -15,6 +16,7 @@ import {
 } from "../validation.ts";
 import {
   type CollectionRow,
+  type ExtractedContentRow,
   mapCollectionRow,
   mapPreferencesRow,
   mapReferenceRow,
@@ -240,36 +242,83 @@ export async function deleteCollection(
   if (error) throw new Error(error.message);
 }
 
+export type ProcessingJobType =
+  | "process_link"
+  | "read_image"
+  | "transcribe_media"
+  | "generate_lenses";
+
+export function jobTypeForSourceType(
+  sourceType: ItemKind,
+): ProcessingJobType | null {
+  if (sourceType === "note") return null;
+  if (sourceType === "link") return "process_link";
+  if (sourceType === "image") return "read_image";
+  if (sourceType === "audio" || sourceType === "video") {
+    return "transcribe_media";
+  }
+  return "generate_lenses";
+}
+
+export type RetryReferenceResult =
+  | {
+      ok: true;
+      item: SavedItem;
+      job: { id: string; jobType: ProcessingJobType; status: "pending" };
+      statusWarning?: boolean;
+    }
+  | {
+      ok: false;
+      code: "NOT_FOUND" | "UNSUPPORTED_SOURCE_TYPE" | "JOB_ALREADY_ACTIVE";
+      message: string;
+      activeJob?: { id: string; jobType: ProcessingJobType; status: string };
+    };
+
 async function hydrateReferences(
   supabase: SupabaseClient,
   userId: string,
   rows: ReferenceRow[],
   unsortedCollectionId: string,
+  options?: { includeExtractedContent?: boolean },
 ): Promise<SavedItem[]> {
   if (rows.length === 0) return [];
   const ids = rows.map((r) => r.id);
 
-  const [assetsRes, transcriptsRes, lensesRes] = await Promise.all([
-    supabase
-      .from("reference_assets")
-      .select(
-        "id, reference_id, kind, bucket, storage_path, mime_type, size_bytes, display_name, duration_sec",
-      )
-      .eq("user_id", userId)
-      .in("reference_id", ids),
-    supabase
-      .from("transcripts")
-      .select("reference_id, text, provider, model")
-      .eq("user_id", userId)
-      .in("reference_id", ids),
-    supabase
-      .from("reference_lenses")
-      .select(
-        "reference_id, brief, steal_masterclass, receipts, angles, catch_items",
-      )
-      .eq("user_id", userId)
-      .in("reference_id", ids),
-  ]);
+  const [assetsRes, transcriptsRes, lensesRes, extractedRes] =
+    await Promise.all([
+      supabase
+        .from("reference_assets")
+        .select(
+          "id, reference_id, kind, bucket, storage_path, mime_type, size_bytes, display_name, duration_sec",
+        )
+        .eq("user_id", userId)
+        .in("reference_id", ids),
+      supabase
+        .from("transcripts")
+        .select("reference_id, text, provider, model")
+        .eq("user_id", userId)
+        .in("reference_id", ids),
+      supabase
+        .from("reference_lenses")
+        .select(
+          "reference_id, brief, steal_masterclass, receipts, angles, catch_items",
+        )
+        .eq("user_id", userId)
+        .in("reference_id", ids),
+      options?.includeExtractedContent
+        ? supabase
+            .from("extracted_content")
+            .select(
+              "reference_id, extractor, markdown, ocr_text, image_description, image_tags, extracted_at",
+            )
+            .eq("user_id", userId)
+            .in("reference_id", ids)
+        : Promise.resolve(null),
+    ]);
+
+  if (extractedRes?.error) {
+    throw new Error(extractedRes.error.message);
+  }
 
   const assetsByRef = new Map<string, ReferenceAssetRow[]>();
   const signedUrls: Record<string, string> = {};
@@ -326,6 +375,11 @@ async function hydrateReferences(
     lensesByRef.set(l.reference_id, l);
   }
 
+  const extractedByRef = new Map<string, ExtractedContentRow>();
+  for (const e of (extractedRes?.data ?? []) as ExtractedContentRow[]) {
+    extractedByRef.set(e.reference_id, e);
+  }
+
   return rows.map((row) =>
     mapReferenceRow(row, {
       unsortedCollectionId,
@@ -333,6 +387,7 @@ async function hydrateReferences(
       signedUrls,
       transcript: transcriptsByRef.get(row.id) ?? null,
       lenses: lensesByRef.get(row.id) ?? null,
+      extractedContent: extractedByRef.get(row.id) ?? null,
     }),
   );
 }
@@ -379,8 +434,173 @@ export async function getReferenceById(
     userId,
     [data as ReferenceRow],
     unsortedCollectionId,
+    { includeExtractedContent: true },
   );
   return hydrated[0] ?? null;
+}
+
+export async function retryReference(
+  supabase: SupabaseClient,
+  userId: string,
+  id: string,
+  unsortedCollectionId: string,
+): Promise<RetryReferenceResult> {
+  const { data: refData, error: refErr } = await supabase
+    .from("references")
+    .select("*")
+    .eq("id", id)
+    .eq("user_id", userId)
+    .maybeSingle();
+
+  if (refErr) throw new Error(refErr.message);
+  if (!refData) {
+    return { ok: false, code: "NOT_FOUND", message: "Reference not found" };
+  }
+
+  const refRow = refData as ReferenceRow;
+  if (!isRetryableItemKind(refRow.source_type)) {
+    return {
+      ok: false,
+      code: "UNSUPPORTED_SOURCE_TYPE",
+      message:
+        refRow.source_type === "note"
+          ? "Notes do not require background processing"
+          : "File references do not yet support background reprocessing",
+    };
+  }
+  const jobType = jobTypeForSourceType(refRow.source_type);
+  if (!jobType) {
+    return {
+      ok: false,
+      code: "UNSUPPORTED_SOURCE_TYPE",
+      message: "This reference type does not support background processing",
+    };
+  }
+
+  const { data: activeJobs, error: activeErr } = await supabase
+    .from("processing_jobs")
+    .select("id, status")
+    .eq("reference_id", id)
+    .eq("user_id", userId)
+    .eq("job_type", jobType)
+    .in("status", ["pending", "running"])
+    .limit(1);
+
+  if (activeErr) throw new Error(activeErr.message);
+  const existing = (activeJobs ?? [])[0] as
+    | { id: string; status: string }
+    | undefined;
+  if (existing) {
+    return {
+      ok: false,
+      code: "JOB_ALREADY_ACTIVE",
+      message:
+        existing.status === "running"
+          ? "A processing job is already running for this reference"
+          : "A processing job is already queued for this reference",
+      activeJob: { id: existing.id, jobType, status: existing.status },
+    };
+  }
+
+  const { data: insertedJob, error: jobErr } = await supabase
+    .from("processing_jobs")
+    .insert({
+      reference_id: id,
+      user_id: userId,
+      job_type: jobType,
+      status: "pending",
+      attempts: 0,
+      locked_at: null,
+      locked_by: null,
+    })
+    .select("id, status")
+    .single();
+
+  if (jobErr) {
+    if (jobErr.code === "23505") {
+      return {
+        ok: false,
+        code: "JOB_ALREADY_ACTIVE",
+        message: "A processing job is already active for this reference",
+      };
+    }
+    throw new Error(jobErr.message);
+  }
+  if (!insertedJob) {
+    throw new Error("Failed to enqueue processing job");
+  }
+
+  // Guard status/last_error so a fast worker transition isn't clobbered back to pending.
+  let updateQuery = supabase
+    .from("references")
+    .update({
+      status: "pending",
+      last_error: null,
+    })
+    .eq("id", id)
+    .eq("user_id", userId)
+    .eq("status", refRow.status);
+  if (refRow.last_error === null) {
+    updateQuery = updateQuery.is("last_error", null);
+  } else {
+    updateQuery = updateQuery.eq("last_error", refRow.last_error);
+  }
+
+  const { data: updatedRef, error: updateErr } = await updateQuery
+    .select("*")
+    .maybeSingle();
+
+  let nextRow: ReferenceRow = refRow;
+  let statusWarning = false;
+
+  if (updateErr) {
+    // The job is already durably queued; do not fail with 500 or encourage duplicate retries.
+    statusWarning = true;
+  } else if (updatedRef) {
+    nextRow = updatedRef as ReferenceRow;
+  } else {
+    // Either the worker already updated the row OR the reference was concurrently deleted.
+    const { data: currentRef, error: recheckErr } = await supabase
+      .from("references")
+      .select("*")
+      .eq("id", id)
+      .eq("user_id", userId)
+      .maybeSingle();
+    if (recheckErr) {
+      statusWarning = true;
+    } else if (!currentRef) {
+      return { ok: false, code: "NOT_FOUND", message: "Reference not found" };
+    } else {
+      nextRow = currentRef as ReferenceRow;
+    }
+  }
+
+  let item: SavedItem;
+  try {
+    const hydrated = await hydrateReferences(
+      supabase,
+      userId,
+      [nextRow],
+      unsortedCollectionId,
+      { includeExtractedContent: true },
+    );
+    item = hydrated[0] ?? mapReferenceRow(nextRow, { unsortedCollectionId });
+  } catch {
+    // The job is already committed; avoid returning 500 on a post-commit hydration read failure.
+    item = mapReferenceRow(nextRow, { unsortedCollectionId });
+    statusWarning = true;
+  }
+
+  return {
+    ok: true,
+    item,
+    job: {
+      id: (insertedJob as { id: string }).id,
+      jobType,
+      status: "pending",
+    },
+    ...(statusWarning ? { statusWarning: true } : {}),
+  };
 }
 
 export async function createReference(
@@ -415,21 +635,16 @@ export async function createReference(
   const row = data as ReferenceRow;
 
   // Save-before-processing invariant: enqueue durable async job for non-note captures.
-  if (input.sourceType !== "note") {
-    const jobType =
-      input.sourceType === "link"
-        ? "process_link"
-        : input.sourceType === "image"
-          ? "read_image"
-          : input.sourceType === "audio" || input.sourceType === "video"
-            ? "transcribe_media"
-            : "generate_lenses";
+  const jobType = jobTypeForSourceType(input.sourceType);
+  if (jobType) {
     const { error: jobError } = await supabase.from("processing_jobs").insert({
       reference_id: row.id,
       user_id: userId,
       job_type: jobType,
       status: "pending",
       attempts: 0,
+      locked_at: null,
+      locked_by: null,
     });
     if (jobError) {
       await supabase

@@ -70,6 +70,15 @@ export type ReferenceStatus =
   | "partial"
   | "failed";
 
+export type ExtractedContent = {
+  extractor: string;
+  markdown: string;
+  ocrText: string;
+  imageDescription: string;
+  imageTags: string[];
+  extractedAt: string;
+};
+
 export type SavedItem = {
   id: string;
   kind: ItemKind;
@@ -87,6 +96,7 @@ export type SavedItem = {
   lastError?: string | null;
   voiceMemo?: VoiceMemo;
   attachments?: Attachment[];
+  extractedContent?: ExtractedContent;
   lenses?: LensItem[];
 };
 

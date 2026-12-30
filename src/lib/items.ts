@@ -8,6 +8,29 @@ import type {
 
 export const WHY_CHIPS = ["Layout", "Copy", "Motion", "Palette"] as const;
 
+export const RETRYABLE_ITEM_KINDS = new Set<ItemKind>([
+  "link",
+  "image",
+  "audio",
+  "video",
+]);
+
+export function isRetryableItemKind(kind: ItemKind): boolean {
+  return RETRYABLE_ITEM_KINDS.has(kind);
+}
+
+export function hasVisibleExtractedContent(
+  extracted: SavedItem["extractedContent"],
+): boolean {
+  if (!extracted) return false;
+  return (
+    extracted.markdown.trim().length > 0 ||
+    extracted.ocrText.trim().length > 0 ||
+    extracted.imageDescription.trim().length > 0 ||
+    extracted.imageTags.some((tag) => tag.trim().length > 0)
+  );
+}
+
 export function winkfoldUrl(
   pack: WinkfoldPack,
   seed: string,

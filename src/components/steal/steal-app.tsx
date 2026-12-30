@@ -221,6 +221,18 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
     useState<Collection[]>(SEED_COLLECTIONS);
   const [items, setItems] = useState<SavedItem[]>(SEED_ITEMS);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [detailLoadingId, setDetailLoadingId] = useState<string | null>(null);
+  const [detailError, setDetailError] = useState<{
+    id: string;
+    message: string;
+  } | null>(null);
+  const [detailReloadNonce, setDetailReloadNonce] = useState(0);
+  const [retryingIds, setRetryingIds] = useState<Record<string, boolean>>({});
+  const [retryFeedback, setRetryFeedback] = useState<{
+    id: string;
+    message: string;
+    error?: boolean;
+  } | null>(null);
   const [activeCollectionId, setActiveCollectionId] = useState<string | null>(
     null,
   );
@@ -311,6 +323,9 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
   const undoTimerRef = useRef<number | null>(null);
   const pendingUndoCommitRef = useRef<(() => void) | null>(null);
   const remotePatchRef = useRef<Map<string, number>>(new Map());
+  const selectedIdRef = useRef<string | null>(null);
+  const retryingIdsRef = useRef<Set<string>>(new Set());
+  const itemStatusVersionRef = useRef<Map<string, number>>(new Map());
   const pendingCollectionPromisesRef = useRef<
     Map<string, Promise<string | null>>
   >(new Map());
@@ -459,44 +474,199 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
     itemsRef.current = items;
   }, [items]);
 
-  const hasPendingTranscript = useMemo(
-    () => items.some((it) => it.voiceMemo?.transcriptStatus === "pending"),
+  useEffect(() => {
+    selectedIdRef.current = selectedId;
+  }, [selectedId]);
+
+  const hasPendingProcessing = useMemo(
+    () =>
+      items.some(
+        (it) =>
+          it.voiceMemo?.transcriptStatus === "pending" ||
+          it.rawStatus === "pending" ||
+          it.rawStatus === "processing",
+      ),
     [items],
   );
 
-  // Refresh short-lived signed Storage URLs for active authenticated sessions,
-  // and poll faster while a voice memo transcript is still pending.
+  // Load full detail (including extracted_content) when opening a remote reference.
   useEffect(() => {
-    if (!isRemoteSynced) return;
-    const refresh = () => {
-      if (document.visibilityState !== "visible") return;
-      const pending = itemsRef.current.some(
-        (it) => it.voiceMemo?.transcriptStatus === "pending",
-      );
-      if (!pending && Date.now() - lastRefreshAtRef.current < 10 * 60 * 1000) {
-        return;
-      }
-      lastRefreshAtRef.current = Date.now();
-      void fetch("/api/references", { cache: "no-store" })
-        .then((res) =>
-          res.ok ? (res.json() as Promise<{ items?: SavedItem[] }>) : null,
-        )
-        .then((data) => {
-          if (!data?.items) return;
-          const freshById = new Map(data.items.map((it) => [it.id, it]));
-          setItems((prev) =>
-            prev.map((it) => {
-              const fresh = freshById.get(it.id);
-              if (!fresh) return it;
+    const _reload = detailReloadNonce;
+    void _reload;
+    if (!selectedId || !isRemoteSynced || !isUuid(selectedId)) {
+      setDetailLoadingId(null);
+      setDetailError(null);
+      return;
+    }
+
+    const controller = new AbortController();
+    const targetId = selectedId;
+    const startStatusVersion = itemStatusVersionRef.current.get(targetId) ?? 0;
+    setDetailLoadingId(targetId);
+    setDetailError((cur) => (cur?.id === targetId ? null : cur));
+
+    void fetch(`/api/references/${targetId}`, {
+      cache: "no-store",
+      signal: controller.signal,
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          let errMsg = "Could not load extracted content";
+          try {
+            const body = (await res.json()) as { error?: string };
+            if (body?.error) errMsg = body.error;
+          } catch {
+            // Keep default message.
+          }
+          throw new Error(errMsg);
+        }
+        return (await res.json()) as { item?: SavedItem };
+      })
+      .then((data) => {
+        if (controller.signal.aborted || !data?.item) return;
+        const fresh = data.item;
+        const hasPendingPatch = remotePatchRef.current.has(targetId);
+        const statusUnchanged =
+          (itemStatusVersionRef.current.get(targetId) ?? 0) ===
+          startStatusVersion;
+        setItems((prev) =>
+          prev.map((it) => {
+            if (it.id !== targetId) return it;
+            const statusFields = statusUnchanged
+              ? {
+                  status: fresh.status,
+                  rawStatus: fresh.rawStatus,
+                  lastError: fresh.lastError,
+                }
+              : {};
+            if (hasPendingPatch) {
               return {
                 ...it,
+                ...statusFields,
+                extractedContent: fresh.extractedContent,
                 attachments: fresh.attachments ?? it.attachments,
                 voiceMemo: fresh.voiceMemo
                   ? { ...it.voiceMemo, ...fresh.voiceMemo }
                   : it.voiceMemo,
               };
+            }
+            return {
+              ...it,
+              ...statusFields,
+              extractedContent: fresh.extractedContent,
+              attachments: fresh.attachments ?? it.attachments,
+              voiceMemo: fresh.voiceMemo
+                ? { ...it.voiceMemo, ...fresh.voiceMemo }
+                : it.voiceMemo,
+              lenses: fresh.lenses ?? it.lenses,
+            };
+          }),
+        );
+        setDetailLoadingId((cur) => (cur === targetId ? null : cur));
+      })
+      .catch((err) => {
+        if (controller.signal.aborted) return;
+        setDetailLoadingId((cur) => (cur === targetId ? null : cur));
+        setDetailError({
+          id: targetId,
+          message:
+            err instanceof Error
+              ? err.message
+              : "Could not load extracted content",
+        });
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [selectedId, isRemoteSynced, detailReloadNonce]);
+
+  useEffect(() => {
+    setRetryFeedback((cur) => (cur && cur.id === selectedId ? cur : null));
+  }, [selectedId]);
+
+  // Refresh short-lived signed Storage URLs for active authenticated sessions,
+  // and poll faster while any reference or voice memo transcript is still pending.
+  useEffect(() => {
+    if (!isRemoteSynced) return;
+    let activeController: AbortController | null = null;
+    const refresh = () => {
+      if (document.visibilityState !== "visible") return;
+      const pending = itemsRef.current.some(
+        (it) =>
+          it.voiceMemo?.transcriptStatus === "pending" ||
+          it.rawStatus === "pending" ||
+          it.rawStatus === "processing",
+      );
+      if (!pending && Date.now() - lastRefreshAtRef.current < 10 * 60 * 1000) {
+        return;
+      }
+      lastRefreshAtRef.current = Date.now();
+      activeController?.abort();
+      const controller = new AbortController();
+      activeController = controller;
+      const versionSnapshot = new Map(itemStatusVersionRef.current);
+      void fetch("/api/references", {
+        cache: "no-store",
+        signal: controller.signal,
+      })
+        .then((res) =>
+          res.ok ? (res.json() as Promise<{ items?: SavedItem[] }>) : null,
+        )
+        .then((data) => {
+          if (controller.signal.aborted || !data?.items) return;
+          const freshById = new Map(data.items.map((it) => [it.id, it]));
+          const activeId = selectedIdRef.current;
+          let shouldReloadActive = false;
+          if (activeId) {
+            const activeUnchanged =
+              (itemStatusVersionRef.current.get(activeId) ?? 0) ===
+              (versionSnapshot.get(activeId) ?? 0);
+            const prevActive = itemsRef.current.find(
+              (it) => it.id === activeId,
+            );
+            const freshActive = freshById.get(activeId);
+            if (
+              activeUnchanged &&
+              prevActive &&
+              freshActive &&
+              (prevActive.rawStatus === "pending" ||
+                prevActive.rawStatus === "processing") &&
+              freshActive.rawStatus !== "pending" &&
+              freshActive.rawStatus !== "processing"
+            ) {
+              shouldReloadActive = true;
+            }
+          }
+          setItems((prev) =>
+            prev.map((it) => {
+              const fresh = freshById.get(it.id);
+              if (!fresh) return it;
+              const statusUnchanged =
+                (itemStatusVersionRef.current.get(it.id) ?? 0) ===
+                (versionSnapshot.get(it.id) ?? 0);
+              return {
+                ...it,
+                ...(statusUnchanged
+                  ? {
+                      status: fresh.status,
+                      rawStatus: fresh.rawStatus,
+                      lastError: fresh.lastError,
+                    }
+                  : {}),
+                attachments: fresh.attachments ?? it.attachments,
+                voiceMemo: fresh.voiceMemo
+                  ? { ...it.voiceMemo, ...fresh.voiceMemo }
+                  : it.voiceMemo,
+                lenses: remotePatchRef.current.has(it.id)
+                  ? it.lenses
+                  : (fresh.lenses ?? it.lenses),
+              };
             }),
           );
+          if (shouldReloadActive) {
+            setDetailReloadNonce((n) => n + 1);
+          }
         })
         .catch(() => {
           // Next cycle or visibility change will retry.
@@ -504,14 +674,15 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
     };
     const interval = window.setInterval(
       refresh,
-      hasPendingTranscript ? 15 * 1000 : SIGNED_URL_REFRESH_MS,
+      hasPendingProcessing ? 15 * 1000 : SIGNED_URL_REFRESH_MS,
     );
     document.addEventListener("visibilitychange", refresh);
     return () => {
+      activeController?.abort();
       window.clearInterval(interval);
       document.removeEventListener("visibilitychange", refresh);
     };
-  }, [isRemoteSynced, hasPendingTranscript]);
+  }, [isRemoteSynced, hasPendingProcessing]);
 
   // Subtle living mascot blink loop.
   useEffect(() => {
@@ -639,6 +810,72 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
       saveFadeRef.current = window.setTimeout(() => setSaveState("idle"), 1100);
     }, 360);
   }, []);
+
+  const handleRetryItem = useCallback(
+    async (id: string) => {
+      if (!isRemoteSynced || !isUuid(id)) return;
+      if (retryingIdsRef.current.has(id)) return;
+      retryingIdsRef.current.add(id);
+      setRetryingIds((prev) => ({ ...prev, [id]: true }));
+      setRetryFeedback((cur) => (cur?.id === id ? null : cur));
+      try {
+        const res = await fetch(`/api/references/${id}/retry`, {
+          method: "POST",
+        });
+        const body = (await res.json().catch(() => ({}))) as {
+          item?: SavedItem;
+          error?: string;
+        };
+        if (!res.ok) {
+          const msg =
+            body?.error ||
+            (res.status === 409
+              ? "A processing job is already active"
+              : "Could not queue retry");
+          setRetryFeedback({ id, message: msg, error: true });
+          showToast(msg, true);
+          return;
+        }
+        // Invalidate any in-flight detail/poll responses that started before this retry completed.
+        itemStatusVersionRef.current.set(
+          id,
+          (itemStatusVersionRef.current.get(id) ?? 0) + 1,
+        );
+        if (body.item) {
+          const fresh = body.item;
+          setItems((prev) =>
+            prev.map((it) =>
+              it.id === id
+                ? {
+                    ...it,
+                    status: fresh.status,
+                    rawStatus: fresh.rawStatus,
+                    lastError: fresh.lastError,
+                    extractedContent:
+                      fresh.extractedContent ?? it.extractedContent,
+                  }
+                : it,
+            ),
+          );
+        }
+        setRetryFeedback({ id, message: "Queued for processing" });
+        showToast("Queued for processing");
+      } catch {
+        const msg = "Network error — could not queue retry";
+        setRetryFeedback({ id, message: msg, error: true });
+        showToast(msg, true);
+      } finally {
+        retryingIdsRef.current.delete(id);
+        setRetryingIds((prev) => {
+          if (!prev[id]) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+      }
+    },
+    [isRemoteSynced, showToast],
+  );
 
   const flushSaveOnScroll = useCallback(() => {
     if (saveState === "saving") {
@@ -2519,6 +2756,7 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
 
       {selectedItem && !composerOpen && (
         <ItemDetailView
+          key={selectedItem.id}
           item={selectedItem}
           collections={collections}
           collectionMap={collectionMap}
@@ -2527,6 +2765,25 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
           collectionPickerOpen={collectionPickerOpen}
           setCollectionPickerOpen={setCollectionPickerOpen}
           detailMediaInputRef={detailMediaInputRef}
+          detailLoading={detailLoadingId === selectedItem.id}
+          detailError={
+            detailError?.id === selectedItem.id ? detailError.message : null
+          }
+          retrying={Boolean(retryingIds[selectedItem.id])}
+          retryFeedback={
+            retryFeedback && retryFeedback.id === selectedItem.id
+              ? {
+                  message: retryFeedback.message,
+                  error: retryFeedback.error,
+                }
+              : null
+          }
+          onReloadDetail={() => setDetailReloadNonce((n) => n + 1)}
+          onRetry={
+            isRemoteSynced && isUuid(selectedItem.id)
+              ? () => void handleRetryItem(selectedItem.id)
+              : undefined
+          }
           onBack={() => {
             setSelectedId(null);
             setCollectionPickerOpen(false);

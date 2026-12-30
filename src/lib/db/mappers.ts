@@ -2,6 +2,7 @@ import { formatRelativeTime, getDomain } from "../items.ts";
 import type {
   Attachment,
   Collection,
+  ExtractedContent,
   FolderColorId,
   ItemKind,
   LensItem,
@@ -46,6 +47,16 @@ export type TranscriptRow = {
   text: string;
   provider?: string;
   model?: string;
+};
+
+export type ExtractedContentRow = {
+  reference_id: string;
+  extractor: string;
+  markdown: string | null;
+  ocr_text: string | null;
+  image_description: string | null;
+  image_tags: string[] | null;
+  extracted_at: string;
 };
 
 export type ReferenceLensRow = {
@@ -120,6 +131,30 @@ export function mapStatusToUi(status: ReferenceStatus): SavedItem["status"] {
   return "ready";
 }
 
+export function mapExtractedContentRow(
+  row?: ExtractedContentRow | null,
+): ExtractedContent | undefined {
+  if (!row) return undefined;
+  const imageTags = Array.isArray(row.image_tags)
+    ? [
+        ...new Set(
+          row.image_tags
+            .filter((tag): tag is string => typeof tag === "string")
+            .map((tag) => tag.trim())
+            .filter(Boolean),
+        ),
+      ]
+    : [];
+  return {
+    extractor: row.extractor ?? "",
+    markdown: row.markdown ?? "",
+    ocrText: row.ocr_text ?? "",
+    imageDescription: row.image_description ?? "",
+    imageTags,
+    extractedAt: row.extracted_at ?? "",
+  };
+}
+
 export function mapReferenceRow(
   row: ReferenceRow,
   options: {
@@ -128,6 +163,7 @@ export function mapReferenceRow(
     signedUrls?: Record<string, string>;
     transcript?: TranscriptRow | null;
     lenses?: ReferenceLensRow | null;
+    extractedContent?: ExtractedContentRow | null;
   },
 ): SavedItem {
   const {
@@ -136,6 +172,7 @@ export function mapReferenceRow(
     signedUrls = {},
     transcript,
     lenses,
+    extractedContent,
   } = options;
 
   const attachments: Attachment[] = [];
@@ -265,6 +302,8 @@ export function mapReferenceRow(
   const activeUrl = row.source_url ?? row.canonical_url ?? undefined;
   const origUrl = row.original_url ?? row.source_url ?? undefined;
 
+  const mappedExtracted = mapExtractedContentRow(extractedContent);
+
   return {
     id: row.id,
     kind: row.source_type,
@@ -286,6 +325,7 @@ export function mapReferenceRow(
     lastError: row.last_error,
     voiceMemo,
     attachments: attachments.length > 0 ? attachments : undefined,
+    extractedContent: mappedExtracted,
     lenses: mappedLenses.length > 0 ? mappedLenses : undefined,
   };
 }
