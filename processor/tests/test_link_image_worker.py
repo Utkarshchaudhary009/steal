@@ -1207,6 +1207,72 @@ class LinkImageJobWorkerTests(unittest.TestCase):
         self.assertEqual(self.state.references["r-stale-rec"]["status"], "completed")
         self.assertEqual(self.state.jobs[-1]["status"], "completed")
 
+    def test_reconcile_recovers_after_committed_update_loses_response(self) -> None:
+        self.state.references["r-lost"] = {"id": "r-lost", "user_id": "u1", "status": "processing", "last_error": None}
+        self.state.transcripts["r-lost"] = {"reference_id": "r-lost", "user_id": "u1", "text": "hello"}
+        self.state.jobs.append({
+            "id": "j-lost",
+            "reference_id": "r-lost",
+            "user_id": "u1",
+            "job_type": "transcribe_media",
+            "status": "failed",
+            "last_error": "reference_update_failed",
+        })
+        orig_request = self.worker.db.request_json
+        dropped_patch = False
+        dropped_verify = False
+
+        def flaky_request(method, path_and_query, body=None, extra_headers=None, timeout=30.0):
+            nonlocal dropped_patch, dropped_verify
+            if (
+                not dropped_patch
+                and method == "PATCH"
+                and path_and_query.startswith("/rest/v1/references?")
+                and "id=eq.r-lost" in path_and_query
+                and "status=eq.processing" in path_and_query
+            ):
+                dropped_patch = True
+                orig_request(method, path_and_query, body=body, extra_headers=extra_headers, timeout=timeout)
+                return 0, None
+            if (
+                dropped_patch
+                and not dropped_verify
+                and method == "GET"
+                and path_and_query.startswith("/rest/v1/references?select=status,last_error")
+                and "id=eq.r-lost" in path_and_query
+            ):
+                dropped_verify = True
+                return 0, None
+            return orig_request(method, path_and_query, body=body, extra_headers=extra_headers, timeout=timeout)
+
+        with mock.patch.object(self.worker.db, "request_json", side_effect=flaky_request):
+            self.assertEqual(self.worker.reconcile_stranded_references(), 0)
+            self.assertEqual(self.state.references["r-lost"]["status"], "completed")
+            self.assertEqual(self.state.jobs[0]["status"], "failed")
+            self.assertEqual(self.state.jobs[0]["last_error"], "reference_update_failed")
+            self.assertEqual(self.worker.reconcile_stranded_references(), 1)
+            self.assertEqual(self.state.jobs[0]["status"], "completed")
+            self.assertIsNone(self.state.jobs[0]["last_error"])
+            self.assertIsNone(self.state.jobs[0]["locked_by"])
+            self.assertIsNone(self.state.jobs[0]["locked_at"])
+            self.assertEqual(self.worker.reconcile_stranded_references(), 0)
+
+        # A matching status with a different last_error must NOT be treated as already applied.
+        self.state.references["r-err-mismatch"] = {"id": "r-err-mismatch", "user_id": "u1", "status": "completed", "last_error": "other_error"}
+        self.state.transcripts["r-err-mismatch"] = {"reference_id": "r-err-mismatch", "user_id": "u1", "text": "hello"}
+        self.state.jobs.append({
+            "id": "j-err-mismatch",
+            "reference_id": "r-err-mismatch",
+            "user_id": "u1",
+            "job_type": "transcribe_media",
+            "status": "failed",
+            "last_error": "reference_update_failed",
+        })
+        self.assertEqual(self.worker.reconcile_stranded_references(), 0)
+        self.assertEqual(self.state.references["r-err-mismatch"]["last_error"], "other_error")
+        self.assertEqual(self.state.jobs[-1]["status"], "failed")
+        self.assertEqual(self.state.jobs[-1]["last_error"], "reference_update_failed")
+
     def test_empty_200_response_body_reports_processor_invalid_json(self) -> None:
         class EmptyHandler(http.server.BaseHTTPRequestHandler):
             def log_message(self, format: str, *args) -> None:
