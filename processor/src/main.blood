@@ -1,7 +1,7 @@
 namespace steal_processor.main
 
 pub fn usage() -> str {
-    "steal-processor ${steal_processor.types.PROCESSOR_VERSION}\n\nusage:\n  steal-processor capabilities\n  steal-processor check-url <url>\n  steal-processor process-url <url>\n  steal-processor read-image <path> [--mime <mime>]\n  steal-processor stt-status\n  steal-processor stt-models\n  steal-processor stt-plan <wav-16k-mono-pcm16-path>\n  steal-processor stt-download <model-short-name|silero-vad-v6.2>\n  steal-processor stt-verify <model-short-name|silero-vad-v6.2>\n  steal-processor transcribe <audio-path> [--language <code>]\n  steal-processor version\n  steal-processor help\n"
+    "steal-processor ${steal_processor.types.PROCESSOR_VERSION}\n\nusage:\n  steal-processor capabilities\n  steal-processor process-url <url>\n  steal-processor read-image <path> [--mime <mime>]\n  steal-processor stt-status\n  steal-processor stt-models\n  steal-processor stt-plan <wav-16k-mono-pcm16-path>\n  steal-processor stt-download <model-short-name|silero-vad-v6.2>\n  steal-processor stt-verify <model-short-name|silero-vad-v6.2>\n  steal-processor transcribe <audio-path> [--language <code>]\n  steal-processor version\n  steal-processor help\n"
 }
 
 priv fn write_line(text: str) -> u8 needs { std.sys.Stdio } {
@@ -108,24 +108,6 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proces
             },
             .Err(err) => {
                 let _ = write_line("{\"ok\":false,\"error\":\"${steal_processor.stt_store.error_code(err)}\"}")
-                return 1u8
-            },
-        }
-    }
-    if cmd == "check-url" {
-        if args.len() < 2u64 {
-            let _ = write_line("{\"ok\":false,\"error\":\"missing_url\"}")
-            return 2u8
-        }
-        match steal_processor.url_guard.validate(args[1u64]) {
-            .Ok(u) => {
-                let o: std.json.ObjectBuilder = steal_processor.jsonutil.obj()
-                steal_processor.jsonutil.put_bool(mut o, "ok", true)
-                steal_processor.jsonutil.put_str(mut o, "url", u)
-                return write_line(steal_processor.jsonutil.encode(steal_processor.jsonutil.finish(move o)))
-            },
-            .Err(err) => {
-                let _ = write_line("{\"ok\":false,\"error\":\"${steal_processor.url_guard.error_code(err)}\"}")
                 return 1u8
             },
         }
