@@ -328,6 +328,122 @@ describe("database row mappers", () => {
     });
   });
 
+  it("keeps source_quote evidence strictly separate from AI-generated lenses.receipts", () => {
+    const unsortedId = "550e8400-e29b-41d4-a716-446655440001";
+    const now = new Date().toISOString();
+    const baseRow = {
+      id: "550e8400-e29b-41d4-a716-446655440030",
+      user_id: "550e8400-e29b-41d4-a716-446655440099",
+      collection_id: null,
+      source_type: "link" as const,
+      source_url: "https://example.com/post",
+      original_url: "https://example.com/post",
+      canonical_url: null,
+      title: "Example",
+      description: null,
+      site_name: null,
+      preview_image_url: null,
+      user_note: null,
+      why: null,
+      status: "completed" as const,
+      last_error: null,
+      created_at: now,
+      updated_at: now,
+    };
+
+    const withSourceOnly = mapReferenceRow(
+      { ...baseRow, source_quote: "Real verbatim quote." },
+      { unsortedCollectionId: unsortedId, lenses: null },
+    );
+    assert.deepEqual(
+      withSourceOnly.lenses?.map((l) => ({
+        key: l.key,
+        kind: l.kind,
+        body: l.body,
+      })),
+      [
+        {
+          key: "receipts",
+          kind: "evidence",
+          body: "Real verbatim quote.",
+        },
+      ],
+    );
+
+    const withAiOnly = mapReferenceRow(
+      { ...baseRow, source_quote: null },
+      {
+        unsortedCollectionId: unsortedId,
+        lenses: {
+          reference_id: baseRow.id,
+          brief: "",
+          steal_masterclass: [],
+          receipts: ["AI extracted claim."],
+          angles: [],
+          catch_items: [],
+        },
+      },
+    );
+    assert.deepEqual(
+      withAiOnly.lenses?.map((l) => ({
+        key: l.key,
+        label: l.label,
+        kind: l.kind,
+        body: l.body,
+      })),
+      [
+        {
+          key: "ai_receipts",
+          label: "AI Receipts",
+          kind: "ai",
+          body: "AI extracted claim.",
+        },
+      ],
+    );
+    const aiSearchHits = searchItemsLocal([withAiOnly], {}, "AI extracted");
+    assert.equal(aiSearchHits.length, 1);
+    assert.deepEqual(aiSearchHits[0].evidence, ["Lens"]);
+
+    const withBoth = mapReferenceRow(
+      { ...baseRow, source_quote: "Real verbatim quote." },
+      {
+        unsortedCollectionId: unsortedId,
+        lenses: {
+          reference_id: baseRow.id,
+          brief: "Brief summary.",
+          steal_masterclass: [],
+          receipts: ["AI extracted claim."],
+          angles: [],
+          catch_items: [],
+        },
+      },
+    );
+    assert.deepEqual(
+      withBoth.lenses?.map((l) => ({
+        key: l.key,
+        kind: l.kind,
+        body: l.body,
+      })),
+      [
+        {
+          key: "receipts",
+          kind: "evidence",
+          body: "Real verbatim quote.",
+        },
+        {
+          key: "brief",
+          kind: "ai",
+          body: "Brief summary.",
+        },
+        {
+          key: "ai_receipts",
+          kind: "ai",
+          body: "AI extracted claim.",
+        },
+      ],
+    );
+  });
+
   it("exposes video transcripts independently without fabricating a voiceMemo", () => {
     const unsortedId = "550e8400-e29b-41d4-a716-446655440001";
     const videoId = "550e8400-e29b-41d4-a716-446655440010";
