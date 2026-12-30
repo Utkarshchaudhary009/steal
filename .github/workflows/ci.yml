@@ -124,3 +124,37 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m unittest discover -s processor/tests -v
+
+  postgres-migrations:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: steal_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d steal_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install psql client
+        run: |
+          set -euo pipefail
+          if ! command -v psql >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client
+          fi
+
+      - name: Run migrations and Postgres assertions
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/steal_test
+        run: bash tests/sql/run_migration_tests.sh
