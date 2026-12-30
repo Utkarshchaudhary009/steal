@@ -1,6 +1,12 @@
 export type ItemKind = "link" | "note" | "image" | "file" | "audio" | "video";
 
-export type LensKey = "brief" | "masterclass" | "receipts" | "angles" | "catch";
+export type LensKey =
+  | "brief"
+  | "masterclass"
+  | "receipts"
+  | "ai_receipts"
+  | "angles"
+  | "catch";
 
 export type FolderColorId =
   | "stone"
@@ -53,11 +59,12 @@ export type VoiceMemo = {
   assetId?: string;
 };
 
-export type LensItem = {
-  key: LensKey;
+export type LensItem = (
+  | { key: "receipts"; kind: "evidence" }
+  | { key: Exclude<LensKey, "receipts">; kind: "ai" }
+) & {
   label: string;
   dot: string;
-  kind: "evidence" | "ai";
   body: string;
   originalBody?: string;
 };

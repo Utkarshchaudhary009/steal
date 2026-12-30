@@ -252,23 +252,12 @@ export function mapReferenceRow(
       body: row.source_quote,
       originalBody: row.original_source_quote?.trim() || row.source_quote,
     });
-  } else if (lenses) {
-    const receiptText = stringifyLensPayload(lenses.receipts);
-    if (receiptText) {
-      mappedLenses.push({
-        key: "receipts",
-        label: "Receipts",
-        dot: "bg-emerald-500",
-        kind: "evidence",
-        body: receiptText,
-        originalBody: receiptText,
-      });
-    }
   }
 
   if (lenses) {
     const brief = stringifyLensPayload(lenses.brief);
     const masterclass = stringifyLensPayload(lenses.steal_masterclass);
+    const aiReceipts = stringifyLensPayload(lenses.receipts);
     const angles = stringifyLensPayload(lenses.angles);
     const catchText = stringifyLensPayload(lenses.catch_items);
     if (brief) {
@@ -289,6 +278,16 @@ export function mapReferenceRow(
         kind: "ai",
         body: masterclass,
         originalBody: masterclass,
+      });
+    }
+    if (aiReceipts) {
+      mappedLenses.push({
+        key: "ai_receipts",
+        label: "AI Receipts",
+        dot: "bg-teal-500",
+        kind: "ai",
+        body: aiReceipts,
+        originalBody: aiReceipts,
       });
     }
     if (angles) {

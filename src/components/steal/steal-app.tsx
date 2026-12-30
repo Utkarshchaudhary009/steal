@@ -897,7 +897,9 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
       if (existing) window.clearTimeout(existing);
       const tid = window.setTimeout(() => {
         remotePatchRef.current.delete(id);
-        const receipt = next.lenses?.find((l) => l.kind === "evidence");
+        const receipt = next.lenses?.find(
+          (l) => l.key === "receipts" && l.kind === "evidence",
+        );
         const patchBody: Record<string, unknown> = {
           title: next.title,
           note: next.note,

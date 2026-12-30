@@ -366,10 +366,9 @@ pub fn extract_lens_body(item: std.json.Value, lens_name: str, evidence_only: bo
                     .Some(lens) => {
                         let key: str = steal_cli.commands.to_lower_ascii(steal_cli.jsonutil.str_or_empty(lens, "key"))
                         if key == target {
-                            if evidence_only && steal_cli.jsonutil.str_or_empty(lens, "kind") != "evidence" {
-                                return .None
+                            if !evidence_only || steal_cli.jsonutil.str_or_empty(lens, "kind") == "evidence" {
+                                return .Some(steal_cli.jsonutil.str_or_empty(lens, "body"))
                             }
-                            return .Some(steal_cli.jsonutil.str_or_empty(lens, "body"))
                         }
                     },
                     .None => (),
@@ -639,6 +638,57 @@ test "fields csv parsing and get field extraction" {
     assert extract_field(item, "lens", "Design", "brief") == .Ok("Short summary.")
     assert extract_field(item, "lens", "Design", "missing") == .Err("lens_not_found")
     assert extract_field(item, "bogus", "Design", "") == .Err("unknown_field")
+
+    // AI receipts must never be returned as a verbatim source quote
+    let ai_only_lenses: buf<std.json.Value> = steal_cli.jsonutil.arr()
+    let ai_rec: std.json.ObjectBuilder = steal_cli.jsonutil.obj()
+    steal_cli.jsonutil.put_str(mut ai_rec, "key", "ai_receipts")
+    steal_cli.jsonutil.put_str(mut ai_rec, "kind", "ai")
+    steal_cli.jsonutil.put_str(mut ai_rec, "body", "AI-generated receipt.")
+    steal_cli.jsonutil.push_value(mut ai_only_lenses, steal_cli.jsonutil.finish(move ai_rec))
+    let ai_legacy_rec: std.json.ObjectBuilder = steal_cli.jsonutil.obj()
+    steal_cli.jsonutil.put_str(mut ai_legacy_rec, "key", "receipts")
+    steal_cli.jsonutil.put_str(mut ai_legacy_rec, "kind", "ai")
+    steal_cli.jsonutil.put_str(mut ai_legacy_rec, "body", "Legacy AI receipt.")
+    steal_cli.jsonutil.push_value(mut ai_only_lenses, steal_cli.jsonutil.finish(move ai_legacy_rec))
+    let o_ai: std.json.ObjectBuilder = steal_cli.jsonutil.obj()
+    steal_cli.jsonutil.put_str(mut o_ai, "id", "550e8400-e29b-41d4-a716-446655440001")
+    steal_cli.jsonutil.put_value(mut o_ai, "lenses", steal_cli.jsonutil.list(move ai_only_lenses))
+    let item_ai: std.json.Value = steal_cli.jsonutil.finish(move o_ai)
+    assert extract_field(item_ai, "quote", "Design", "") == .Ok("")
+    assert extract_field(item_ai, "lens", "Design", "ai_receipts") == .Ok("AI-generated receipt.")
+
+    // Genuine evidence receipts after a non-evidence entry are still returned
+    let mixed_lenses: buf<std.json.Value> = steal_cli.jsonutil.arr()
+    let m_ai: std.json.ObjectBuilder = steal_cli.jsonutil.obj()
+    steal_cli.jsonutil.put_str(mut m_ai, "key", "receipts")
+    steal_cli.jsonutil.put_str(mut m_ai, "kind", "ai")
+    steal_cli.jsonutil.put_str(mut m_ai, "body", "AI text to skip.")
+    steal_cli.jsonutil.push_value(mut mixed_lenses, steal_cli.jsonutil.finish(move m_ai))
+    let m_ev: std.json.ObjectBuilder = steal_cli.jsonutil.obj()
+    steal_cli.jsonutil.put_str(mut m_ev, "key", "receipts")
+    steal_cli.jsonutil.put_str(mut m_ev, "kind", "evidence")
+    steal_cli.jsonutil.put_str(mut m_ev, "body", "Verified quote.")
+    steal_cli.jsonutil.push_value(mut mixed_lenses, steal_cli.jsonutil.finish(move m_ev))
+    let o_mixed: std.json.ObjectBuilder = steal_cli.jsonutil.obj()
+    steal_cli.jsonutil.put_str(mut o_mixed, "id", "550e8400-e29b-41d4-a716-446655440002")
+    steal_cli.jsonutil.put_value(mut o_mixed, "lenses", steal_cli.jsonutil.list(move mixed_lenses))
+    let item_mixed: std.json.Value = steal_cli.jsonutil.finish(move o_mixed)
+    assert extract_field(item_mixed, "quote", "Design", "") == .Ok("Verified quote.")
+
+    // Explicit sourceQuote wins over lenses
+    let sq_lenses: buf<std.json.Value> = steal_cli.jsonutil.arr()
+    let sq_rec: std.json.ObjectBuilder = steal_cli.jsonutil.obj()
+    steal_cli.jsonutil.put_str(mut sq_rec, "key", "receipts")
+    steal_cli.jsonutil.put_str(mut sq_rec, "kind", "evidence")
+    steal_cli.jsonutil.put_str(mut sq_rec, "body", "Lens quote.")
+    steal_cli.jsonutil.push_value(mut sq_lenses, steal_cli.jsonutil.finish(move sq_rec))
+    let sq_obj: std.json.ObjectBuilder = steal_cli.jsonutil.obj()
+    steal_cli.jsonutil.put_str(mut sq_obj, "id", "550e8400-e29b-41d4-a716-446655440003")
+    steal_cli.jsonutil.put_str(mut sq_obj, "sourceQuote", "Direct source quote.")
+    steal_cli.jsonutil.put_value(mut sq_obj, "lenses", steal_cli.jsonutil.list(move sq_lenses))
+    let item_sq: std.json.Value = steal_cli.jsonutil.finish(move sq_obj)
+    assert extract_field(item_sq, "quote", "Design", "") == .Ok("Direct source quote.")
 }
 
 test "wait state machine bounds terminal failure and timeout" {
