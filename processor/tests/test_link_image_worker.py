@@ -260,6 +260,8 @@ class LinkImageHelperTests(unittest.TestCase):
         self.assertFalse(job_worker.is_valid_http_url("http://example.com:abc/"))
         self.assertFalse(job_worker.is_valid_http_url("http://example.com:0/"))
         self.assertFalse(job_worker.is_valid_http_url("http://[fe80::1%25eth0]/"))
+        self.assertFalse(job_worker.is_valid_http_url("http://127.0.0.1\\@example.com/"))
+        self.assertFalse(job_worker.is_valid_http_url("http://example.com\\.evil.com/"))
 
     def test_derive_sibling_endpoint(self) -> None:
         self.assertEqual(
@@ -351,6 +353,8 @@ class LinkImageHelperTests(unittest.TestCase):
         self.assertEqual(job_worker.resolve_and_validate_public_url("http://[fe80::1%25eth0]/"), (False, "invalid_url"))
         self.assertEqual(job_worker.resolve_and_validate_public_url("https://localhost/x"), (False, "url_blocked_host"))
         self.assertEqual(job_worker.resolve_and_validate_public_url("https://printer.local/"), (False, "url_blocked_host"))
+        self.assertEqual(job_worker.resolve_and_validate_public_url("http://metadata.google.internal/computeMetadata/v1/"), (False, "url_blocked_host"))
+        self.assertEqual(job_worker.resolve_and_validate_public_url("http://api.internal/secret"), (False, "url_blocked_host"))
         self.assertEqual(job_worker.resolve_and_validate_public_url("ftp://example.com/"), (False, "invalid_url"))
         with mock.patch.object(
             job_worker.socket,
@@ -407,8 +411,15 @@ class LinkImageJobWorkerTests(unittest.TestCase):
 
         self._dns_patcher = mock.patch.object(socket, "getaddrinfo", side_effect=_fake_getaddrinfo)
         self._dns_patcher.start()
+        self._hop_patcher = mock.patch.object(
+            job_worker,
+            "_single_hop_request",
+            return_value=(200, [], ""),
+        )
+        self._hop_patcher.start()
 
     def tearDown(self) -> None:
+        self._hop_patcher.stop()
         self._dns_patcher.stop()
         self.mock_sb.shutdown()
         self.mock_sb.server_close()
@@ -1332,6 +1343,515 @@ class LinkImageJobWorkerTests(unittest.TestCase):
                 t.join(timeout=2)
                 worker_server.SHARED_SECRET = orig_secret
                 worker_server.BIN_PATH = orig_bin
+
+
+class RedirectGuardTests(unittest.TestCase):
+    PUBLIC_TEST_IP = "93.184.216.34"
+
+    def setUp(self) -> None:
+        self.hits: list[tuple[str, str, str]] = []
+        self.secret_hits = 0
+        self.huge_body_bytes_sent = 0
+        outer = self
+
+        class RedirectHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args) -> None:
+                return
+
+            def _send(self, status: int, headers: list[tuple[str, str]] | None = None, body: bytes = b"") -> None:
+                self.send_response(status)
+                for k, v in headers or []:
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                if self.command != "HEAD" and body:
+                    self.wfile.write(body)
+
+            def _handle(self) -> None:
+                host = (self.headers.get("Host") or "").split(":", 1)[0].lower()
+                outer.hits.append((self.command, host, self.path))
+
+                if self.path == "/secret":
+                    outer.secret_hits += 1
+                    self._send(200, body=b"internal-secret")
+                    return
+                if self.path == "/ok":
+                    self._send(200, body=b"ok")
+                    return
+                if self.path == "/to-public":
+                    self._send(301, [("Location", f"http://www.example.com:{outer.port}/ok")])
+                    return
+                if self.path == "/rel-start":
+                    self._send(302, [("Location", "/nested/mid")])
+                    return
+                if self.path == "/nested/mid":
+                    self._send(303, [("Location", "../ok?from=rel")])
+                    return
+                if self.path == "/ok?from=rel":
+                    self._send(200, body=b"ok-rel")
+                    return
+                if self.path == "/proto-rel":
+                    self._send(307, [("Location", f"//cdn.example.com:{outer.port}/ok")])
+                    return
+                if self.path == "/url?q=target":
+                    self._send(302, [("Location", f"http://target.example.com:{outer.port}/article")])
+                    return
+                if self.path == "/article":
+                    self._send(200, body=b"article")
+                    return
+                if self.path == "/head-200-get-302":
+                    if self.command == "HEAD":
+                        self._send(200, body=b"ok")
+                    else:
+                        self._send(302, [("Location", f"http://127.0.0.1:{outer.port}/secret")])
+                    return
+                if self.path == "/caf%C3%A9":
+                    self._send(200, body=b"cafe")
+                    return
+                if self.path == "/head-405-redirect":
+                    if self.command == "HEAD":
+                        self._send(405)
+                    else:
+                        self._send(308, [("Location", f"http://www.example.com:{outer.port}/ok")])
+                    return
+                if self.path == "/head-403-ssrf":
+                    if self.command == "HEAD":
+                        self._send(403)
+                    else:
+                        self._send(302, [("Location", f"http://127.0.0.1:{outer.port}/secret")])
+                    return
+                if self.path == "/large-get":
+                    big_chunk = b"x" * 65536
+                    chunks = 1024  # 64 MiB total — far above typical TCP send buffers
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(big_chunk) * chunks))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    for _ in range(chunks):
+                        try:
+                            self.wfile.write(big_chunk)
+                            self.wfile.flush()
+                            outer.huge_body_bytes_sent += len(big_chunk)
+                        except OSError:
+                            break
+                    return
+                if self.path == "/head-drop":
+                    if self.command == "HEAD":
+                        self.connection.close()
+                        return
+                    self._send(302, [("Location", f"http://www.example.com:{outer.port}/ok")])
+                    return
+                if self.path == "/to-loopback":
+                    self._send(302, [("Location", f"http://127.0.0.1:{outer.port}/secret")])
+                    return
+                if self.path == "/to-private-dns":
+                    self._send(302, [("Location", f"http://private.example.com:{outer.port}/secret")])
+                    return
+                if self.path == "/to-mixed-dns":
+                    self._send(302, [("Location", f"http://mixed.example.com:{outer.port}/secret")])
+                    return
+                if self.path == "/to-metadata-ip":
+                    self._send(302, [("Location", "http://169.254.169.254/latest/meta-data/")])
+                    return
+                if self.path == "/to-metadata-host":
+                    self._send(302, [("Location", "http://metadata.google.internal/computeMetadata/v1/")])
+                    return
+                if self.path == "/to-internal-host":
+                    self._send(302, [("Location", "http://service.internal/admin")])
+                    return
+                if self.path == "/to-nat64":
+                    self._send(302, [("Location", "http://[64:ff9b::a9fe:a9fe]/")])
+                    return
+                if self.path == "/to-v4mapped":
+                    self._send(302, [("Location", "http://[::ffff:127.0.0.1]/")])
+                    return
+                if self.path == "/to-js-scheme":
+                    self._send(302, [("Location", "javascript:alert(1)")])
+                    return
+                if self.path == "/to-file-scheme":
+                    self._send(302, [("Location", "file:///etc/passwd")])
+                    return
+                if self.path == "/to-creds":
+                    self._send(302, [("Location", f"http://user:pass@www.example.com:{outer.port}/ok")])
+                    return
+                if self.path == "/to-crlf":
+                    # Inject a raw header value containing control byte via raw write.
+                    self.wfile.write(
+                        b"HTTP/1.1 302 Found\r\nLocation: http://www.example.com/\x07bad\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    self.wfile.flush()
+                    return
+                if self.path == "/to-empty-loc":
+                    self._send(302, [("Location", "   ")])
+                    return
+                if self.path == "/to-missing-loc":
+                    self._send(302)
+                    return
+                if self.path == "/to-multi-loc":
+                    self._send(302, [
+                        ("Location", f"http://www.example.com:{outer.port}/ok"),
+                        ("Location", f"http://127.0.0.1:{outer.port}/secret"),
+                    ])
+                    return
+                if self.path == "/loop-a":
+                    self._send(302, [("Location", "/loop-b")])
+                    return
+                if self.path == "/loop-b":
+                    self._send(302, [("Location", "/loop-a")])
+                    return
+                if self.path == "/loop-frag":
+                    self._send(302, [("Location", "/loop-frag#anchor")])
+                    return
+                if self.path.startswith("/hop/"):
+                    n = int(self.path.split("/")[2])
+                    if n <= 0:
+                        self._send(200, body=b"done")
+                    else:
+                        self._send(302, [("Location", f"/hop/{n - 1}")])
+                    return
+                if self.path == "/to-dns-fail":
+                    self._send(302, [("Location", "http://missing-dns.example.com/x")])
+                    return
+                if self.path == "/slow-404":
+                    self._send(404, body=b"not found")
+                    return
+                self._send(404, body=b"missing")
+
+            def do_HEAD(self) -> None:
+                self._handle()
+
+            def do_GET(self) -> None:
+                self._handle()
+
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+        self.port = self.srv.server_address[1]
+        self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.thread.start()
+
+        self._orig_getaddrinfo = socket.getaddrinfo
+        self._orig_create_connection = socket.create_connection
+        self.connect_targets: list[tuple[str, int]] = []
+
+        def fake_getaddrinfo(host, port, *args, **kwargs):
+            h = str(host).lower().rstrip(".")
+            if h in ("127.0.0.1", "localhost", "::1"):
+                return self._orig_getaddrinfo(host, port, *args, **kwargs)
+            if h == "private.example.com":
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", port or 80))]
+            if h == "mixed.example.com":
+                return [
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", (self.PUBLIC_TEST_IP, port or 80)),
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", port or 80)),
+                ]
+            if h == "missing-dns.example.com":
+                raise socket.gaierror("nxdomain")
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (self.PUBLIC_TEST_IP, port or 80))]
+
+        def fake_create_connection(address, *args, **kwargs):
+            host, port = address[0], address[1]
+            self.connect_targets.append((str(host), int(port)))
+            if host == self.PUBLIC_TEST_IP:
+                return self._orig_create_connection(("127.0.0.1", self.port), *args, **kwargs)
+            return self._orig_create_connection(address, *args, **kwargs)
+
+        self._dns_patcher = mock.patch.object(socket, "getaddrinfo", side_effect=fake_getaddrinfo)
+        self._conn_patcher = mock.patch.object(socket, "create_connection", side_effect=fake_create_connection)
+        self._dns_patcher.start()
+        self._conn_patcher.start()
+
+    def tearDown(self) -> None:
+        self._conn_patcher.stop()
+        self._dns_patcher.stop()
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.thread.join(timeout=2)
+
+    def test_public_relative_proto_and_google_style_redirects_allowed(self) -> None:
+        self.assertEqual(
+            job_worker.resolve_and_validate_redirect_chain(f"http://short.example.com:{self.port}/to-public"),
+            (True, f"http://www.example.com:{self.port}/ok", ""),
+        )
+        self.assertEqual(
+            job_worker.resolve_and_validate_redirect_chain(f"http://example.com:{self.port}/rel-start"),
+            (True, f"http://example.com:{self.port}/ok?from=rel", ""),
+        )
+        self.assertEqual(
+            job_worker.resolve_and_validate_redirect_chain(f"http://example.com:{self.port}/proto-rel"),
+            (True, f"http://cdn.example.com:{self.port}/ok", ""),
+        )
+        self.assertEqual(
+            job_worker.resolve_and_validate_redirect_chain(f"http://www.google.example.com:{self.port}/url?q=target"),
+            (True, f"http://target.example.com:{self.port}/article", ""),
+        )
+        self.assertEqual(
+            job_worker.resolve_and_validate_redirect_chain(f"http://example.com:{self.port}/slow-404"),
+            (True, f"http://example.com:{self.port}/slow-404", ""),
+        )
+
+    def test_streaming_get_catches_head_200_get_302_and_skips_body(self) -> None:
+        self.hits.clear()
+        self.huge_body_bytes_sent = 0
+        self.assertEqual(
+            job_worker.resolve_and_validate_redirect_chain(f"http://example.com:{self.port}/head-200-get-302"),
+            (False, "", "url_blocked_ip"),
+        )
+        self.assertEqual(self.hits, [("GET", "example.com", "/head-200-get-302")])
+        self.assertEqual(
+            job_worker.resolve_and_validate_redirect_chain(f"http://example.com:{self.port}/head-405-redirect"),
+            (True, f"http://www.example.com:{self.port}/ok", ""),
+        )
+        self.assertEqual(
+            job_worker.resolve_and_validate_redirect_chain(f"http://example.com:{self.port}/head-403-ssrf"),
+            (False, "", "url_blocked_ip"),
+        )
+        self.assertEqual(
+            job_worker.resolve_and_validate_redirect_chain(f"http://example.com:{self.port}/head-drop"),
+            (True, f"http://www.example.com:{self.port}/ok", ""),
+        )
+        self.assertEqual(
+            job_worker.resolve_and_validate_redirect_chain(f"http://example.com:{self.port}/large-get"),
+            (True, f"http://example.com:{self.port}/large-get", ""),
+        )
+        self.assertLess(self.huge_body_bytes_sent, 64 * 1024 * 1024)
+        self.assertEqual(self.secret_hits, 0)
+
+    def test_unicode_path_and_invalid_idna_hosts(self) -> None:
+        self.assertEqual(
+            job_worker.resolve_and_validate_redirect_chain(f"http://example.com:{self.port}/caf\u00e9"),
+            (True, f"http://example.com:{self.port}/caf\u00e9", ""),
+        )
+        self.assertEqual(
+            job_worker.resolve_and_validate_redirect_chain("http://\u200b.example/"),
+            (False, "", "invalid_url"),
+        )
+        self.assertEqual(
+            job_worker.resolve_and_validate_redirect_chain(f"http://{'a' * 64}.com/"),
+            (False, "", "invalid_url"),
+        )
+
+    def test_ssrf_redirects_loops_max_hops_and_invalid_locations_blocked(self) -> None:
+        cases = [
+            ("/to-loopback", "url_blocked_ip"),
+            ("/to-private-dns", "url_blocked_ip"),
+            ("/to-mixed-dns", "url_blocked_ip"),
+            ("/to-metadata-ip", "url_blocked_ip"),
+            ("/to-metadata-host", "url_blocked_host"),
+            ("/to-internal-host", "url_blocked_host"),
+            ("/to-nat64", "url_blocked_ip"),
+            ("/to-v4mapped", "url_blocked_ip"),
+            ("/to-js-scheme", "invalid_url"),
+            ("/to-file-scheme", "invalid_url"),
+            ("/to-creds", "invalid_url"),
+            ("/to-crlf", "url_control_chars"),
+            ("/to-empty-loc", "url_invalid_redirect"),
+            ("/to-missing-loc", "url_invalid_redirect"),
+            ("/to-multi-loc", "url_invalid_redirect"),
+            ("/loop-a", "url_redirect_loop"),
+            ("/loop-frag", "url_redirect_loop"),
+            ("/hop/9", "url_too_many_redirects"),
+            ("/to-dns-fail", "dns_lookup_failed"),
+        ]
+        for path, expected_err in cases:
+            with self.subTest(path=path):
+                ok, final_url, err = job_worker.resolve_and_validate_redirect_chain(
+                    f"http://example.com:{self.port}{path}"
+                )
+                self.assertFalse(ok)
+                self.assertEqual(final_url, "")
+                self.assertEqual(err, expected_err)
+        self.assertEqual(self.secret_hits, 0)
+        # Exactly 8 hops should succeed.
+        self.assertEqual(
+            job_worker.resolve_and_validate_redirect_chain(f"http://example.com:{self.port}/hop/8"),
+            (True, f"http://example.com:{self.port}/hop/0", ""),
+        )
+
+    def test_dns_rebinding_uses_single_lookup_and_pinned_ip(self) -> None:
+        calls = 0
+
+        def rebinding_getaddrinfo(host, port, *args, **kwargs):
+            nonlocal calls
+            if str(host).lower() == "rebind.example.com":
+                calls += 1
+                if calls == 1:
+                    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (self.PUBLIC_TEST_IP, port or 80))]
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port or 80))]
+            return self._orig_getaddrinfo(host, port, *args, **kwargs)
+
+        self.connect_targets.clear()
+        with mock.patch.object(socket, "getaddrinfo", side_effect=rebinding_getaddrinfo):
+            ok, final_url, err = job_worker.resolve_and_validate_redirect_chain(
+                f"http://rebind.example.com:{self.port}/ok"
+            )
+        self.assertTrue(ok)
+        self.assertEqual(final_url, f"http://rebind.example.com:{self.port}/ok")
+        self.assertEqual(err, "")
+        self.assertEqual(calls, 1)
+        self.assertEqual(self.connect_targets, [(self.PUBLIC_TEST_IP, self.port)])
+
+    def test_https_pinned_connection_preserves_sni_hostname(self) -> None:
+        fake_raw = mock.MagicMock()
+        fake_tls = mock.MagicMock()
+        fake_ctx = mock.MagicMock()
+        fake_ctx.wrap_socket.return_value = fake_tls
+        with mock.patch.object(socket, "create_connection", return_value=fake_raw) as conn_mock:
+            conn = job_worker._PinnedHTTPSConnection(
+                "example.com", 443, [self.PUBLIC_TEST_IP], timeout=5.0, context=fake_ctx
+            )
+            conn.connect()
+        conn_mock.assert_called_once_with((self.PUBLIC_TEST_IP, 443), timeout=5.0)
+        fake_ctx.wrap_socket.assert_called_once_with(fake_raw, server_hostname="example.com")
+        self.assertIs(conn.sock, fake_tls)
+
+    def test_job_worker_and_worker_server_enforce_redirect_guard(self) -> None:
+        state = MockSupabaseState()
+        sb = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_mock_supabase_handler(state))
+        sb_port = sb.server_address[1]
+        sb_thread = threading.Thread(target=sb.serve_forever, daemon=True)
+        sb_thread.start()
+
+        orig_secret = worker_server.SHARED_SECRET
+        orig_bin = worker_server.BIN_PATH
+        with tempfile.TemporaryDirectory() as td:
+            log_path = os.path.join(td, "calls.log")
+            fake_bin = os.path.join(td, "fake-processor")
+            with open(fake_bin, "w", encoding="utf-8") as f:
+                f.write(
+                    "#!/usr/bin/env python3\n"
+                    "import json, sys\n"
+                    f"with open({log_path!r}, 'a', encoding='utf-8') as lf:\n"
+                    "    lf.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                    "url = sys.argv[2]\n"
+                    "print(json.dumps({'schema_version':1,'ok':True,'status':'completed','url':url,'extracted':{'extractor':'blood-browser','url':url,'title':'T','description':'','site_name':'','image_url':'','markdown':'body'},'lenses':{'model':'m','brief':'b','steal_masterclass':[],'receipts':[],'angles':[],'catch':[]},'transcript':None,'warnings':[],'error':''}))\n"
+                )
+            os.chmod(fake_bin, 0o755)
+            worker_server.SHARED_SECRET = "redir-secret"
+            worker_server.BIN_PATH = fake_bin
+            ws = http.server.ThreadingHTTPServer(("127.0.0.1", 0), worker_server.Handler)
+            ws_port = ws.server_address[1]
+            ws_thread = threading.Thread(target=ws.serve_forever, daemon=True)
+            ws_thread.start()
+            try:
+                db = job_worker.SupabaseRestClient(f"http://127.0.0.1:{sb_port}", "service-key", allow_loopback=True)
+                worker = job_worker.TranscriptionJobWorker(
+                    db,
+                    f"http://127.0.0.1:{ws_port}/transcribe",
+                    "redir-secret",
+                    worker_id="w-redir",
+                )
+
+                # 1. Public -> public redirect succeeds and forwards final_url, preserving original URLs.
+                orig_url = f"http://short.example.com:{self.port}/to-public"
+                expected_final = f"http://www.example.com:{self.port}/ok"
+                state.references["r-ok"] = {
+                    "id": "r-ok",
+                    "user_id": "u1",
+                    "source_url": orig_url,
+                    "original_url": orig_url,
+                    "status": "pending",
+                    "last_error": None,
+                }
+                state.jobs.append({
+                    "id": "j-ok", "reference_id": "r-ok", "user_id": "u1",
+                    "job_type": "process_link", "status": "pending", "attempts": 0, "max_attempts": 3,
+                    "created_at": "2026-12-30T00:00:01+00:00",
+                })
+                self.assertEqual(worker.process_one(), "completed")
+                self.assertEqual(state.references["r-ok"]["source_url"], orig_url)
+                self.assertEqual(state.references["r-ok"]["original_url"], orig_url)
+                with open(log_path, "r", encoding="utf-8") as lf:
+                    invocations = [json.loads(line) for line in lf if line.strip()]
+                self.assertEqual(invocations, [["process-url", expected_final]])
+
+                # 2. Public -> loopback redirect fails terminally without calling processor.
+                state.references["r-ssrf"] = {
+                    "id": "r-ssrf",
+                    "user_id": "u1",
+                    "source_url": f"http://short.example.com:{self.port}/to-loopback",
+                    "original_url": f"http://short.example.com:{self.port}/to-loopback",
+                    "status": "pending",
+                    "last_error": None,
+                }
+                state.jobs.append({
+                    "id": "j-ssrf", "reference_id": "r-ssrf", "user_id": "u1",
+                    "job_type": "process_link", "status": "pending", "attempts": 0, "max_attempts": 3,
+                    "created_at": "2026-12-30T00:00:02+00:00",
+                })
+                self.assertEqual(worker.process_one(), "url_blocked_ip")
+                self.assertEqual(state.references["r-ssrf"]["status"], "failed")
+                self.assertEqual(state.references["r-ssrf"]["last_error"], "url_blocked_ip")
+
+                # 3. DNS lookup failure is retryable (not terminal failed).
+                state.references["r-dns"] = {
+                    "id": "r-dns",
+                    "user_id": "u1",
+                    "source_url": "http://missing-dns.example.com/page",
+                    "original_url": "http://missing-dns.example.com/page",
+                    "status": "pending",
+                    "last_error": None,
+                }
+                state.jobs.append({
+                    "id": "j-dns", "reference_id": "r-dns", "user_id": "u1",
+                    "job_type": "process_link", "status": "pending", "attempts": 0, "max_attempts": 3,
+                    "created_at": "2026-12-30T00:00:03+00:00",
+                })
+                self.assertEqual(worker.process_one(), "requeued")
+                dns_job = next(j for j in state.jobs if j["id"] == "j-dns")
+                self.assertEqual(dns_job["status"], "pending")
+                self.assertEqual(dns_job["attempts"], 1)
+                self.assertEqual(dns_job["last_error"], "dns_lookup_failed")
+                self.assertEqual(state.references["r-dns"]["status"], "processing")
+                self.assertIsNone(state.references["r-dns"]["last_error"])
+
+                # 4. Direct worker_server /process-url calls enforce redirect guard too.
+                code_pub, data_pub = job_worker.call_process_url_endpoint(
+                    f"http://127.0.0.1:{ws_port}/process-url", "redir-secret", orig_url
+                )
+                self.assertEqual(code_pub, 200)
+                self.assertEqual(data_pub["url"], expected_final)
+
+                code_loop, data_loop = job_worker.call_process_url_endpoint(
+                    f"http://127.0.0.1:{ws_port}/process-url",
+                    "redir-secret",
+                    f"http://short.example.com:{self.port}/to-loopback",
+                )
+                self.assertEqual(code_loop, 422)
+                self.assertEqual(data_loop["error"], "url_blocked_ip")
+
+                code_cyc, data_cyc = job_worker.call_process_url_endpoint(
+                    f"http://127.0.0.1:{ws_port}/process-url",
+                    "redir-secret",
+                    f"http://short.example.com:{self.port}/loop-a",
+                )
+                self.assertEqual(code_cyc, 422)
+                self.assertEqual(data_cyc["error"], "url_redirect_loop")
+
+                code_dns, data_dns = job_worker.call_process_url_endpoint(
+                    f"http://127.0.0.1:{ws_port}/process-url",
+                    "redir-secret",
+                    "http://missing-dns.example.com/page",
+                )
+                self.assertEqual(code_dns, 502)
+                self.assertEqual(data_dns["error"], "dns_lookup_failed")
+
+                with open(log_path, "r", encoding="utf-8") as lf:
+                    invocations = [json.loads(line) for line in lf if line.strip()]
+                # Only the two allowed public redirects ever reached fake-processor.
+                self.assertEqual(invocations, [["process-url", expected_final], ["process-url", expected_final]])
+                self.assertEqual(self.secret_hits, 0)
+            finally:
+                ws.shutdown()
+                ws.server_close()
+                ws_thread.join(timeout=2)
+                worker_server.SHARED_SECRET = orig_secret
+                worker_server.BIN_PATH = orig_bin
+                sb.shutdown()
+                sb.server_close()
+                sb_thread.join(timeout=2)
 
 
 if __name__ == "__main__":

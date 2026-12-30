@@ -26,6 +26,8 @@ import sys
 import tempfile
 import threading
 
+import job_worker
+
 BIN_PATH = os.environ.get("STEAL_PROCESSOR_BIN", "/tmp/steal-processor")
 PORT = int(os.environ.get("LOCAL_PORT", "8787"))
 HOST = os.environ.get("LOCAL_HOST", "127.0.0.1")
@@ -332,7 +334,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if not isinstance(url, str) or not url.strip():
                     self.send_json(400, {"ok": False, "error": "missing_url"})
                     return
-                code, data = run_processor(["process-url", url.strip()], timeout=90)
+                url_ok, final_url, url_err = job_worker.resolve_and_validate_redirect_chain(url.strip())
+                if not url_ok:
+                    status_code = 422 if url_err in job_worker.TERMINAL_URL_ERRORS else 502
+                    self.send_json(status_code, {"ok": False, "status": "failed", "error": url_err})
+                    return
+                code, data = run_processor(["process-url", final_url], timeout=90)
                 self.send_json(code, data)
                 return
             b64 = body.get("image_base64")
