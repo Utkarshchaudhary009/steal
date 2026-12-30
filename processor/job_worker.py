@@ -18,12 +18,15 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime as dt
+import http.client
+import http.cookiejar
 import ipaddress
 import json
 import os
 import re
 import signal
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -43,6 +46,13 @@ DEFAULT_RETRY_BACKOFF_BASE_SECONDS = 5.0
 MAX_RETRY_BACKOFF_SECONDS = 60.0
 MAX_BACKOFF_ENTRIES = 512
 NAT64_WELL_KNOWN_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
+MAX_REDIRECT_HOPS = 8
+REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
+REDIRECT_PREFLIGHT_TIMEOUT_SECONDS = 8.0
+REDIRECT_PREFLIGHT_DEADLINE_SECONDS = 12.0
+MAX_PREFLIGHT_COOKIES = 64
+MAX_PREFLIGHT_COOKIE_HEADER_BYTES = 4096
+PREFLIGHT_USER_AGENT = "StealBot/1.0 (+url-check)"
 STORAGE_BUCKET = "steal-assets"
 SUPPORTED_JOB_TYPES = ("process_link", "read_image", "transcribe_media")
 SUPPORTED_JOB_TYPES_FILTER = f"in.({','.join(SUPPORTED_JOB_TYPES)})"
@@ -63,6 +73,9 @@ TERMINAL_URL_ERRORS = frozenset({
     "url_blocked_host",
     "url_blocked_ip",
     "url_insecure_remote",
+    "url_too_many_redirects",
+    "url_redirect_loop",
+    "url_invalid_redirect",
 })
 TERMINAL_IMAGE_ERRORS = frozenset({
     "unsupported_image_mime",
@@ -165,6 +178,8 @@ def is_valid_http_url(raw: str) -> bool:
         return False
     if port is not None and (port < 1 or port > 65535):
         return False
+    if "\\" in parsed.netloc:
+        return False
     if not parsed.hostname or "%" in parsed.hostname or parsed.username is not None or parsed.password is not None:
         return False
     return True
@@ -185,37 +200,495 @@ def _is_global_ip(raw_ip: str) -> bool:
     return ip.is_global
 
 
-def resolve_and_validate_public_url(raw_url: str) -> tuple[bool, str]:
+def _resolve_public_addrinfos(raw_url: str) -> tuple[bool, list[tuple], str]:
     if not is_valid_http_url(raw_url):
-        return False, "invalid_url"
+        return False, [], "invalid_url"
     parsed = urllib.parse.urlparse(raw_url)
     host = (parsed.hostname or "").strip().rstrip(".").lower()
     if not host:
-        return False, "url_empty_host"
-    if host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
-        return False, "url_blocked_host"
-    try:
-        ipaddress.ip_address(host)
-    except ValueError:
-        pass
-    else:
-        if _is_global_ip(host):
-            return True, ""
-        return False, "url_blocked_ip"
+        return False, [], "url_empty_host"
+    if (
+        host == "localhost"
+        or host == "metadata.google.internal"
+        or host.endswith(".localhost")
+        or host.endswith(".local")
+        or host.endswith(".internal")
+    ):
+        return False, [], "url_blocked_host"
     port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
     try:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        if not _is_global_ip(host):
+            return False, [], "url_blocked_ip"
+        family = socket.AF_INET6 if isinstance(ip, ipaddress.IPv6Address) else socket.AF_INET
+        sockaddr = (str(ip), port, 0, 0) if family == socket.AF_INET6 else (str(ip), port)
+        return True, [(family, socket.SOCK_STREAM, 0, "", sockaddr)], ""
+    try:
+        ascii_host = host.encode("idna").decode("ascii")
+    except UnicodeError:
+        return False, [], "invalid_url"
+    try:
+        infos = socket.getaddrinfo(ascii_host, port, type=socket.SOCK_STREAM)
+    except (UnicodeError, ValueError):
+        return False, [], "invalid_url"
     except OSError:
-        return False, "dns_lookup_failed"
+        return False, [], "dns_lookup_failed"
     if not infos:
-        return False, "dns_lookup_failed"
+        return False, [], "dns_lookup_failed"
     for info in infos:
         sockaddr = info[4]
         if not sockaddr:
-            return False, "url_blocked_ip"
+            return False, [], "url_blocked_ip"
         if not _is_global_ip(str(sockaddr[0])):
-            return False, "url_blocked_ip"
-    return True, ""
+            return False, [], "url_blocked_ip"
+    return True, list(infos), ""
+
+
+def resolve_and_validate_public_url(raw_url: str) -> tuple[bool, str]:
+    ok, _infos, err = _resolve_public_addrinfos(raw_url)
+    return ok, err
+
+
+def _extract_pinned_ips(addrinfos: list[tuple]) -> list[str]:
+    seen: set[str] = set()
+    ips: list[str] = []
+    for info in addrinfos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        ip = str(sockaddr[0])
+        if ip not in seen:
+            seen.add(ip)
+            ips.append(ip)
+    return ips
+
+
+def _force_close_socket(sock: socket.socket) -> None:
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
+class _PreflightDeadlineGuard:
+    """Tracks one absolute monotonic deadline and shuts down the active socket on expiry."""
+
+    def __init__(self, deadline: float):
+        self.deadline = deadline
+        self.expired = threading.Event()
+        self._lock = threading.Lock()
+        self._sock: socket.socket | None = None
+        self._timer: threading.Timer | None = None
+
+    def remaining(self) -> float:
+        return self.deadline - time.monotonic()
+
+    def start(self) -> bool:
+        rem = self.remaining()
+        if rem <= 0:
+            self.expired.set()
+            return False
+        timer = threading.Timer(rem, self.abort)
+        timer.daemon = True
+        self._timer = timer
+        timer.start()
+        return True
+
+    def set_socket(self, sock: socket.socket | None) -> None:
+        to_close: socket.socket | None = None
+        with self._lock:
+            if self.expired.is_set() and sock is not None:
+                to_close = sock
+                self._sock = None
+            else:
+                self._sock = sock
+        if to_close is not None:
+            _force_close_socket(to_close)
+
+    def abort(self) -> None:
+        self.expired.set()
+        with self._lock:
+            sock = self._sock
+            self._sock = None
+        if sock is not None:
+            _force_close_socket(sock)
+
+    def cancel(self) -> None:
+        timer = self._timer
+        self._timer = None
+        if timer is not None:
+            timer.cancel()
+        self.set_socket(None)
+
+
+def _connect_pinned_ips(
+    pinned_ips: list[str],
+    port: int,
+    timeout: float,
+    guard: _PreflightDeadlineGuard | None = None,
+) -> socket.socket:
+    last_err: OSError | None = None
+    for ip in pinned_ips:
+        attempt_timeout = timeout
+        if guard is not None:
+            if guard.expired.is_set():
+                raise TimeoutError("preflight deadline exceeded")
+            remaining = guard.remaining()
+            if remaining <= 0:
+                guard.abort()
+                raise TimeoutError("preflight deadline exceeded")
+            attempt_timeout = min(timeout, remaining)
+        try:
+            sock = socket.create_connection((ip, port), timeout=attempt_timeout)
+        except OSError as exc:
+            last_err = exc
+            if guard is not None and guard.expired.is_set():
+                raise TimeoutError("preflight deadline exceeded") from exc
+            continue
+        if guard is not None:
+            guard.set_socket(sock)
+            if guard.expired.is_set():
+                raise TimeoutError("preflight deadline exceeded")
+        return sock
+    raise last_err if last_err is not None else OSError("no validated addresses")
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        pinned_ips: list[str],
+        timeout: float,
+        guard: _PreflightDeadlineGuard | None = None,
+    ):
+        super().__init__(host=host, port=port, timeout=timeout)
+        self._pinned_ips = pinned_ips
+        self._guard = guard
+
+    def connect(self) -> None:
+        self.sock = _connect_pinned_ips(self._pinned_ips, self.port, self.timeout, guard=self._guard)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        pinned_ips: list[str],
+        timeout: float,
+        context: ssl.SSLContext | None = None,
+        guard: _PreflightDeadlineGuard | None = None,
+    ):
+        super().__init__(host=host, port=port, timeout=timeout, context=context)
+        self._pinned_ips = pinned_ips
+        self._guard = guard
+
+    def connect(self) -> None:
+        raw_sock = _connect_pinned_ips(self._pinned_ips, self.port, self.timeout, guard=self._guard)
+        if self._guard is None:
+            try:
+                self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+            except Exception:
+                raw_sock.close()
+                raise
+            return
+
+        tls_sock: ssl.SSLSocket | None = None
+        try:
+            remaining = self._guard.remaining()
+            if self._guard.expired.is_set() or remaining <= 0:
+                self._guard.abort()
+                raise TimeoutError("preflight deadline exceeded")
+            raw_sock.settimeout(min(self.timeout, remaining))
+            tls_sock = self._context.wrap_socket(
+                raw_sock,
+                server_hostname=self.host,
+                do_handshake_on_connect=False,
+            )
+            self._guard.set_socket(tls_sock)
+            remaining = self._guard.remaining()
+            if self._guard.expired.is_set() or remaining <= 0:
+                self._guard.abort()
+                raise TimeoutError("preflight deadline exceeded")
+            tls_sock.settimeout(min(self.timeout, remaining))
+            tls_sock.do_handshake()
+            if self._guard.expired.is_set():
+                raise TimeoutError("preflight deadline exceeded")
+            self.sock = tls_sock
+        except Exception:
+            self._guard.set_socket(None)
+            if tls_sock is not None:
+                _force_close_socket(tls_sock)
+            else:
+                _force_close_socket(raw_sock)
+            raise
+
+
+def _request_target(parsed: urllib.parse.ParseResult) -> str:
+    safe_chars = "/%:@!$&'()*+,;=-._~"
+    path = parsed.path or "/"
+    if not path.startswith("/"):
+        path = "/" + path
+    encoded = urllib.parse.quote(path, safe=safe_chars)
+    if parsed.params:
+        encoded = f"{encoded};{urllib.parse.quote(parsed.params, safe=safe_chars)}"
+    if parsed.query:
+        encoded = f"{encoded}?{urllib.parse.quote(parsed.query, safe=safe_chars + '?[]')}"
+    return encoded
+
+
+def _canonical_redirect_key(parsed: urllib.parse.ParseResult) -> tuple[str, str, int, str, str, str]:
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").strip().rstrip(".").lower()
+    port = parsed.port or (443 if scheme == "https" else 80)
+    path = parsed.path or "/"
+    if not path.startswith("/"):
+        path = "/" + path
+    return (scheme, host, port, path, parsed.params, parsed.query)
+
+
+class _CookieResponseAdapter:
+    def __init__(self, headers: http.client.HTTPMessage):
+        self._headers = headers
+
+    def info(self) -> http.client.HTTPMessage:
+        return self._headers
+
+
+def _build_cookie_request(parsed: urllib.parse.ParseResult) -> urllib.request.Request | None:
+    scheme = parsed.scheme.lower()
+    raw_host = (parsed.hostname or "").strip().rstrip(".").lower()
+    if not raw_host:
+        return None
+    try:
+        host = raw_host if _is_ip_literal(raw_host) else raw_host.encode("idna").decode("ascii")
+    except UnicodeError:
+        return None
+    if ":" in host:
+        host_fmt = f"[{host}]"
+    else:
+        host_fmt = host
+    netloc = f"{host_fmt}:{parsed.port}" if parsed.port else host_fmt
+    target = _request_target(parsed)
+    return urllib.request.Request(f"{scheme}://{netloc}{target}")
+
+
+def _cookie_header_for_url(cookie_jar: http.cookiejar.CookieJar, parsed: urllib.parse.ParseResult) -> str:
+    req = _build_cookie_request(parsed)
+    if req is None:
+        return ""
+    try:
+        cookie_jar.add_cookie_header(req)
+    except Exception:
+        return ""
+    header = req.get_header("Cookie") or ""
+    if len(header) > MAX_PREFLIGHT_COOKIE_HEADER_BYTES:
+        return ""
+    return header
+
+
+def _cookie_loop_key(cookie_header: str) -> tuple[str, ...]:
+    if not cookie_header:
+        return ()
+    return tuple(sorted(part.strip() for part in cookie_header.split(";") if part.strip()))
+
+
+def _store_response_cookies(
+    cookie_jar: http.cookiejar.CookieJar,
+    parsed: urllib.parse.ParseResult,
+    headers: http.client.HTTPMessage | None,
+) -> None:
+    if headers is None or len(cookie_jar) >= MAX_PREFLIGHT_COOKIES:
+        return
+    req = _build_cookie_request(parsed)
+    if req is None:
+        return
+    try:
+        cookie_jar.extract_cookies(_CookieResponseAdapter(headers), req)
+    except Exception:
+        return
+
+
+def _single_hop_request(
+    parsed: urllib.parse.ParseResult,
+    pinned_ips: list[str],
+    method: str,
+    target: str,
+    timeout: float,
+    deadline: float,
+    ssl_context: ssl.SSLContext | None,
+    cookie_header: str = "",
+) -> tuple[int, list[str], http.client.HTTPMessage | None, str]:
+    """Perform one pinned HTTP/HTTPS request under an absolute deadline."""
+    scheme = parsed.scheme.lower()
+    raw_host = (parsed.hostname or "").strip().rstrip(".").lower()
+    try:
+        host = raw_host if _is_ip_literal(raw_host) else raw_host.encode("idna").decode("ascii")
+    except UnicodeError:
+        return 0, [], None, "invalid_url"
+    port = parsed.port or (443 if scheme == "https" else 80)
+    guard = _PreflightDeadlineGuard(deadline)
+    if not guard.start():
+        return 0, [], None, "redirect_check_failed"
+    headers = {
+        "User-Agent": PREFLIGHT_USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+        "Accept-Encoding": "identity",
+        "Connection": "close",
+    }
+    if cookie_header:
+        headers["Cookie"] = cookie_header
+    conn: http.client.HTTPConnection | None = None
+    resp: http.client.HTTPResponse | None = None
+    try:
+        per_op_timeout = min(timeout, max(0.001, guard.remaining()))
+        if scheme == "https":
+            conn = _PinnedHTTPSConnection(
+                host, port, pinned_ips, timeout=per_op_timeout, context=ssl_context, guard=guard
+            )
+        else:
+            conn = _PinnedHTTPConnection(host, port, pinned_ips, timeout=per_op_timeout, guard=guard)
+        conn.request(method, target, headers=headers)
+        resp = conn.getresponse()
+        if guard.expired.is_set() or time.monotonic() >= deadline:
+            return 0, [], None, "redirect_check_failed"
+        resp_headers = resp.headers
+        locations = resp_headers.get_all("Location") or []
+        return int(resp.status), list(locations), resp_headers, ""
+    except (http.client.HTTPException, OSError, ssl.SSLError, TimeoutError, ValueError):
+        return 0, [], None, "redirect_check_failed"
+    finally:
+        guard.cancel()
+        if resp is not None:
+            try:
+                resp.close()
+            except OSError:
+                pass
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def _probe_redirect_location(
+    parsed: urllib.parse.ParseResult,
+    pinned_ips: list[str],
+    deadline: float,
+    per_hop_timeout: float,
+    ssl_context: ssl.SSLContext | None,
+    cookie_header: str = "",
+) -> tuple[bool, str | None, http.client.HTTPMessage | None, str]:
+    """Return (ok, location_or_none, headers_or_none, error_code) via streaming GET."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return False, None, None, "redirect_check_failed"
+    target = _request_target(parsed)
+    status, locations, resp_headers, err = _single_hop_request(
+        parsed,
+        pinned_ips,
+        "GET",
+        target,
+        min(per_hop_timeout, remaining),
+        deadline,
+        ssl_context,
+        cookie_header=cookie_header,
+    )
+    if err:
+        return False, None, None, err
+    if status in REDIRECT_STATUS_CODES:
+        if len(locations) != 1:
+            return False, None, resp_headers, "url_invalid_redirect"
+        return True, locations[0], resp_headers, ""
+    return True, None, resp_headers, ""
+
+
+def resolve_and_validate_redirect_chain(
+    raw_url: str,
+    *,
+    max_hops: int = MAX_REDIRECT_HOPS,
+    timeout: float = REDIRECT_PREFLIGHT_TIMEOUT_SECONDS,
+    deadline_seconds: float = REDIRECT_PREFLIGHT_DEADLINE_SECONDS,
+) -> tuple[bool, str, str]:
+    """Validate an initial URL and every HTTP redirect hop before returning (ok, final_url, error_code).
+
+    Reuses _resolve_public_addrinfos for every hop, pins preflight TCP connections to the
+    validated global IPs, enforces a cancellable absolute deadline across blocking socket I/O,
+    and carries hop-local cookies so cookie-gated self-redirects succeed.
+    """
+    current_url = (raw_url or "").strip()
+    if not current_url:
+        return False, "", "missing_url"
+    if max_hops < 0:
+        max_hops = 0
+
+    deadline = time.monotonic() + max(deadline_seconds, 0.1)
+    visited: set[tuple[tuple[str, str, int, str, str, str], tuple[str, ...]]] = set()
+    cookie_jar = http.cookiejar.CookieJar()
+    ssl_context: ssl.SSLContext | None = None
+    hops = 0
+
+    while True:
+        if time.monotonic() >= deadline:
+            return False, "", "redirect_check_failed"
+        ok, addrinfos, err = _resolve_public_addrinfos(current_url)
+        if not ok:
+            return False, "", err
+        parsed = urllib.parse.urlparse(current_url)
+        cookie_header = _cookie_header_for_url(cookie_jar, parsed)
+        key = (_canonical_redirect_key(parsed), _cookie_loop_key(cookie_header))
+        if key in visited:
+            return False, "", "url_redirect_loop"
+        visited.add(key)
+
+        pinned_ips = _extract_pinned_ips(addrinfos)
+        if not pinned_ips:
+            return False, "", "url_blocked_ip"
+
+        if parsed.scheme.lower() == "https" and ssl_context is None:
+            ssl_context = ssl.create_default_context()
+
+        probe_ok, raw_location, resp_headers, probe_err = _probe_redirect_location(
+            parsed, pinned_ips, deadline, timeout, ssl_context, cookie_header=cookie_header
+        )
+        if not probe_ok:
+            return False, "", probe_err
+        if raw_location is None:
+            return True, current_url, ""
+
+        _store_response_cookies(cookie_jar, parsed, resp_headers)
+
+        if any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw_location):
+            return False, "", "url_control_chars"
+        location = raw_location.strip(" \t")
+        location = "".join(c if ord(c) < 0x80 else f"%{ord(c):02X}" for c in location)
+        if not location:
+            return False, "", "url_invalid_redirect"
+        if hops >= max_hops:
+            return False, "", "url_too_many_redirects"
+
+        try:
+            next_url = urllib.parse.urljoin(current_url, location)
+        except ValueError:
+            return False, "", "url_invalid_redirect"
+        current_url = next_url
+        hops += 1
 
 
 def _derive_sibling_endpoint(base_endpoint: str, target_path: str) -> str:
@@ -1065,13 +1538,13 @@ class TranscriptionJobWorker:
         target_url = raw_source or raw_original
         if not target_url:
             return self._fail_terminal(job_id, ref_id, user_id, "missing_url", fallback="process_url_failed")
-        url_ok, url_err = resolve_and_validate_public_url(target_url)
+        url_ok, final_url, url_err = resolve_and_validate_redirect_chain(target_url)
         if not url_ok:
             if url_err in TERMINAL_URL_ERRORS:
                 return self._fail_terminal(job_id, ref_id, user_id, url_err, fallback="process_url_failed")
             return self._fail_or_retry(job_id, ref_id, user_id, attempts, max_attempts, url_err, fallback="process_url_failed", apply_backoff=True)
 
-        http_code, res = call_process_url_endpoint(self.process_url_endpoint, self.shared_secret, target_url)
+        http_code, res = call_process_url_endpoint(self.process_url_endpoint, self.shared_secret, final_url)
         if http_code == 503 and res.get("error") == "busy":
             if self._release_without_penalty(job_id, previous_attempts):
                 self._update_reference(ref_id, user_id, "pending", None)
