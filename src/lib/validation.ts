@@ -200,6 +200,51 @@ export function parseCollectionPatch(body: unknown):
   return { ok: true, data: out };
 }
 
+export type ValidReferenceListQuery = {
+  kind: ItemKind | "all";
+  collectionId: string | null;
+  limit: number;
+  offset: number;
+};
+
+export function parseReferenceListQuery(
+  searchParams: URLSearchParams,
+): { ok: true; data: ValidReferenceListQuery } | { ok: false; error: string } {
+  const limitRaw = Number.parseInt(searchParams.get("limit") ?? "100", 10);
+  const limit = Number.isFinite(limitRaw)
+    ? Math.max(1, Math.min(limitRaw, 200))
+    : 100;
+
+  const rawKind = searchParams.get("kind");
+  const kindValue =
+    rawKind === null || rawKind === "" ? "all" : rawKind.toLowerCase();
+  if (kindValue !== "all" && !VALID_ITEM_KINDS.has(kindValue as ItemKind)) {
+    return { ok: false, error: "Invalid kind filter" };
+  }
+  const kind = kindValue as ItemKind | "all";
+
+  const rawCol = searchParams.get("collectionId");
+  if (rawCol && !isUuid(rawCol)) {
+    return { ok: false, error: "Invalid collectionId" };
+  }
+  const collectionId = rawCol ? rawCol.toLowerCase() : null;
+
+  const rawOffset = searchParams.get("offset");
+  let offset = 0;
+  if (rawOffset !== null && rawOffset !== "") {
+    if (!/^\d+$/.test(rawOffset)) {
+      return { ok: false, error: "Invalid offset" };
+    }
+    const parsedOffset = Number.parseInt(rawOffset, 10);
+    if (!Number.isSafeInteger(parsedOffset) || parsedOffset > 10000) {
+      return { ok: false, error: "Invalid offset" };
+    }
+    offset = parsedOffset;
+  }
+
+  return { ok: true, data: { kind, collectionId, limit, offset } };
+}
+
 export type ValidReferenceCreate = {
   sourceType: ItemKind;
   collectionId: string | null;
