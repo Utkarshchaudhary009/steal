@@ -362,10 +362,11 @@ def make_mock_supabase_handler(state: MockSupabaseState):
             with state.lock:
                 if parsed.path == "/rest/v1/processing_jobs":
                     rows = [dict(r) for r in state.jobs if self._match(r, filters)]
-                    if qs.get("order") == ["created_at.asc"]:
-                        rows.sort(key=lambda r: r.get("created_at", ""))
-                    elif qs.get("order") == ["created_at.desc"]:
-                        rows.sort(key=lambda r: r.get("created_at", ""), reverse=True)
+                    order = (qs.get("order") or [""])[0]
+                    if order.startswith("created_at.asc"):
+                        rows.sort(key=lambda r: (r.get("created_at", ""), r.get("id", "")))
+                    elif order.startswith("created_at.desc"):
+                        rows.sort(key=lambda r: (r.get("created_at", ""), r.get("id", "")), reverse=True)
                     if "offset" in qs:
                         rows = rows[int(qs["offset"][0]) :]
                     if "limit" in qs:
