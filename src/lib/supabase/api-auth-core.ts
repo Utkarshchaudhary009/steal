@@ -40,6 +40,7 @@ export type AuthDeps<TClient> = {
   isSupabaseConfigured: () => boolean;
   isClerkConfigured: () => boolean;
   requiredScope?: ApiKeyScope;
+  requiredAnyScope?: readonly ApiKeyScope[];
   getClerkAuth: () => Promise<ClerkAuthSnapshot>;
   createClient: (
     getAccessToken: () => Promise<string | null>,
@@ -107,17 +108,36 @@ export async function resolveAuthenticatedSupabase<TClient>(
       };
     }
 
+    const hasSingleRequirement = deps.requiredScope !== undefined;
+    const hasAnyRequirement = Array.isArray(deps.requiredAnyScope);
+    if (!hasSingleRequirement && !hasAnyRequirement) {
+      return { ok: false, status: 403, error: "Forbidden" };
+    }
     if (
-      !deps.requiredScope ||
+      deps.requiredScope !== undefined &&
       !hasApiKeyScope(clerkAuth.scopes, deps.requiredScope)
     ) {
       return {
         ok: false,
         status: 403,
-        error: deps.requiredScope
-          ? `Missing required scope: ${deps.requiredScope}`
-          : "Forbidden",
+        error: `Missing required scope: ${deps.requiredScope}`,
       };
+    }
+    if (hasAnyRequirement) {
+      const anyScopes = deps.requiredAnyScope ?? [];
+      if (
+        anyScopes.length === 0 ||
+        !anyScopes.some((scope) => hasApiKeyScope(clerkAuth.scopes, scope))
+      ) {
+        return {
+          ok: false,
+          status: 403,
+          error:
+            anyScopes.length > 0
+              ? `Missing required scope: ${anyScopes.join(" or ")}`
+              : "Forbidden",
+        };
+      }
     }
 
     const supabase = deps.createServiceRoleClient();
