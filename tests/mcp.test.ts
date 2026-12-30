@@ -500,6 +500,13 @@ describe("MCP lifecycle and JSON-RPC validation", () => {
     assert.equal(notif.status, 202);
     assert.equal(notif.body, null);
 
+    const malformedNotif = await handleMcpPayload(
+      { jsonrpc: "2.0", method: "notifications/initialized", params: [] },
+      auth,
+    );
+    assert.equal(malformedNotif.status, 202);
+    assert.equal(malformedNotif.body, null);
+
     const ping = await handleMcpPayload(
       { jsonrpc: "2.0", id: 3, method: "ping" },
       auth,

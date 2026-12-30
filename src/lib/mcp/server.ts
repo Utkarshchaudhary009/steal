@@ -190,17 +190,7 @@ export async function handleMcpPayload(
   const method = payload.method;
 
   if (!hasId) {
-    // Notifications receive 202 Accepted with no body per Streamable HTTP spec.
-    if (payload.params !== undefined && !isPlainObject(payload.params)) {
-      return {
-        status: 400,
-        body: jsonRpcError(
-          null,
-          JSON_RPC_ERRORS.INVALID_PARAMS,
-          "params must be an object",
-        ),
-      };
-    }
+    // JSON-RPC 2.0 / Streamable HTTP: never reply with an error body to notifications.
     return { status: 202, body: null };
   }
 
