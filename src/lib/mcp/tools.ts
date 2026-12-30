@@ -411,7 +411,9 @@ function summarizeReference(item: SavedItem) {
     createdAtIso: item.createdAtIso ?? null,
     assetCount:
       (item.attachments?.length ?? 0) + (item.voiceMemo?.assetId ? 1 : 0),
-    hasTranscript: Boolean(item.voiceMemo?.note),
+    hasTranscript: Boolean(
+      item.transcript?.text.trim() || item.voiceMemo?.note?.trim(),
+    ),
     hasLenses: Boolean(item.lenses?.length),
   };
 }

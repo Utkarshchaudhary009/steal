@@ -88,10 +88,18 @@ export function ItemDetailView({
   );
   const [markdownExpanded, setMarkdownExpanded] = useState(false);
   const [ocrExpanded, setOcrExpanded] = useState(false);
+  const [transcriptExpanded, setTranscriptExpanded] = useState(false);
 
   const hasAttachments = (item.attachments?.length ?? 0) > 0;
   const extracted = item.extractedContent;
   const showExtracted = hasVisibleExtractedContent(extracted);
+  const standaloneTranscript =
+    !item.voiceMemo && item.transcript?.text.trim() ? item.transcript : null;
+  const transcriptMeta = standaloneTranscript
+    ? [standaloneTranscript.provider, standaloneTranscript.model]
+        .filter((part): part is string => Boolean(part?.trim()))
+        .join(" · ")
+    : "";
   const rawStatus =
     item.rawStatus ??
     (item.status === "failed"
@@ -614,6 +622,44 @@ export function ItemDetailView({
               <div className="h-3 w-full animate-pulse rounded-full bg-[#efe8db] motion-reduce:animate-none" />
               <div className="h-3 w-4/5 animate-pulse rounded-full bg-[#efe8db] motion-reduce:animate-none" />
             </div>
+          </section>
+        )}
+
+        {standaloneTranscript && (
+          <section className="space-y-2.5 rounded-[20px] border border-[#e6dfd1] bg-[#fbf8f1] p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <p className="text-[12px] font-semibold text-[#181614]">
+                  Transcript
+                </p>
+                <span className="rounded-full bg-[#efe7d8] px-2 py-0.5 text-[10px] font-medium text-[#5c5344]">
+                  Derived
+                </span>
+              </div>
+              {transcriptMeta && (
+                <span className="rounded-full border border-[#e3dbcd] bg-white px-2 py-0.5 font-mono text-[10.5px] text-[#4a443b]">
+                  {transcriptMeta}
+                </span>
+              )}
+            </div>
+            <div className="max-h-[420px] overflow-y-auto rounded-xl border border-[#e6dfd1] bg-white p-3">
+              <pre className="whitespace-pre-wrap break-words font-sans text-[13.5px] leading-relaxed text-[#24211d]">
+                {transcriptExpanded ||
+                standaloneTranscript.text.length <= EXTRACT_PREVIEW_CHARS
+                  ? standaloneTranscript.text
+                  : `${standaloneTranscript.text.slice(0, EXTRACT_PREVIEW_CHARS).trimEnd()}…`}
+              </pre>
+            </div>
+            {standaloneTranscript.text.length > EXTRACT_PREVIEW_CHARS && (
+              <button
+                type="button"
+                aria-expanded={transcriptExpanded}
+                onClick={() => setTranscriptExpanded((v) => !v)}
+                className="inline-flex min-h-[40px] items-center rounded-full px-2.5 text-[11.5px] font-semibold text-[#4a443b] hover:bg-[#efe7d8]"
+              >
+                {transcriptExpanded ? "Show less" : "Show full transcript"}
+              </button>
+            )}
           </section>
         )}
 

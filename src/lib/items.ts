@@ -203,6 +203,11 @@ export function buildAgentCopy(
   const attachmentNames = (item.attachments ?? [])
     .map((att) => att.name)
     .join(", ");
+  const transcriptText = item.transcript?.text.trim()
+    ? item.transcript.text
+    : item.voiceMemo?.note?.trim()
+      ? item.voiceMemo.note
+      : undefined;
   return [
     `ref_id: ${item.id}`,
     `kind: ${item.kind}`,
@@ -211,7 +216,7 @@ export function buildAgentCopy(
     item.url ? `url: ${item.url}` : null,
     item.why ? `why_saved: ${item.why}` : null,
     item.voiceMemo ? `duration_sec: ${item.voiceMemo.durationSec}` : null,
-    item.voiceMemo?.note ? `transcript: ${item.voiceMemo.note}` : null,
+    transcriptText ? `transcript: ${transcriptText}` : null,
     item.note ? `note: ${item.note}` : null,
     lenses ? `lenses:\n${lenses}` : null,
     attachmentNames ? `attachments: ${attachmentNames}` : null,

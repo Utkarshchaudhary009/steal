@@ -8,6 +8,7 @@ import type {
   LensItem,
   ReferenceStatus,
   SavedItem,
+  Transcript,
   UserPreferences,
   VoiceMemo,
   WinkfoldPack,
@@ -175,6 +176,19 @@ export function mapReferenceRow(
     extractedContent,
   } = options;
 
+  const transcriptText = transcript?.text?.trim() ? transcript.text : undefined;
+  const mappedTranscript: Transcript | undefined = transcriptText
+    ? {
+        text: transcriptText,
+        ...(transcript?.provider?.trim()
+          ? { provider: transcript.provider.trim() }
+          : {}),
+        ...(transcript?.model?.trim()
+          ? { model: transcript.model.trim() }
+          : {}),
+      }
+    : undefined;
+
   const attachments: Attachment[] = [];
   let voiceMemo: VoiceMemo | undefined;
 
@@ -186,12 +200,12 @@ export function mapReferenceRow(
       voiceMemo = {
         durationSec: asset.duration_sec ?? 0,
         audioUrl: signedUrl,
-        transcriptStatus: transcript?.text
+        transcriptStatus: transcriptText
           ? "ready"
           : row.status === "failed"
             ? "unavailable"
             : "pending",
-        note: transcript?.text || undefined,
+        note: transcriptText,
         assetId: asset.id,
       };
       continue;
@@ -219,12 +233,12 @@ export function mapReferenceRow(
   if (row.source_type === "audio" && !voiceMemo) {
     voiceMemo = {
       durationSec: 0,
-      transcriptStatus: transcript?.text
+      transcriptStatus: transcriptText
         ? "ready"
         : row.status === "failed"
           ? "unavailable"
           : "pending",
-      note: transcript?.text || undefined,
+      note: transcriptText,
     };
   }
 
@@ -326,6 +340,7 @@ export function mapReferenceRow(
     voiceMemo,
     attachments: attachments.length > 0 ? attachments : undefined,
     extractedContent: mappedExtracted,
+    transcript: mappedTranscript,
     lenses: mappedLenses.length > 0 ? mappedLenses : undefined,
   };
 }
