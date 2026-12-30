@@ -22,6 +22,7 @@ import {
   deriveTitle,
   extractFirstUrl,
   getDomain,
+  isRetryableItemKind,
   pluralize,
   searchItemsLocal,
   stripFirstUrl,
@@ -1509,7 +1510,7 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
       originalUrl: url,
       domain: url ? getDomain(url) : undefined,
       createdAt: "Just now",
-      status: kind === "note" ? "ready" : "queued",
+      status: isRetryableItemKind(kind) ? "queued" : "ready",
       voiceMemo: capturedMemo ?? undefined,
       attachments:
         capturedAttachments.length > 0 ? capturedAttachments : undefined,
