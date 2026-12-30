@@ -1,12 +1,14 @@
 # Steal — Product Requirements Document
 
-**Status:** Discovery and design  
-**Version:** 1.1  
-**Product:** Web app first, with API, MCP and CLI access planned
+- **Status:** Active development (MVP foundation, CLI, async processor, and MCP server shipped)
+- **Version:** 2.0
+- **Product:** Web app with REST API, stateless MCP server, standalone CLI, and async processing worker
+
+> Check the repository code, migrations, and workflows for the exact source of truth. This PRD reflects what is currently shipped on `main`, what operational follow-ups remain, and what is planned next.
 
 ## 1. Product vision
 
-Steal is a personal library for things worth keeping: websites, interfaces, posts, videos, audio, images, documents, code and quick thoughts.
+Steal is a personal inspiration library for things worth keeping: websites, interfaces, posts, videos, audio, images, documents, code, and quick thoughts.
 
 Users capture things with minimal effort. Steal preserves the source, extracts useful content and metadata, and makes the collection searchable. Later, the user—or an authorised AI agent—can retrieve a reference and use it as context or inspiration while working.
 
@@ -14,213 +16,126 @@ Users capture things with minimal effort. Steal preserves the source, extracts u
 
 The library is the product. AI helps process and retrieve it; AI summaries must never replace the original source.
 
-## 2. How we will build Steal
+## 2. Primary user and jobs to be done
 
-Do not jump straight into implementation. The first work is research, followed by wireframes and fast UI experiments. The product owner is learning product design and should be involved in decisions throughout.
-
-### Phase 1 — Research
-
-Before designing screens:
-
-1. Study relevant products and patterns for capture, bookmarking, visual libraries, read-it-later tools, search and agent-accessible knowledge. Examples to investigate may include Raindrop.io, Are.na, Pinterest, Eagle, Readwise Reader and other relevant products.
-2. Examine real user flows, not just marketing pages: how a person saves a link or image, finds it later, views a saved item, organises it and shares it with a tool.
-3. Identify what works, where friction appears and what Steal should deliberately do differently. Do not copy another product's interface.
-4. Separate observed facts, design interpretations and assumptions. Cite the references used in the research.
-5. Present concise findings, opportunities, trade-offs and unresolved questions to the product owner.
-
-**Deliverable:** A short research brief and proposed core user journeys. Do not start production UI implementation until the product owner has reviewed the findings.
-
-### Phase 2 — Wireframes and UI exploration
-
-Define the information hierarchy and key user flows before polishing visuals. Start with low-fidelity wireframes for:
-
-- Capture / quick add.
-- Inbox and all references.
-- Reference detail view.
-- Search results and filters.
-- Collections.
-- Agent-oriented reference retrieval, where it affects the human UX.
-
-Keep the first exploration focused on the most important flow: a user saves an interesting website and can find and inspect it later.
-
-#### Required: use UI Lab for rapid UI experiments
-
-The product owner has an existing project for fast UI iteration:
-
-- Repository: https://github.com/Utkarshchaudhary009/ui-lab
-- Hosted gallery: https://ui-lab-psi.vercel.app
-- UI Lab README and CLI documentation: https://github.com/Utkarshchaudhary009/ui-lab#readme
-
-Use UI Lab to create and compare disposable React component previews before implementing selected UI in Steal.
-
-Agent instructions:
-
-1. Inspect the UI Lab README and current CLI instructions first; do not assume commands or behaviour from memory.
-2. Check whether `uilab` is available. If it is not, follow the documented installation steps. Do not invent or request that a token be committed to the repository. Use an already configured `UI_LAB_TOKEN`; if authentication is unavailable, create local previews only when the UI Lab supports that workflow and report the blocker.
-3. Build small, focused previews rather than a complete application. Explore meaningfully different layout options when a decision is uncertain.
-4. Publish previews with clear titles and tags using the documented `uilab publish` command. Include the resulting preview URLs in the handoff.
-5. Inspect each preview at mobile (390px), tablet (768px) and desktop (1280px) widths using UI Lab's viewport controls.
-6. Ask the product owner to review the options. Record the selected direction and feedback before translating it into production components.
-7. Clean up obsolete experiments when they are no longer useful. Do not modify the UI Lab product itself as part of Steal work.
-
-**Deliverable:** Reviewed wireframes and UI Lab preview links, with a recorded design decision. UI Lab previews are experiments, not production code.
-
-### Phase 3 — Validate the first experience
-
-Walk through the proposed design using realistic examples:
-
-- Save a website with no required tags or notes.
-- Save a screenshot or image.
-- Add a quick text thought.
-- Open a saved reference and understand what Steal captured.
-- Find the reference again using search.
-
-Check loading, success, empty, error and mobile states. Remove unnecessary steps before implementation.
-
-**Deliverable:** Product-owner-approved MVP flow and a small set of UI decisions.
-
-### Phase 4 — Technical design and implementation
-
-Only after the initial flows are understood, define the minimum database schema and implementation plan. Treat early schema decisions as hypotheses that can evolve through explicit migrations—not as a complete final schema.
-
-Implement in small vertical slices. Each slice should work end-to-end, be tested and be reviewed before expanding scope.
-
-## 3. Primary user and jobs to be done
-
-The initial user is a curious person who frequently encounters useful or inspiring material while browsing, watching, reading or working, and wants to reuse it later.
+The primary user is a curious person who frequently encounters useful or inspiring material while browsing, watching, reading, or working, and wants to reuse it later.
 
 Key jobs:
 
 - Capture something immediately without deciding where it belongs.
 - Preserve enough of the original source to make it useful later.
 - Find an item even when the user has forgotten its exact title or URL.
-- Give an AI agent access to selected saved references while coding, researching or creating.
+- Give an AI agent controlled access to saved references while coding, researching, or creating.
 
-## 4. Core product principles
+## 3. Core product principles and invariants
 
-- **Capture first, organise later:** tags, collections and notes are optional at capture time.
-- **Preserve provenance:** retain the original URL or uploaded file and distinguish it from extracted or AI-generated data.
-- **Make everything retrievable:** search titles, metadata, extracted text, transcripts and—when useful—semantic meaning.
-- **One library, multiple interfaces:** web app, API, MCP and CLI use the same underlying reference records and permissions.
-- **User control:** agents may search and read by default; edits, deletes and reorganising require explicit authorisation.
-- **Honest processing:** unavailable content, unsupported sources and failed extraction must be visible; never fabricate transcripts or metadata.
+- **Capture first, organise later:** tags, collections, and notes are optional at capture time. Items default to the per-user `Unsorted` system collection.
+- **Preserve provenance:** retain the original URL (`original_url`) and uploaded files in private Storage, separate from extracted content, transcripts, user annotations, and AI-generated lenses.
+- **One canonical ID:** web app, REST API, MCP server, and CLI all reference the same UUIDs.
+- **Save before processing:** references are persisted and visible before background processing finishes.
+- **Async, retryable processing:** jobs run asynchronously, are safe to run more than once, recover from stale locks, and avoid duplicate active jobs per `(reference_id, job_type)`.
+- **Make everything retrievable:** search returns canonical links and field-level evidence tags showing why an item matched.
+- **Private by default:** Clerk authentication with Supabase Third-Party Auth enforces ownership via Row Level Security (`auth.jwt() ->> 'sub'`). API keys require explicit scopes.
+- **User control:** agents can read and capture links/notes or request retries; destructive delete, bulk overwrite, and collection reorganization tools are not exposed via MCP.
+- **Honest processing:** unavailable content, unsupported sources, and failed extraction are represented explicitly; never fabricate transcripts, timestamps, or metadata.
 
-## 5. Core functionality
+## 4. Shipped capabilities
 
-### Capture
+### Web app and UX (`src/app/`, `src/components/steal/`)
 
-Initial capture methods to evaluate for the MVP:
+- **Stack:** Next.js `16.5.3` (App Router), React `19.3.1`, TypeScript `^5`, Tailwind CSS `4.3.3`, Biome `2.4.2`, `lucide-react` `^1.96.0`.
+- **Library and capture UI (`/`):** quick capture supporting `link`, `note`, `image`, `file`, `audio`, and `video` items; collections (including per-user `Unsorted`), inline editing of title/note/why/URL/quote, search with filters and evidence tags, and focus-trap, contrast, and accessible copy support.
+- **Reference detail view ([item-detail-view.tsx](../src/components/steal/item-detail-view.tsx)):** displays original source metadata separately from `extracted_content` (`imageDescription`, `imageTags`, `ocrText`, `markdown`, extractor name, timestamp), `transcript`, `reference_lenses`, assets, and retry controls for retryable kinds (`link`, `image`, `audio`, `video`).
+- **API keys UI (`/api-keys`):** manages Clerk personal API keys and shows a one-line setup pill pointing agents to [`/SKILL.md`](../public/SKILL.md). Unauthenticated requests return an uncached `404` via [`src/proxy.ts`](../src/proxy.ts) and [`src/app/api-keys/page.tsx`](../src/app/api-keys/page.tsx).
+- **Branding and metadata:** manifest, icons, Open Graph, and Twitter images under `src/app/`.
 
-- Paste a URL.
-- Add a text note.
-- Upload an image or screenshot.
-- Upload a document.
+### Authentication, security, and REST API (`src/app/api/`, `src/lib/supabase/`)
 
-Browser extension, mobile share sheet, voice capture and broader platform integrations are future capture methods unless research shows one is essential to the first release.
+- **Auth boundary:** Clerk (`@clerk/nextjs` `^7.15.3`) session tokens and user-scoped Clerk API keys (`references:read`, `references:write`, `references:delete`), plus `verifyWebhook`-verified (`@clerk/nextjs/webhooks`) Clerk `user.deleted` cleanup webhook at [`POST /api/webhooks/clerk`](../src/app/api/webhooks/clerk/route.ts).
+- **API endpoints:**
+  - `GET /api/health` — service health check.
+  - `GET /api/bootstrap` — initial authenticated workspace payload (session-token auth).
+  - `GET, POST /api/references` — list and create references (`references:read` / `references:write`).
+  - `GET, PATCH, DELETE /api/references/[id]` — read, update, and delete a reference (`references:read` / `references:write` / `references:delete`).
+  - `POST, DELETE /api/references/[id]/assets` — signed upload `prepare`/`complete` flow plus multipart fallback (25 MB cap, allowed MIME list) and asset deletion (`references:write` / `references:delete`).
+  - `POST /api/references/[id]/retry` — enqueue a retry/reprocess job for `link`, `image`, `audio`, or `video` (`references:write`, returns `202` or `409` if already active).
+  - `POST /api/references/batch` — batch delete (`references:delete`).
+  - `GET, POST /api/collections` and `PATCH, DELETE /api/collections/[id]` — collection CRUD (`references:read` / `references:write` / `references:delete`; deleting a collection moves references to `Unsorted`).
+  - `GET /api/search` — RLS-enforced full-text and metadata search (`references:read`).
+  - `GET, PATCH /api/preferences` — user preferences (`references:read` / `references:write`).
+  - `POST /api/mcp` — stateless Streamable HTTP MCP server (`GET` and `DELETE` return `405`; API keys require `references:read` or `references:write`).
 
-Saving must create the reference record promptly. Processing can continue in the background.
+### Database, storage, and search (`supabase/`)
 
-### Content processing
+Migrations `0001`–`0006` in [`supabase/migrations/`](../supabase/migrations/) (documented in [`supabase/README.md`](../supabase/README.md)):
 
-Use type-specific processors that create structured metadata and searchable content while preserving the source.
+- **`0001_initial_schema.sql`:** `references`, `reference_assets`, `extracted_content`, `transcripts`, `reference_lenses`, `processing_jobs`, service-role-only `processor_runtime`, and private `steal-assets` bucket.
+- **`0002_collections_and_inline_editing.sql`:** `collections` (with system `Unsorted`), `references.collection_id` (`ON DELETE SET NULL`), `original_url`, `why`, `source_quote`, `references.search_tsv`, `reference_assets.display_name` / `duration_sec`, `user_preferences`, `ensure_unsorted_collection()`, and `search_references()`.
+- **`0003_clerk_auth.sql`:** migrated `user_id` from `uuid` to `text` (Clerk JWT `sub`) across tables, RLS policies, storage policies, and RPCs.
+- **`0004_auth_hardening.sql`:** scoped RLS policies `TO authenticated`, enforced 25 MB `file_size_limit`, restricted `allowed_mime_types` (excluding active markup), rejected path traversal segments, and bound `reference_assets.storage_path` to `<user_id>/<reference_id>/`.
+- **`0005_search_and_perf.sql`:** indexed `processing_jobs(reference_id)`, added generated `reference_lenses.search_tsv` + GIN index, trimmed/capped `p_query` at 200 chars, and rewrote `search_references()` to use `plainto_tsquery` + prefix matching over GIN-indexed `tsvector` union (with lightweight substring matching for URLs/domains/collections/types) and field-level evidence tags (`Title`, `Link`, `Note`, `Why`, `Quote`, `Collection`, `Type`, `Extracted`, `Transcript`, `Lens`).
+- **`0006_processing_jobs_active_unique.sql`:** marks duplicate active (`pending`/`running`) jobs per `(reference_id, job_type)` as `failed` with `last_error = 'superseded_duplicate'` and adds partial unique index `processing_jobs_active_ref_type_uidx`.
 
-- **Websites:** title, description, canonical URL, Open Graph data, favicon, readable page content, headings, capture timestamp and—where appropriate—a screenshot.
-- **Video:** title, platform/source metadata, description, thumbnail, duration and transcript with timestamps when accessible or supplied by a permitted transcription workflow.
-- **Audio:** transcript, timestamps and detected language when available.
-- **Images:** original image, OCR text and optional visual description.
-- **Documents:** original file, extracted text, headings and page references where supported.
-- **Text notes:** original user-entered text and creation time.
+### Stateless MCP server (`src/app/api/mcp/`, `src/lib/mcp/`)
 
-Processing must be asynchronous, retryable and safe to repeat. Respect platform terms, access controls, copyright and rate limits. Do not bypass paywalls or authentication.
+- **Transport:** Streamable HTTP JSON-RPC 2.0 at `POST /api/mcp` supporting protocol versions `2025-06-18` (default) and `2025-03-26`, `256 KiB` body cap, and browser `Origin` validation.
+- **Auth:** `Authorization: Bearer <STEAL_API_KEY>` (Clerk API key) or authenticated browser session. Unauthenticated requests return `401`.
+- **Tools (`references:read`):** `search_references`, `list_references`, `get_reference`, `list_collections`, `get_collection`.
+- **Tools (`references:write`):** `add_reference` (`link` and `note`), `retry_reference`.
+- **Safety:** destructive delete, bulk overwrite, and collection reorganization tools are intentionally omitted. Tool outputs keep `source`, `userAnnotations`, `extractedContent`, `transcript`, `referenceLenses`, and asset metadata separated.
 
-### Library
+### Standalone CLI (`cli/`)
 
-The first library experience should make it easy to see recent captures, browse all references, open a reference, search and create simple collections. Do not force a complex folder or tagging system before user behaviour justifies it.
+- Blood `0.0.26` CLI (`cli/package.blood` version `0.1.0`, zero external Blood dependencies) communicating directly with the Steal API using canonical UUIDs and Clerk API keys.
+- Commands include `auth status|login|logout`, `snapshot`/`diff`, `handles`, `list`, `search`, `show`, `get`, `add` (`--wait`, `--dry-run`), `edit`, `rm --yes`, `wait`, `collections`, `skills`, `completions`, `doctor`, and `batch`.
+- Security controls: API keys accepted only via `STEAL_API_KEY` or stdin (`auth login`), SSRF URL guard, `--wrap-untrusted` XML-escaped framing, and secret redaction. See [`cli/README.md`](../cli/README.md).
 
-### Search
+### Async processing worker (`processor/`, `.github/workflows/steal-processor.yml`)
 
-Plan for a combination of:
+- Native Blood `0.0.24` binary (`processor/package.blood` version `0.2.0`, zero external Blood dependencies) behind stdlib Python HTTP bridge [`processor/worker_server.py`](../processor/worker_server.py) requiring `PROCESSOR_SHARED_SECRET` on all routes except `/health`.
+- Bridge endpoints: `GET /health`, `GET /capabilities`, `POST /process-url`, `POST /read-image`, `POST /transcribe`.
+- Processing backends:
+  - **Links:** `blood-browser` (primary) and `agent-browser` (fallback) with per-PID session isolation and post-redirect SSRF validation.
+  - **Vision / LLM:** locked-down local OpenCode server (`OPENCODE_URL`) with optional local CPU fallback (`llama-server` serving `SmolVLM-500M-Instruct-GGUF`).
+  - **Audio STT:** local `transcribe-cpp` (`0.6.0`) with SHA-256-verified `silero-vad-v6.2` and `cohere-transcribe-2.0-nano` models (or optional `STEAL_STT_URL`).
+- Durable queue worker [`processor/job_worker.py`](../processor/job_worker.py) claims and executes `process_link`, `read_image`, and `transcribe_media` jobs with stale-lock recovery and retry backoff for `process_link`/`read_image`.
+- Hosted via a rotating 30-minute GitHub Actions workflow ([`steal-processor.yml`](../.github/workflows/steal-processor.yml)) that publishes its `cloudflared` quick-tunnel URL to `public.processor_runtime`. See [`processor/README.md`](../processor/README.md).
 
-- Keyword search across titles, metadata and extracted text.
-- Filters such as content type, date, tags and collection.
-- Semantic search when there is enough content and a demonstrated use case.
+### CI and verification (`.github/workflows/`, `tests/`)
 
-Search results must show why an item matched and link to the saved reference and original source.
+- **CI workflow ([`ci.yml`](../.github/workflows/ci.yml)):**
+  - `web`: `npm ci`, `npm run lint` (Biome), `npm run typecheck`, `npm test`, `npm run build` on Node `24`.
+  - `cli`: Blood `v0.0.26` (SHA-256 verified) `blood check`, `blood lint`, `blood test`, `blood build`.
+  - `processor-tests`: Python `3.14` `py_compile` and `python3 -m unittest discover -s processor/tests -v`.
+- **Automated review ([`coderabbit-autoreview.yml`](../.github/workflows/coderabbit-autoreview.yml)):** triggers on `pull_request` (`opened`, `ready_for_review`).
+- **Test suites:**
+  - Web/API/MCP (`node --test tests/*.test.ts`): `clerk-auth`, `core`, `extracted-and-retry`, `hardening`, `mcp`, `search-perf`.
+  - Processor Python: `test_link_image_worker.py`, `test_stt_pipeline.py`.
+  - Blood inline tests in `cli/` and `processor/` (`blood test`).
 
-### Agent access
+## 5. Operational and pending follow-ups
 
-Expose the same user-owned library through authenticated API endpoints and an MCP server. The CLI can follow once the API is stable.
+- **Apply migration `0006` to live Supabase:** verify whether [`0006_processing_jobs_active_unique.sql`](../supabase/migrations/0006_processing_jobs_active_unique.sql) has been applied to the production database and run `supabase db push` (or equivalent SQL Editor migration) if still pending.
+- **End-to-end live verification of `process_link` and `read_image`:** validate the newly wired `job_worker.py` handlers against live Supabase, external browser binaries (`blood-browser` / `agent-browser`), and configured vision backends (including fallback behavior when OpenCode free-tier limits hit).
+- **CI / processor alignment:** [`ci.yml`](../.github/workflows/ci.yml) pins Blood `v0.0.26` for the CLI while [`steal-processor.yml`](../.github/workflows/steal-processor.yml) pins Blood `v0.0.24`; `processor/` Blood `check`/`lint`/`test` currently runs in `steal-processor.yml` rather than `ci.yml`.
+- **Unwired job types:** `generate_lenses` is allowed in the `processing_jobs.job_type` check constraint (`0001_initial_schema.sql`), while lens generation currently runs inline inside `process-url` via `steal_processor.opencode.generate_lenses`; `file` references can be uploaded, but `processor/job_worker.py` currently supports only `process_link`, `read_image`, and `transcribe_media`.
 
-Candidate MCP capabilities:
+## 6. Planned / next
 
-- Search references.
-- Get reference metadata.
-- Get extracted content.
-- Get transcript segments.
-- Get image/screenshot asset information.
-- List and read collections.
-- Add a reference or note, subject to user-granted permissions.
+- **Semantic search (`pgvector`):** add derived, regenerable `search_chunks`/embeddings on top of PostgreSQL full-text search once an embedding provider decision is made.
+- **Document (`file`) extraction & reprocessing:** extract text, headings, and page references from uploaded documents while keeping original files in Storage.
+- **Background `generate_lenses` orchestration:** wire durable lens-generation jobs into `job_worker.py` as optional, regenerable enrichment.
+- **Additional capture surfaces:** browser extension, mobile share sheet / native mobile app, and dedicated voice capture flows.
 
-An agent should receive source URLs, useful excerpts and provenance—not just an AI summary. Scope and permissions must be explicit.
+## 7. Design and UI exploration workflow
 
-## 6. Technical direction
+For new or materially changed user-facing flows, continue using UI Lab (`https://github.com/Utkarshchaudhary009/ui-lab`) for rapid disposable previews across mobile (`390px`), tablet (`768px`), and desktop (`1280px`) viewports before building production components. Keep reference screenshots and notes under [`docs/design-references/`](./design-references/README.md).
 
-These are current preferences, not a reason to over-engineer before research and prototyping:
+## 8. Definition of done for each task
 
-- **Web application:** Next.js (confirm the version and project setup when scaffolding).
-- **Database:** Supabase PostgreSQL.
-- **File storage:** Supabase Storage.
-- **Authentication:** Clerk (provisioned via Vercel Integrations) with native Supabase Third-Party Auth so PostgreSQL RLS enforces ownership via the verified session JWT `sub` claim.
-- **Search:** PostgreSQL full-text search first; `pgvector` for semantic search when needed.
-- **Agent access:** API first, then MCP on the same service layer.
-- **CLI:** later, using the same API.
-- **Background processing:** a queue/worker approach selected based on hosting constraints and processing needs.
-
-Do not add another database, search service or microservice without evidence that Supabase/PostgreSQL cannot meet the requirement.
-
-## 7. Data model direction — provisional
-
-Do not lock the complete schema before the capture and retrieval flows are validated. Start with the smallest model that supports the first vertical slice.
-
-Likely concepts:
-
-- **references:** canonical user-owned item, type, source URL, title, notes, status and timestamps.
-- **reference_assets:** original uploads and derived assets stored in Supabase Storage, with storage paths and metadata in PostgreSQL.
-- **extracted_content:** readable page/document text and structured extraction, separated from source data.
-- **transcripts:** timestamped segments associated with a video or audio reference.
-- **collections** and **collection_references:** optional user-created grouping.
-- **tags** and **reference_tags:** optional labels if the UX validates their value.
-- **processing_jobs:** status, attempts and safe retry information.
-- **search_chunks / embeddings:** derived, regenerable data added when semantic retrieval is implemented.
-
-All user-owned rows must be protected with Supabase Row Level Security. Store large binary files in Storage, not database rows. Keep original source material, user annotations and AI-generated enrichment distinguishable.
-
-## 8. MVP success criteria
-
-The MVP should prove the complete core loop, not the entire long-term vision:
-
-1. A user can save a URL, text note and image or document with minimal friction.
-2. The item appears in the library before background processing finishes.
-3. Website metadata and readable content are extracted when accessible.
-4. Original sources and uploaded files remain preserved.
-5. A user can browse and find saved items again.
-6. Processing state and failures are understandable and retryable.
-7. User data is private and access-controlled.
-
-Video/audio transcription, semantic search, browser extension, native mobile app, MCP and CLI should be prioritised after the initial research and first end-to-end capture/search experience. The product vision includes them, but they should not delay proving the foundation.
-
-## 9. Definition of done for each task
-
-- The scope and expected behaviour are clear.
-- Relevant UI has been prototyped in UI Lab when it changes a user-facing flow.
-- The product owner has reviewed material design decisions.
+- Scope and expected behaviour are clear and aligned with core invariants.
+- Material UI changes are prototyped in UI Lab and reviewed at desktop and mobile sizes.
 - Tests cover changed behaviour.
-- Relevant lint, typecheck, tests and build commands have run.
-- The changed flow has been checked directly, including mobile and failure states where relevant.
-- No secrets, private user content or unverified claims are committed.
-
-## 10. The immediate next task
-
-**Do research first. Do not scaffold the full application yet.**
-
-Produce a concise research brief on capture, personal reference libraries, search and agent-accessible context. Recommend the first user journey to prototype. Then create low-fidelity wireframes and UI Lab previews for the save-website → inspect-reference → find-it-again flow. Present the findings and preview links to the product owner for review before production implementation.
+- Relevant lint, typecheck, test, and build checks pass (and skipped checks are stated plainly).
+- Diff is reviewed for safety, data access boundaries, leaked secrets, and regressions.
+- No secrets, private user content, or unverified claims are committed.
