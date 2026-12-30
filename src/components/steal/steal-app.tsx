@@ -545,6 +545,7 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
                 ...it,
                 ...statusFields,
                 extractedContent: fresh.extractedContent,
+                transcript: fresh.transcript,
                 attachments: fresh.attachments ?? it.attachments,
                 voiceMemo: fresh.voiceMemo
                   ? { ...it.voiceMemo, ...fresh.voiceMemo }
@@ -555,6 +556,7 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
               ...it,
               ...statusFields,
               extractedContent: fresh.extractedContent,
+              transcript: fresh.transcript,
               attachments: fresh.attachments ?? it.attachments,
               voiceMemo: fresh.voiceMemo
                 ? { ...it.voiceMemo, ...fresh.voiceMemo }
@@ -656,6 +658,7 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
                     }
                   : {}),
                 attachments: fresh.attachments ?? it.attachments,
+                transcript: fresh.transcript,
                 voiceMemo: fresh.voiceMemo
                   ? { ...it.voiceMemo, ...fresh.voiceMemo }
                   : it.voiceMemo,

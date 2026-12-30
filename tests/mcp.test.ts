@@ -915,6 +915,149 @@ describe("MCP provenance separation and tool execution", () => {
     assert.equal(assets[0].previewUrl, undefined);
   });
 
+  it("reports hasTranscript accurately for transcribed and untranscribed video references", async () => {
+    const store = makeSeededStore();
+    const videoWithTranscriptId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1";
+    const videoWithoutTranscriptId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee2";
+    store.references.push(
+      {
+        id: videoWithTranscriptId,
+        user_id: USER_A,
+        collection_id: COLLECTION_ID,
+        source_type: "video",
+        source_url: null,
+        original_url: null,
+        canonical_url: null,
+        title: "Transcribed Video",
+        description: null,
+        site_name: null,
+        preview_image_url: null,
+        user_note: null,
+        why: null,
+        source_quote: null,
+        original_source_quote: null,
+        status: "completed",
+        last_error: null,
+        created_at: "2026-12-12T12:00:00.000Z",
+        updated_at: "2026-12-12T12:00:00.000Z",
+      },
+      {
+        id: videoWithoutTranscriptId,
+        user_id: USER_A,
+        collection_id: COLLECTION_ID,
+        source_type: "video",
+        source_url: null,
+        original_url: null,
+        canonical_url: null,
+        title: "Silent Video",
+        description: null,
+        site_name: null,
+        preview_image_url: null,
+        user_note: null,
+        why: null,
+        source_quote: null,
+        original_source_quote: null,
+        status: "completed",
+        last_error: null,
+        created_at: "2026-12-11T12:00:00.000Z",
+        updated_at: "2026-12-11T12:00:00.000Z",
+      },
+    );
+    store.reference_assets.push(
+      {
+        id: "ffffffff-ffff-4fff-8fff-fffffffffff1",
+        reference_id: videoWithTranscriptId,
+        user_id: USER_A,
+        kind: "original",
+        bucket: "steal-assets",
+        storage_path: `${USER_A}/${videoWithTranscriptId}/clip.mp4`,
+        mime_type: "video/mp4",
+        size_bytes: 8192,
+        display_name: "clip.mp4",
+        duration_sec: null,
+      },
+      {
+        id: "ffffffff-ffff-4fff-8fff-fffffffffff2",
+        reference_id: videoWithoutTranscriptId,
+        user_id: USER_A,
+        kind: "original",
+        bucket: "steal-assets",
+        storage_path: `${USER_A}/${videoWithoutTranscriptId}/silent.mp4`,
+        mime_type: "video/mp4",
+        size_bytes: 4096,
+        display_name: "silent.mp4",
+        duration_sec: null,
+      },
+    );
+    store.transcripts.push({
+      reference_id: videoWithTranscriptId,
+      user_id: USER_A,
+      provider: "whisper",
+      model: "large-v3",
+      language: "en",
+      text: "Video walkthrough transcript.",
+      segments: [],
+      created_at: "2026-12-12T12:01:00.000Z",
+    });
+
+    const { auth } = makeAuth(store);
+    const listRes = await handleMcpPayload(
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "list_references", arguments: { kind: "video" } },
+      },
+      auth,
+    );
+    assert.equal(listRes.status, 200);
+    assert.ok(listRes.body && "result" in listRes.body);
+    const items = (
+      listRes.body.result.structuredContent as {
+        items: Array<{
+          id: string;
+          hasTranscript: boolean;
+          assetCount: number;
+        }>;
+      }
+    ).items;
+    assert.equal(items.length, 2);
+    const withT = items.find((i) => i.id === videoWithTranscriptId);
+    const withoutT = items.find((i) => i.id === videoWithoutTranscriptId);
+    assert.equal(withT?.hasTranscript, true);
+    assert.equal(withT?.assetCount, 1);
+    assert.equal(withoutT?.hasTranscript, false);
+    assert.equal(withoutT?.assetCount, 1);
+
+    const searchRes = await handleMcpPayload(
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "search_references",
+          arguments: { query: "walkthrough", kind: "video" },
+        },
+      },
+      auth,
+    );
+    assert.equal(searchRes.status, 200);
+    assert.ok(searchRes.body && "result" in searchRes.body);
+    const matches = (
+      searchRes.body.result.structuredContent as {
+        matches: Array<{
+          id: string;
+          hasTranscript: boolean;
+          evidence: string[];
+        }>;
+      }
+    ).matches;
+    assert.equal(matches.length, 1);
+    assert.equal(matches[0].id, videoWithTranscriptId);
+    assert.equal(matches[0].hasTranscript, true);
+    assert.ok(matches[0].evidence.includes("Transcript"));
+  });
+
   it("supports search_references, list_references, list_collections, get_collection, and add_reference", async () => {
     const store = makeSeededStore();
     const { auth, insertedJobs, insertedRefs } = makeAuth(store);

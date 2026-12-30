@@ -70,6 +70,12 @@ export type ReferenceStatus =
   | "partial"
   | "failed";
 
+export type Transcript = {
+  text: string;
+  provider?: string;
+  model?: string;
+};
+
 export type ExtractedContent = {
   extractor: string;
   markdown: string;
@@ -97,6 +103,7 @@ export type SavedItem = {
   voiceMemo?: VoiceMemo;
   attachments?: Attachment[];
   extractedContent?: ExtractedContent;
+  transcript?: Transcript;
   lenses?: LensItem[];
 };
 

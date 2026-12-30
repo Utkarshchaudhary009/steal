@@ -327,4 +327,142 @@ describe("database row mappers", () => {
       avatarPack: "blots",
     });
   });
+
+  it("exposes video transcripts independently without fabricating a voiceMemo", () => {
+    const unsortedId = "550e8400-e29b-41d4-a716-446655440001";
+    const videoId = "550e8400-e29b-41d4-a716-446655440010";
+    const videoAssetId = "550e8400-e29b-41d4-a716-446655440011";
+    const audioId = "550e8400-e29b-41d4-a716-446655440020";
+    const audioAssetId = "550e8400-e29b-41d4-a716-446655440021";
+    const now = new Date().toISOString();
+
+    const baseRow = {
+      user_id: "550e8400-e29b-41d4-a716-446655440099",
+      collection_id: null,
+      source_url: null,
+      canonical_url: null,
+      title: "Demo capture",
+      description: null,
+      site_name: null,
+      preview_image_url: null,
+      user_note: null,
+      status: "completed" as const,
+      last_error: null,
+      created_at: now,
+      updated_at: now,
+    };
+
+    const transcribedVideo = mapReferenceRow(
+      { ...baseRow, id: videoId, source_type: "video" },
+      {
+        unsortedCollectionId: unsortedId,
+        assets: [
+          {
+            id: videoAssetId,
+            reference_id: videoId,
+            kind: "original",
+            bucket: "steal-assets",
+            storage_path: `u/${videoId}/clip.mp4`,
+            mime_type: "video/mp4",
+            size_bytes: 2048,
+            display_name: "clip.mp4",
+          },
+        ],
+        transcript: {
+          reference_id: videoId,
+          text: "Spoken words from the video clip.",
+          provider: "whisper",
+          model: "large-v3",
+        },
+      },
+    );
+    assert.equal(transcribedVideo.voiceMemo, undefined);
+    assert.deepEqual(transcribedVideo.transcript, {
+      text: "Spoken words from the video clip.",
+      provider: "whisper",
+      model: "large-v3",
+    });
+    assert.equal(transcribedVideo.attachments?.length, 1);
+    assert.match(
+      buildAgentCopy(transcribedVideo, "Unsorted"),
+      /^transcript: Spoken words from the video clip\.$/m,
+    );
+
+    const transcribedAudio = mapReferenceRow(
+      { ...baseRow, id: audioId, source_type: "audio" },
+      {
+        unsortedCollectionId: unsortedId,
+        assets: [
+          {
+            id: audioAssetId,
+            reference_id: audioId,
+            kind: "original",
+            bucket: "steal-assets",
+            storage_path: `u/${audioId}/memo.m4a`,
+            mime_type: "audio/mp4",
+            size_bytes: 1024,
+            duration_sec: 14,
+          },
+        ],
+        signedUrls: { [audioAssetId]: "https://signed.example/memo.m4a" },
+        transcript: {
+          reference_id: audioId,
+          text: "Spoken audio memo.",
+          provider: "transcribe-cpp",
+          model: "small",
+        },
+      },
+    );
+    assert.deepEqual(transcribedAudio.voiceMemo, {
+      durationSec: 14,
+      audioUrl: "https://signed.example/memo.m4a",
+      transcriptStatus: "ready",
+      note: "Spoken audio memo.",
+      assetId: audioAssetId,
+    });
+    assert.deepEqual(transcribedAudio.transcript, {
+      text: "Spoken audio memo.",
+      provider: "transcribe-cpp",
+      model: "small",
+    });
+
+    const untranscribedVideo = mapReferenceRow(
+      { ...baseRow, id: videoId, source_type: "video" },
+      {
+        unsortedCollectionId: unsortedId,
+        assets: [
+          {
+            id: videoAssetId,
+            reference_id: videoId,
+            kind: "original",
+            bucket: "steal-assets",
+            storage_path: `u/${videoId}/clip.mp4`,
+            mime_type: "video/mp4",
+            size_bytes: 2048,
+          },
+        ],
+        transcript: { reference_id: videoId, text: "   " },
+      },
+    );
+    assert.equal(untranscribedVideo.voiceMemo, undefined);
+    assert.equal(untranscribedVideo.transcript, undefined);
+    assert.doesNotMatch(
+      buildAgentCopy(untranscribedVideo, "Unsorted"),
+      /^transcript:/m,
+    );
+
+    const legacyAudioCopy = buildAgentCopy(
+      {
+        ...transcribedVideo,
+        transcript: { text: "   " },
+        voiceMemo: {
+          durationSec: 5,
+          transcriptStatus: "ready",
+          note: "Fallback memo transcript.",
+        },
+      },
+      "Unsorted",
+    );
+    assert.match(legacyAudioCopy, /^transcript: Fallback memo transcript\.$/m);
+  });
 });
