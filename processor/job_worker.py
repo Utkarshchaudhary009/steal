@@ -1061,7 +1061,14 @@ class TranscriptionJobWorker:
             body.update(extra_fields)
         q = f"/rest/v1/references?id=eq.{_q(reference_id)}&user_id=eq.{_q(user_id)}"
         if only_if_status:
-            q += f"&status=eq.{_q(only_if_status)}"
+            q += f"&status=eq.{_q(only_if_status)}&select=id"
+            code, rows = self.db.request_json(
+                "PATCH",
+                q,
+                body=body,
+                extra_headers={"Prefer": "return=representation"},
+            )
+            return code == 200 and isinstance(rows, list) and len(rows) == 1
         code, _ = self.db.request_json(
             "PATCH",
             q,

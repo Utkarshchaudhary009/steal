@@ -1104,6 +1104,42 @@ class LinkImageJobWorkerTests(unittest.TestCase):
         self.assertEqual(self.state.references["r-cond"]["description"], "Safe fill")
         self.assertEqual(self.state.references["r-cond"]["status"], "partial")
 
+    def test_update_reference_guarded_requires_single_returned_row(self) -> None:
+        calls: list[tuple[str, str, dict | None, dict[str, str] | None]] = []
+        responses = iter([
+            (204, None),
+            (200, []),
+            (200, [{"id": "r1"}, {"id": "r2"}]),
+            (200, [{"id": "r1"}]),
+            (204, None),
+            (200, None),
+            (500, None),
+        ])
+
+        def fake_request(method, path_and_query, body=None, extra_headers=None, timeout=30.0):
+            calls.append((method, path_and_query, body, extra_headers))
+            return next(responses)
+
+        with mock.patch.object(self.worker.db, "request_json", side_effect=fake_request):
+            self.assertFalse(self.worker._update_reference("r1", "u1", "completed", None, only_if_status="processing"))
+            self.assertFalse(self.worker._update_reference("r1", "u1", "completed", None, only_if_status="processing"))
+            self.assertFalse(self.worker._update_reference("r1", "u1", "completed", None, only_if_status="processing"))
+            self.assertTrue(self.worker._update_reference("r1", "u1", "completed", None, only_if_status="processing"))
+            self.assertTrue(self.worker._update_reference("r1", "u1", "completed", None))
+            self.assertTrue(self.worker._update_reference("r1", "u1", "completed", None))
+            self.assertFalse(self.worker._update_reference("r1", "u1", "completed", None))
+
+        for method, path, _body, headers in calls[:4]:
+            self.assertEqual(method, "PATCH")
+            self.assertIn("status=eq.processing", path)
+            self.assertIn("select=id", path)
+            self.assertEqual(headers, {"Prefer": "return=representation"})
+        for method, path, _body, headers in calls[4:]:
+            self.assertEqual(method, "PATCH")
+            self.assertNotIn("status=eq.", path)
+            self.assertNotIn("select=id", path)
+            self.assertEqual(headers, {"Prefer": "return=minimal"})
+
     def test_reconcile_stranded_references_guards_status_and_upgrades_lenses(self) -> None:
         self.state.references["r-done"] = {"id": "r-done", "user_id": "u1", "status": "completed", "last_error": None}
         self.state.extracted_content["r-done"] = {"reference_id": "r-done", "user_id": "u1", "extractor": "blood-browser", "markdown": "ok"}
@@ -1136,12 +1172,17 @@ class LinkImageJobWorkerTests(unittest.TestCase):
             "status": "failed",
             "last_error": "reference_update_failed",
         })
-        self.assertEqual(self.worker.reconcile_stranded_references(), 3)
+        self.assertEqual(self.worker.reconcile_stranded_references(), 2)
         self.assertEqual(self.state.references["r-done"]["status"], "completed")
         self.assertIsNone(self.state.references["r-done"]["last_error"])
+        self.assertEqual(self.state.jobs[0]["status"], "failed")
+        self.assertEqual(self.state.jobs[0]["last_error"], "lenses_upsert_failed")
+        self.assertIsNone(self.state.jobs[0]["locked_by"])
+        self.assertIsNone(self.state.jobs[0]["locked_at"])
         self.assertEqual(self.state.references["r-upg"]["status"], "completed")
         self.assertEqual(self.state.jobs[1]["status"], "completed")
         self.assertEqual(self.state.references["r-tr"]["status"], "completed")
+        self.assertEqual(self.state.jobs[2]["status"], "completed")
 
         old_ts = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=30)).isoformat()
         self.state.references["r-stale-rec"] = {"id": "r-stale-rec", "user_id": "u1", "status": "processing", "last_error": None}
