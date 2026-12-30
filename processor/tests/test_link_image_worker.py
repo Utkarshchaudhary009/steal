@@ -5,10 +5,13 @@ import datetime as dt
 import http.server
 import json
 import os
+import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.parse
 from pathlib import Path
@@ -414,7 +417,7 @@ class LinkImageJobWorkerTests(unittest.TestCase):
         self._hop_patcher = mock.patch.object(
             job_worker,
             "_single_hop_request",
-            return_value=(200, [], ""),
+            return_value=(200, [], None, ""),
         )
         self._hop_patcher.start()
 
@@ -1516,6 +1519,49 @@ class RedirectGuardTests(unittest.TestCase):
                 if self.path == "/to-dns-fail":
                     self._send(302, [("Location", "http://missing-dns.example.com/x")])
                     return
+                if self.path == "/to-raw-utf8":
+                    self.wfile.write(
+                        b"HTTP/1.1 302 Found\r\nLocation: /caf\xc3\xa9\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    self.wfile.flush()
+                    return
+                if self.path == "/caf%C3%A9":
+                    self._send(200, body=b"cafe")
+                    return
+                if self.path == "/cookie-gate":
+                    cookie_hdr = self.headers.get("Cookie") or ""
+                    if "gate=ok" in cookie_hdr:
+                        self._send(200, body=b"welcome")
+                    else:
+                        self._send(
+                            302,
+                            [("Location", "/cookie-gate"), ("Set-Cookie", "gate=ok; Path=/")],
+                        )
+                    return
+                if self.path == "/cookie-ignore-loop":
+                    self._send(
+                        302,
+                        [("Location", "/cookie-ignore-loop"), ("Set-Cookie", "gate=ok; Path=/")],
+                    )
+                    return
+                if self.path == "/cookie-nonce-loop":
+                    nonce = len(outer.hits)
+                    self._send(
+                        302,
+                        [("Location", "/cookie-nonce-loop"), ("Set-Cookie", f"nonce={nonce}; Path=/")],
+                    )
+                    return
+                if self.path == "/slow-drip":
+                    self.wfile.write(b"HTTP/1.1 200 OK\r\n")
+                    self.wfile.flush()
+                    for i in range(40):
+                        time.sleep(0.04)
+                        try:
+                            self.wfile.write(f"X-Drip-{i}: v\r\n".encode("ascii"))
+                            self.wfile.flush()
+                        except OSError:
+                            break
+                    return
                 if self.path == "/slow-404":
                     self._send(404, body=b"not found")
                     return
@@ -1852,6 +1898,178 @@ class RedirectGuardTests(unittest.TestCase):
                 sb.shutdown()
                 sb.server_close()
                 sb_thread.join(timeout=2)
+
+    def test_raw_non_ascii_location_bytes_preserved_as_percent_encoded_utf8(self) -> None:
+        ok, final_url, err = job_worker.resolve_and_validate_redirect_chain(
+            f"http://short.example.com:{self.port}/to-raw-utf8"
+        )
+        self.assertTrue(ok)
+        self.assertEqual(final_url, f"http://short.example.com:{self.port}/caf%C3%A9")
+        self.assertEqual(err, "")
+        hit_paths = [path for _method, _host, path in self.hits]
+        self.assertIn("/caf%C3%A9", hit_paths)
+
+    def test_cookie_gated_self_redirect_succeeds_and_loops_still_bounded(self) -> None:
+        ok, final_url, err = job_worker.resolve_and_validate_redirect_chain(
+            f"http://short.example.com:{self.port}/cookie-gate"
+        )
+        self.assertTrue(ok)
+        self.assertEqual(final_url, f"http://short.example.com:{self.port}/cookie-gate")
+        self.assertEqual(err, "")
+        self.assertEqual(len([p for _m, _h, p in self.hits if p == "/cookie-gate"]), 2)
+
+        ok_loop, _, err_loop = job_worker.resolve_and_validate_redirect_chain(
+            f"http://short.example.com:{self.port}/cookie-ignore-loop"
+        )
+        self.assertFalse(ok_loop)
+        self.assertEqual(err_loop, "url_redirect_loop")
+
+        ok_nonce, _, err_nonce = job_worker.resolve_and_validate_redirect_chain(
+            f"http://short.example.com:{self.port}/cookie-nonce-loop",
+            max_hops=4,
+        )
+        self.assertFalse(ok_nonce)
+        self.assertEqual(err_nonce, "url_too_many_redirects")
+
+    def test_absolute_deadline_interrupts_slow_drip_headers_and_caps_multi_ip_connects(self) -> None:
+        start = time.monotonic()
+        ok, final_url, err = job_worker.resolve_and_validate_redirect_chain(
+            f"http://short.example.com:{self.port}/slow-drip",
+            timeout=0.08,
+            deadline_seconds=0.18,
+        )
+        elapsed = time.monotonic() - start
+        self.assertFalse(ok)
+        self.assertEqual(final_url, "")
+        self.assertEqual(err, "redirect_check_failed")
+        self.assertNotIn(err, job_worker.TERMINAL_URL_ERRORS)
+        self.assertLess(elapsed, 0.5)
+
+        seen_timeouts: list[float] = []
+
+        def slow_connect(address, timeout=None, *args, **kwargs):
+            seen_timeouts.append(float(timeout))
+            time.sleep(0.06)
+            raise OSError("connect refused")
+
+        guard = job_worker._PreflightDeadlineGuard(time.monotonic() + 0.1)
+        self.assertTrue(guard.start())
+        try:
+            with mock.patch.object(socket, "create_connection", side_effect=slow_connect):
+                with self.assertRaises(TimeoutError):
+                    job_worker._connect_pinned_ips(
+                        ["93.184.216.34", "93.184.216.35", "93.184.216.36"],
+                        443,
+                        timeout=0.5,
+                        guard=guard,
+                    )
+        finally:
+            guard.cancel()
+        self.assertLessEqual(len(seen_timeouts), 2)
+        self.assertLessEqual(seen_timeouts[0], 0.11)
+        if len(seen_timeouts) > 1:
+            self.assertLess(seen_timeouts[1], seen_timeouts[0])
+
+
+@unittest.skipUnless(shutil.which("blood"), "blood compiler not installed")
+class BrowserGuardTests(unittest.TestCase):
+    _tmpdir: tempfile.TemporaryDirectory[str]
+    _bin_path: str
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmpdir = tempfile.TemporaryDirectory(prefix="steal-browser-guard-")
+        cls._bin_path = os.path.join(cls._tmpdir.name, "steal-processor")
+        res = subprocess.run(
+            ["blood", "build", "-o", cls._bin_path],
+            cwd=str(PROCESSOR_DIR),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"blood build failed: {res.stderr or res.stdout}")
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._tmpdir.cleanup()
+
+    def _run_with_fake_browsers(self, final_url_output: str) -> tuple[int, dict, list[list[str]]]:
+        with tempfile.TemporaryDirectory(prefix="steal-fake-browser-") as td:
+            log_path = os.path.join(td, "ab.log")
+            blood_browser = os.path.join(td, "blood-browser")
+            with open(blood_browser, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\nexit 1\n")
+            os.chmod(blood_browser, 0o755)
+
+            agent_browser = os.path.join(td, "agent-browser")
+            with open(agent_browser, "w", encoding="utf-8") as f:
+                f.write(
+                    "#!/usr/bin/env python3\n"
+                    "import json, sys\n"
+                    f"with open({log_path!r}, 'a', encoding='utf-8') as lf:\n"
+                    "    lf.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                    "args = sys.argv[1:]\n"
+                    "if 'open' in args:\n"
+                    "    sys.exit(0)\n"
+                    "if 'get' in args and 'url' in args:\n"
+                    f"    print({final_url_output!r})\n"
+                    "    sys.exit(0)\n"
+                    "if 'get' in args and 'title' in args:\n"
+                    "    print('Example Title')\n"
+                    "    sys.exit(0)\n"
+                    "if 'get' in args and 'text' in args:\n"
+                    "    print('Example Body')\n"
+                    "    sys.exit(0)\n"
+                    "if 'close' in args:\n"
+                    "    sys.exit(0)\n"
+                    "sys.exit(1)\n"
+                )
+            os.chmod(agent_browser, 0o755)
+
+            env = os.environ.copy()
+            env["PATH"] = f"{td}:{env.get('PATH', '')}"
+            env["OPENCODE_URL"] = "http://127.0.0.1:1"
+            proc = subprocess.run(
+                [self._bin_path, "process-url", "https://example.com/start"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            payload = json.loads(proc.stdout.strip().splitlines()[-1])
+            with open(log_path, "r", encoding="utf-8") as lf:
+                calls = [json.loads(line) for line in lf if line.strip()]
+            return proc.returncode, payload, calls
+
+    def test_empty_final_url_fails_retryably_and_closes_session(self) -> None:
+        rc, payload, calls = self._run_with_fake_browsers("")
+        self.assertEqual(rc, 1)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["status"], "failed")
+        self.assertEqual(payload["error"], "redirect_check_failed")
+        self.assertNotIn(payload["error"], job_worker.TERMINAL_URL_ERRORS)
+        self.assertTrue(any("close" in c for c in calls))
+        self.assertFalse(any("title" in c or "text" in c for c in calls))
+
+    def test_blocked_final_url_fails_terminally_and_closes_session(self) -> None:
+        rc, payload, calls = self._run_with_fake_browsers("http://127.0.0.1:8080/internal")
+        self.assertEqual(rc, 1)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["status"], "failed")
+        self.assertEqual(payload["error"], "url_blocked_ip")
+        self.assertIn(payload["error"], job_worker.TERMINAL_URL_ERRORS)
+        self.assertTrue(any("close" in c for c in calls))
+        self.assertFalse(any("title" in c or "text" in c for c in calls))
+
+    def test_valid_final_url_succeeds_and_closes_session(self) -> None:
+        rc, payload, calls = self._run_with_fake_browsers("https://example.com/final")
+        self.assertEqual(rc, 0)
+        self.assertTrue(payload["ok"])
+        self.assertIn(payload["status"], ("completed", "partial"))
+        self.assertEqual(payload["extracted"]["extractor"], "agent-browser")
+        self.assertEqual(payload["extracted"]["url"], "https://example.com/final")
+        self.assertTrue(any("close" in c for c in calls))
 
 
 if __name__ == "__main__":

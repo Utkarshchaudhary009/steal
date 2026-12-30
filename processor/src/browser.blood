@@ -152,24 +152,15 @@ priv fn run_agent_browser(valid_url: str) -> BrowserOutcome needs { std.sys.Proc
         }
     }
     let raw_final_url: str = run_ab_get(session, "get", "url", "")
-    if raw_final_url.len() == 0u64 {
-        let _closed: bool = close_agent_browser(session)
-        return BrowserOutcome {
-            ok: false,
-            result: empty_extract(valid_url),
-            warnings: Vec.new(),
-            error: "redirect_check_failed",
-        }
-    }
-    let final_url: str = match steal_processor.url_guard.validate(raw_final_url) {
+    let final_url: str = match validate_agent_final_url(raw_final_url) {
         .Ok(u) => u,
-        .Err(err) => {
+        .Err(err_code) => {
             let _closed: bool = close_agent_browser(session)
             return BrowserOutcome {
                 ok: false,
                 result: empty_extract(valid_url),
                 warnings: Vec.new(),
-                error: steal_processor.url_guard.error_code(err),
+                error: err_code,
             }
         },
     }
@@ -216,6 +207,16 @@ priv fn run_ab_get(session: str, a: str, b: str, c: str) -> str needs { std.sys.
     out.stdout.trim().clone()
 }
 
+priv fn validate_agent_final_url(raw_final_url: str) -> Result<str, str> {
+    if raw_final_url.len() == 0u64 {
+        return .Err("redirect_check_failed")
+    }
+    match steal_processor.url_guard.validate(raw_final_url) {
+        .Ok(u) => .Ok(u),
+        .Err(err) => .Err(steal_processor.url_guard.error_code(err)),
+    }
+}
+
 priv fn close_agent_browser(session: str) -> bool needs { std.sys.Process } {
     let cmd: std.sys.Command = std.sys.command("agent-browser")
     std.sys.arg(mut cmd, "--session")
@@ -227,4 +228,12 @@ priv fn close_agent_browser(session: str) -> bool needs { std.sys.Process } {
     } catch {
         std.sys.IoError { .. } => false,
     }
+}
+
+test "validate_agent_final_url distinguishes empty retryable from terminal blocked urls" {
+    assert validate_agent_final_url("") == .Err("redirect_check_failed")
+    assert validate_agent_final_url("http://127.0.0.1:8080/internal") == .Err("url_blocked_ip")
+    assert validate_agent_final_url("http://localhost/admin") == .Err("url_blocked_host")
+    assert validate_agent_final_url("file:///etc/passwd") == .Err("url_invalid_scheme")
+    assert validate_agent_final_url("https://example.com/final") == .Ok("https://example.com/final")
 }

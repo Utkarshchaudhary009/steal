@@ -19,6 +19,7 @@ import argparse
 import base64
 import datetime as dt
 import http.client
+import http.cookiejar
 import ipaddress
 import json
 import os
@@ -49,6 +50,8 @@ MAX_REDIRECT_HOPS = 8
 REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
 REDIRECT_PREFLIGHT_TIMEOUT_SECONDS = 8.0
 REDIRECT_PREFLIGHT_DEADLINE_SECONDS = 12.0
+MAX_PREFLIGHT_COOKIES = 64
+MAX_PREFLIGHT_COOKIE_HEADER_BYTES = 4096
 PREFLIGHT_USER_AGENT = "StealBot/1.0 (+url-check)"
 STORAGE_BUCKET = "steal-assets"
 SUPPORTED_JOB_TYPES = ("process_link", "read_image", "transcribe_media")
@@ -263,37 +266,145 @@ def _extract_pinned_ips(addrinfos: list[tuple]) -> list[str]:
     return ips
 
 
-def _connect_pinned_ips(pinned_ips: list[str], port: int, timeout: float) -> socket.socket:
+def _force_close_socket(sock: socket.socket) -> None:
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
+class _PreflightDeadlineGuard:
+    """Tracks one absolute monotonic deadline and shuts down the active socket on expiry."""
+
+    def __init__(self, deadline: float):
+        self.deadline = deadline
+        self.expired = threading.Event()
+        self._lock = threading.Lock()
+        self._sock: socket.socket | None = None
+        self._timer: threading.Timer | None = None
+
+    def remaining(self) -> float:
+        return self.deadline - time.monotonic()
+
+    def start(self) -> bool:
+        rem = self.remaining()
+        if rem <= 0:
+            self.expired.set()
+            return False
+        timer = threading.Timer(rem, self.abort)
+        timer.daemon = True
+        self._timer = timer
+        timer.start()
+        return True
+
+    def set_socket(self, sock: socket.socket | None) -> None:
+        to_close: socket.socket | None = None
+        with self._lock:
+            if self.expired.is_set() and sock is not None:
+                to_close = sock
+                self._sock = None
+            else:
+                self._sock = sock
+        if to_close is not None:
+            _force_close_socket(to_close)
+
+    def abort(self) -> None:
+        self.expired.set()
+        with self._lock:
+            sock = self._sock
+            self._sock = None
+        if sock is not None:
+            _force_close_socket(sock)
+
+    def cancel(self) -> None:
+        timer = self._timer
+        self._timer = None
+        if timer is not None:
+            timer.cancel()
+        self.set_socket(None)
+
+
+def _connect_pinned_ips(
+    pinned_ips: list[str],
+    port: int,
+    timeout: float,
+    guard: _PreflightDeadlineGuard | None = None,
+) -> socket.socket:
     last_err: OSError | None = None
     for ip in pinned_ips:
+        attempt_timeout = timeout
+        if guard is not None:
+            if guard.expired.is_set():
+                raise TimeoutError("preflight deadline exceeded")
+            remaining = guard.remaining()
+            if remaining <= 0:
+                guard.abort()
+                raise TimeoutError("preflight deadline exceeded")
+            attempt_timeout = min(timeout, remaining)
         try:
-            return socket.create_connection((ip, port), timeout=timeout)
+            sock = socket.create_connection((ip, port), timeout=attempt_timeout)
         except OSError as exc:
             last_err = exc
+            if guard is not None and guard.expired.is_set():
+                raise TimeoutError("preflight deadline exceeded") from exc
+            continue
+        if guard is not None:
+            guard.set_socket(sock)
+            if guard.expired.is_set():
+                raise TimeoutError("preflight deadline exceeded")
+        return sock
     raise last_err if last_err is not None else OSError("no validated addresses")
 
 
 class _PinnedHTTPConnection(http.client.HTTPConnection):
-    def __init__(self, host: str, port: int, pinned_ips: list[str], timeout: float):
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        pinned_ips: list[str],
+        timeout: float,
+        guard: _PreflightDeadlineGuard | None = None,
+    ):
         super().__init__(host=host, port=port, timeout=timeout)
         self._pinned_ips = pinned_ips
+        self._guard = guard
 
     def connect(self) -> None:
-        self.sock = _connect_pinned_ips(self._pinned_ips, self.port, self.timeout)
+        self.sock = _connect_pinned_ips(self._pinned_ips, self.port, self.timeout, guard=self._guard)
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
-    def __init__(self, host: str, port: int, pinned_ips: list[str], timeout: float, context: ssl.SSLContext | None = None):
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        pinned_ips: list[str],
+        timeout: float,
+        context: ssl.SSLContext | None = None,
+        guard: _PreflightDeadlineGuard | None = None,
+    ):
         super().__init__(host=host, port=port, timeout=timeout, context=context)
         self._pinned_ips = pinned_ips
+        self._guard = guard
 
     def connect(self) -> None:
-        raw_sock = _connect_pinned_ips(self._pinned_ips, self.port, self.timeout)
+        raw_sock = _connect_pinned_ips(self._pinned_ips, self.port, self.timeout, guard=self._guard)
         try:
-            self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+            tls_sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
         except Exception:
+            if self._guard is not None:
+                self._guard.set_socket(None)
             raw_sock.close()
             raise
+        if self._guard is not None:
+            self._guard.set_socket(tls_sock)
+            if self._guard.expired.is_set():
+                raise TimeoutError("preflight deadline exceeded")
+        self.sock = tls_sock
 
 
 def _request_target(parsed: urllib.parse.ParseResult) -> str:
@@ -319,45 +430,118 @@ def _canonical_redirect_key(parsed: urllib.parse.ParseResult) -> tuple[str, str,
     return (scheme, host, port, path, parsed.params, parsed.query)
 
 
+class _CookieResponseAdapter:
+    def __init__(self, headers: http.client.HTTPMessage):
+        self._headers = headers
+
+    def info(self) -> http.client.HTTPMessage:
+        return self._headers
+
+
+def _build_cookie_request(parsed: urllib.parse.ParseResult) -> urllib.request.Request | None:
+    scheme = parsed.scheme.lower()
+    raw_host = (parsed.hostname or "").strip().rstrip(".").lower()
+    if not raw_host:
+        return None
+    try:
+        host = raw_host if _is_ip_literal(raw_host) else raw_host.encode("idna").decode("ascii")
+    except UnicodeError:
+        return None
+    if ":" in host:
+        host_fmt = f"[{host}]"
+    else:
+        host_fmt = host
+    netloc = f"{host_fmt}:{parsed.port}" if parsed.port else host_fmt
+    target = _request_target(parsed)
+    return urllib.request.Request(f"{scheme}://{netloc}{target}")
+
+
+def _cookie_header_for_url(cookie_jar: http.cookiejar.CookieJar, parsed: urllib.parse.ParseResult) -> str:
+    req = _build_cookie_request(parsed)
+    if req is None:
+        return ""
+    try:
+        cookie_jar.add_cookie_header(req)
+    except Exception:
+        return ""
+    header = req.get_header("Cookie") or ""
+    if len(header) > MAX_PREFLIGHT_COOKIE_HEADER_BYTES:
+        return ""
+    return header
+
+
+def _cookie_loop_key(cookie_header: str) -> tuple[str, ...]:
+    if not cookie_header:
+        return ()
+    return tuple(sorted(part.strip() for part in cookie_header.split(";") if part.strip()))
+
+
+def _store_response_cookies(
+    cookie_jar: http.cookiejar.CookieJar,
+    parsed: urllib.parse.ParseResult,
+    headers: http.client.HTTPMessage | None,
+) -> None:
+    if headers is None or len(cookie_jar) >= MAX_PREFLIGHT_COOKIES:
+        return
+    req = _build_cookie_request(parsed)
+    if req is None:
+        return
+    try:
+        cookie_jar.extract_cookies(_CookieResponseAdapter(headers), req)
+    except Exception:
+        return
+
+
 def _single_hop_request(
     parsed: urllib.parse.ParseResult,
     pinned_ips: list[str],
     method: str,
     target: str,
     timeout: float,
+    deadline: float,
     ssl_context: ssl.SSLContext | None,
-) -> tuple[int, list[str], str]:
-    """Perform one pinned HTTP/HTTPS request and return (status, locations, error_code)."""
+    cookie_header: str = "",
+) -> tuple[int, list[str], http.client.HTTPMessage | None, str]:
+    """Perform one pinned HTTP/HTTPS request under an absolute deadline."""
     scheme = parsed.scheme.lower()
     raw_host = (parsed.hostname or "").strip().rstrip(".").lower()
     try:
         host = raw_host if _is_ip_literal(raw_host) else raw_host.encode("idna").decode("ascii")
     except UnicodeError:
-        return 0, [], "invalid_url"
+        return 0, [], None, "invalid_url"
     port = parsed.port or (443 if scheme == "https" else 80)
+    guard = _PreflightDeadlineGuard(deadline)
+    if not guard.start():
+        return 0, [], None, "redirect_check_failed"
+    headers = {
+        "User-Agent": PREFLIGHT_USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+        "Accept-Encoding": "identity",
+        "Connection": "close",
+    }
+    if cookie_header:
+        headers["Cookie"] = cookie_header
     conn: http.client.HTTPConnection | None = None
     resp: http.client.HTTPResponse | None = None
     try:
+        per_op_timeout = min(timeout, max(0.001, guard.remaining()))
         if scheme == "https":
-            conn = _PinnedHTTPSConnection(host, port, pinned_ips, timeout=timeout, context=ssl_context)
+            conn = _PinnedHTTPSConnection(
+                host, port, pinned_ips, timeout=per_op_timeout, context=ssl_context, guard=guard
+            )
         else:
-            conn = _PinnedHTTPConnection(host, port, pinned_ips, timeout=timeout)
-        conn.request(
-            method,
-            target,
-            headers={
-                "User-Agent": PREFLIGHT_USER_AGENT,
-                "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
-                "Accept-Encoding": "identity",
-                "Connection": "close",
-            },
-        )
+            conn = _PinnedHTTPConnection(host, port, pinned_ips, timeout=per_op_timeout, guard=guard)
+        conn.request(method, target, headers=headers)
         resp = conn.getresponse()
-        locations = resp.headers.get_all("Location") or []
-        return int(resp.status), list(locations), ""
+        if guard.expired.is_set() or time.monotonic() >= deadline:
+            return 0, [], None, "redirect_check_failed"
+        resp_headers = resp.headers
+        locations = resp_headers.get_all("Location") or []
+        return int(resp.status), list(locations), resp_headers, ""
     except (http.client.HTTPException, OSError, ssl.SSLError, TimeoutError, ValueError):
-        return 0, [], "redirect_check_failed"
+        return 0, [], None, "redirect_check_failed"
     finally:
+        guard.cancel()
         if resp is not None:
             try:
                 resp.close()
@@ -384,22 +568,30 @@ def _probe_redirect_location(
     deadline: float,
     per_hop_timeout: float,
     ssl_context: ssl.SSLContext | None,
-) -> tuple[bool, str | None, str]:
-    """Return (ok, location_or_none, error_code) via streaming GET without reading response bodies."""
+    cookie_header: str = "",
+) -> tuple[bool, str | None, http.client.HTTPMessage | None, str]:
+    """Return (ok, location_or_none, headers_or_none, error_code) via streaming GET."""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        return False, None, "redirect_check_failed"
+        return False, None, None, "redirect_check_failed"
     target = _request_target(parsed)
-    status, locations, err = _single_hop_request(
-        parsed, pinned_ips, "GET", target, min(per_hop_timeout, remaining), ssl_context
+    status, locations, resp_headers, err = _single_hop_request(
+        parsed,
+        pinned_ips,
+        "GET",
+        target,
+        min(per_hop_timeout, remaining),
+        deadline,
+        ssl_context,
+        cookie_header=cookie_header,
     )
     if err:
-        return False, None, err
+        return False, None, None, err
     if status in REDIRECT_STATUS_CODES:
         if len(locations) != 1:
-            return False, None, "url_invalid_redirect"
-        return True, locations[0], ""
-    return True, None, ""
+            return False, None, resp_headers, "url_invalid_redirect"
+        return True, locations[0], resp_headers, ""
+    return True, None, resp_headers, ""
 
 
 def resolve_and_validate_redirect_chain(
@@ -411,8 +603,9 @@ def resolve_and_validate_redirect_chain(
 ) -> tuple[bool, str, str]:
     """Validate an initial URL and every HTTP redirect hop before returning (ok, final_url, error_code).
 
-    Reuses _resolve_public_addrinfos for every hop and pins preflight TCP connections to the
-    validated global IPs to prevent DNS rebinding during redirect resolution.
+    Reuses _resolve_public_addrinfos for every hop, pins preflight TCP connections to the
+    validated global IPs, enforces a cancellable absolute deadline across blocking socket I/O,
+    and carries hop-local cookies so cookie-gated self-redirects succeed.
     """
     current_url = (raw_url or "").strip()
     if not current_url:
@@ -420,17 +613,21 @@ def resolve_and_validate_redirect_chain(
     if max_hops < 0:
         max_hops = 0
 
-    deadline = time.monotonic() + max(deadline_seconds, timeout, 0.1)
-    visited: set[tuple[str, str, int, str, str, str]] = set()
+    deadline = time.monotonic() + max(deadline_seconds, 0.1)
+    visited: set[tuple[tuple[str, str, int, str, str, str], tuple[str, ...]]] = set()
+    cookie_jar = http.cookiejar.CookieJar()
     ssl_context: ssl.SSLContext | None = None
     hops = 0
 
     while True:
+        if time.monotonic() >= deadline:
+            return False, "", "redirect_check_failed"
         ok, addrinfos, err = _resolve_public_addrinfos(current_url)
         if not ok:
             return False, "", err
         parsed = urllib.parse.urlparse(current_url)
-        key = _canonical_redirect_key(parsed)
+        cookie_header = _cookie_header_for_url(cookie_jar, parsed)
+        key = (_canonical_redirect_key(parsed), _cookie_loop_key(cookie_header))
         if key in visited:
             return False, "", "url_redirect_loop"
         visited.add(key)
@@ -442,17 +639,20 @@ def resolve_and_validate_redirect_chain(
         if parsed.scheme.lower() == "https" and ssl_context is None:
             ssl_context = ssl.create_default_context()
 
-        probe_ok, raw_location, probe_err = _probe_redirect_location(
-            parsed, pinned_ips, deadline, timeout, ssl_context
+        probe_ok, raw_location, resp_headers, probe_err = _probe_redirect_location(
+            parsed, pinned_ips, deadline, timeout, ssl_context, cookie_header=cookie_header
         )
         if not probe_ok:
             return False, "", probe_err
         if raw_location is None:
             return True, current_url, ""
 
+        _store_response_cookies(cookie_jar, parsed, resp_headers)
+
         if any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw_location):
             return False, "", "url_control_chars"
         location = raw_location.strip(" \t")
+        location = "".join(c if ord(c) < 0x80 else f"%{ord(c):02X}" for c in location)
         if not location:
             return False, "", "url_invalid_redirect"
         if hops >= max_hops:
