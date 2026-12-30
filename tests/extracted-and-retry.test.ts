@@ -8,6 +8,7 @@ import {
   type ReferenceRow,
 } from "../src/lib/db/mappers.ts";
 import {
+  createReference,
   getReferenceById,
   jobTypeForSourceType,
   listReferences,
@@ -17,6 +18,7 @@ import {
   hasVisibleExtractedContent,
   isRetryableItemKind,
 } from "../src/lib/items.ts";
+import { VALID_ITEM_KINDS } from "../src/lib/validation.ts";
 
 type FakeCall = {
   table: string;
@@ -303,7 +305,7 @@ describe("jobTypeForSourceType & retryReference", () => {
     assert.equal(jobTypeForSourceType("image"), "read_image");
     assert.equal(jobTypeForSourceType("audio"), "transcribe_media");
     assert.equal(jobTypeForSourceType("video"), "transcribe_media");
-    assert.equal(jobTypeForSourceType("file"), "generate_lenses");
+    assert.equal(jobTypeForSourceType("file"), null);
     assert.equal(jobTypeForSourceType("note"), null);
 
     assert.equal(isRetryableItemKind("link"), true);
@@ -312,6 +314,90 @@ describe("jobTypeForSourceType & retryReference", () => {
     assert.equal(isRetryableItemKind("video"), true);
     assert.equal(isRetryableItemKind("file"), false);
     assert.equal(isRetryableItemKind("note"), false);
+
+    for (const kind of VALID_ITEM_KINDS) {
+      assert.equal(
+        jobTypeForSourceType(kind) !== null,
+        isRetryableItemKind(kind),
+        `jobTypeForSourceType and isRetryableItemKind drifted for ${kind}`,
+      );
+    }
+  });
+
+  it("createReference marks file and note completed without enqueueing jobs, and queues supported types", async () => {
+    const cases = [
+      { sourceType: "file", expectedJob: null },
+      { sourceType: "note", expectedJob: null },
+      { sourceType: "link", expectedJob: "process_link" },
+      { sourceType: "image", expectedJob: "read_image" },
+      { sourceType: "audio", expectedJob: "transcribe_media" },
+      { sourceType: "video", expectedJob: "transcribe_media" },
+    ] as const;
+
+    for (const { sourceType, expectedJob } of cases) {
+      const fake = makeFakeSupabase({
+        resolve: (call) => {
+          if (call.table === "collections") {
+            return { data: { id: UNSORTED_ID }, error: null };
+          }
+          if (call.table === "references" && call.op === "insert") {
+            const payload = call.payload as Record<string, unknown>;
+            return {
+              data: makeRefRow({
+                source_type: sourceType,
+                status: payload.status as ReferenceRow["status"],
+                last_error: null,
+              }),
+              error: null,
+            };
+          }
+          if (call.table === "processing_jobs" && call.op === "insert") {
+            return { data: { id: "job-1" }, error: null };
+          }
+          return { data: [], error: null };
+        },
+      });
+
+      const item = await createReference(
+        fake.supabase,
+        USER_ID,
+        {
+          collectionId: UNSORTED_ID,
+          sourceType,
+          sourceUrl: sourceType === "link" ? "https://example.com/post" : null,
+          siteName: sourceType === "link" ? "example.com" : null,
+          title: `Test ${sourceType}`,
+          userNote: sourceType === "note" ? "Hello" : "",
+          why: "",
+        },
+        UNSORTED_ID,
+      );
+
+      const refInsert = fake.calls.find(
+        (c) => c.table === "references" && c.op === "insert",
+      );
+      assert.ok(refInsert, `expected references insert for ${sourceType}`);
+      const refPayload = refInsert.payload as Record<string, unknown>;
+      const jobInserts = fake.calls.filter(
+        (c) => c.table === "processing_jobs" && c.op === "insert",
+      );
+
+      if (expectedJob === null) {
+        assert.equal(refPayload.status, "completed");
+        assert.equal(item.rawStatus, "completed");
+        assert.equal(item.status, "ready");
+        assert.equal(jobInserts.length, 0);
+      } else {
+        assert.equal(refPayload.status, "pending");
+        assert.equal(item.rawStatus, "pending");
+        assert.equal(item.status, "queued");
+        assert.equal(jobInserts.length, 1);
+        assert.equal(
+          (jobInserts[0].payload as Record<string, unknown>).job_type,
+          expectedJob,
+        );
+      }
+    }
   });
 
   it("rejects file references with UNSUPPORTED_SOURCE_TYPE until worker handles generate_lenses", async () => {

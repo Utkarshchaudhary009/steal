@@ -248,6 +248,8 @@ export async function deleteCollection(
   if (error) throw new Error(error.message);
 }
 
+// "generate_lenses" stays in the union for historical processing_jobs rows
+// and the CHECK constraint in 0001_initial_schema.sql.
 export type ProcessingJobType =
   | "process_link"
   | "read_image"
@@ -257,13 +259,18 @@ export type ProcessingJobType =
 export function jobTypeForSourceType(
   sourceType: ItemKind,
 ): ProcessingJobType | null {
-  if (sourceType === "note") return null;
-  if (sourceType === "link") return "process_link";
-  if (sourceType === "image") return "read_image";
-  if (sourceType === "audio" || sourceType === "video") {
-    return "transcribe_media";
+  switch (sourceType) {
+    case "link":
+      return "process_link";
+    case "image":
+      return "read_image";
+    case "audio":
+    case "video":
+      return "transcribe_media";
+    case "note":
+    case "file":
+      return null;
   }
-  return "generate_lenses";
 }
 
 export type RetryReferenceResult =
@@ -925,7 +932,8 @@ export async function createReference(
   unsortedCollectionId: string,
 ): Promise<SavedItem> {
   await assertCollectionOwnedByUser(supabase, userId, input.collectionId);
-  const initialStatus = input.sourceType === "note" ? "completed" : "pending";
+  const jobType = jobTypeForSourceType(input.sourceType);
+  const initialStatus = jobType ? "pending" : "completed";
 
   const { data, error } = await supabase
     .from("references")
@@ -949,8 +957,7 @@ export async function createReference(
     throw new Error(error?.message || "Failed to save reference");
   const row = data as ReferenceRow;
 
-  // Save-before-processing invariant: enqueue durable async job for non-note captures.
-  const jobType = jobTypeForSourceType(input.sourceType);
+  // Save-before-processing invariant: enqueue durable async job for supported source types.
   if (jobType) {
     const { error: jobError } = await supabase.from("processing_jobs").insert({
       reference_id: row.id,
