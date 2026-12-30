@@ -996,6 +996,7 @@ describe("API routes declare requiredScope", () => {
       "src/app/api/collections/[id]/route.ts",
       "src/app/api/search/route.ts",
       "src/app/api/preferences/route.ts",
+      "src/app/api/mcp/route.ts",
     ];
     for (const file of routeFiles) {
       const src = readFileSync(file, "utf8");
@@ -1004,11 +1005,19 @@ describe("API routes declare requiredScope", () => {
       ];
       assert.ok(matches.length > 0, `Expected auth call in ${file}`);
       for (const m of matches) {
-        assert.match(
-          m[1],
-          /requiredScope:\s*"references:(read|write|delete)"/,
-          `Missing requiredScope in ${file}`,
-        );
+        if (file === "src/app/api/mcp/route.ts") {
+          assert.match(
+            m[1],
+            /requiredAnyScope:\s*\["references:read",\s*"references:write"\]/,
+            `Missing requiredAnyScope in ${file}`,
+          );
+        } else {
+          assert.match(
+            m[1],
+            /requiredScope:\s*"references:(read|write|delete)"/,
+            `Missing requiredScope in ${file}`,
+          );
+        }
       }
     }
   });

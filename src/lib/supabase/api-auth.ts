@@ -26,9 +26,9 @@ export type AuthContext =
     }
   | { ok: false; response: NextResponse };
 
-export type RequireAuthOptions = {
-  requiredScope: ApiKeyScope;
-};
+export type RequireAuthOptions =
+  | { requiredScope: ApiKeyScope; requiredAnyScope?: never }
+  | { requiredScope?: never; requiredAnyScope: readonly ApiKeyScope[] };
 
 export async function requireAuthenticatedSupabase(
   options: RequireAuthOptions,
@@ -38,6 +38,7 @@ export async function requireAuthenticatedSupabase(
     isSupabaseConfigured,
     isClerkConfigured,
     requiredScope: options.requiredScope,
+    requiredAnyScope: options.requiredAnyScope,
     getClerkAuth: async (): Promise<ClerkAuthSnapshot> => {
       const authObject = await auth({
         acceptsToken: ["session_token", "api_key"],

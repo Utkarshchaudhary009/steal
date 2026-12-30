@@ -3,6 +3,7 @@ import { isRetryableItemKind } from "../items.ts";
 import type {
   Collection,
   ItemKind,
+  ReferenceStatus,
   SavedItem,
   SearchMatch,
   UserPreferences,
@@ -37,6 +38,11 @@ export type RepositoryAuthOptions = {
    * (`auth.jwt() ->> 'sub'`) in favor of explicit `user_id`-scoped queries.
    */
   serviceRole?: boolean;
+  /**
+   * Skip generating short-lived signed Storage URLs when the caller only needs
+   * asset metadata (e.g. MCP list/search responses).
+   */
+  skipSignedUrls?: boolean;
 };
 
 async function assertCollectionOwnedByUser(
@@ -279,7 +285,7 @@ async function hydrateReferences(
   userId: string,
   rows: ReferenceRow[],
   unsortedCollectionId: string,
-  options?: { includeExtractedContent?: boolean },
+  options?: { includeExtractedContent?: boolean; skipSignedUrls?: boolean },
 ): Promise<SavedItem[]> {
   if (rows.length === 0) return [];
   const ids = rows.map((r) => r.id);
@@ -329,41 +335,43 @@ async function hydrateReferences(
     assetsByRef.set(a.reference_id, list);
   }
 
-  // Batch-sign private storage URLs in one round-trip per bucket.
+  // Batch-sign private storage URLs in one round-trip per bucket unless skipped.
   const byBucket = new Map<string, ReferenceAssetRow[]>();
-  for (const a of assetRows) {
-    if (
-      a.bucket !== STEAL_ASSETS_BUCKET ||
-      !isSafeUserAssetPath(a.storage_path, userId, a.reference_id)
-    ) {
-      continue;
+  if (!options?.skipSignedUrls) {
+    for (const a of assetRows) {
+      if (
+        a.bucket !== STEAL_ASSETS_BUCKET ||
+        !isSafeUserAssetPath(a.storage_path, userId, a.reference_id)
+      ) {
+        continue;
+      }
+      if (
+        a.kind === "preview_image" ||
+        a.kind === "screenshot" ||
+        a.kind === "audio_derived" ||
+        a.mime_type.startsWith("image/") ||
+        a.mime_type.startsWith("audio/")
+      ) {
+        const list = byBucket.get(a.bucket) ?? [];
+        list.push(a);
+        byBucket.set(a.bucket, list);
+      }
     }
-    if (
-      a.kind === "preview_image" ||
-      a.kind === "screenshot" ||
-      a.kind === "audio_derived" ||
-      a.mime_type.startsWith("image/") ||
-      a.mime_type.startsWith("audio/")
-    ) {
-      const list = byBucket.get(a.bucket) ?? [];
-      list.push(a);
-      byBucket.set(a.bucket, list);
-    }
+    await Promise.all(
+      [...byBucket.entries()].map(async ([bucket, list]) => {
+        const paths = list.map((a) => a.storage_path);
+        const { data } = await supabase.storage
+          .from(bucket)
+          .createSignedUrls(paths, SIGNED_URL_TTL_SECONDS);
+        if (!data) return;
+        data.forEach((entry, idx) => {
+          if (entry.signedUrl && list[idx]) {
+            signedUrls[list[idx].id] = entry.signedUrl;
+          }
+        });
+      }),
+    );
   }
-  await Promise.all(
-    [...byBucket.entries()].map(async ([bucket, list]) => {
-      const paths = list.map((a) => a.storage_path);
-      const { data } = await supabase.storage
-        .from(bucket)
-        .createSignedUrls(paths, SIGNED_URL_TTL_SECONDS);
-      if (!data) return;
-      data.forEach((entry, idx) => {
-        if (entry.signedUrl && list[idx]) {
-          signedUrls[list[idx].id] = entry.signedUrl;
-        }
-      });
-    }),
-  );
 
   const transcriptsByRef = new Map<string, TranscriptRow>();
   for (const t of (transcriptsRes.data ?? []) as TranscriptRow[]) {
@@ -397,13 +405,52 @@ export async function listReferences(
   userId: string,
   unsortedCollectionId: string,
   limit = 100,
+  options?: {
+    kind?: ItemKind | "all";
+    collectionId?: string | null;
+    offset?: number;
+    skipSignedUrls?: boolean;
+  },
 ): Promise<SavedItem[]> {
-  const { data, error } = await supabase
+  const rawLimit = Number.isFinite(limit) ? Math.floor(limit) : 100;
+  const clampedLimit = Math.max(1, Math.min(rawLimit, 200));
+  const rawOffset =
+    options?.offset !== undefined && Number.isFinite(options.offset)
+      ? Math.floor(options.offset)
+      : 0;
+  const clampedOffset = Math.max(0, Math.min(rawOffset, 10000));
+  let query = supabase
     .from("references")
     .select("*")
     .eq("user_id", userId)
     .order("created_at", { ascending: false })
-    .limit(Math.max(1, Math.min(limit, 200)));
+    .order("id", { ascending: false });
+
+  if (options?.kind && options.kind !== "all") {
+    query = query.eq("source_type", options.kind);
+  }
+
+  if (options?.collectionId) {
+    if (!isUuid(options.collectionId)) {
+      throw new Error("INVALID_COLLECTION");
+    }
+    const normalizedCollectionId = options.collectionId.toLowerCase();
+    if (normalizedCollectionId === unsortedCollectionId.toLowerCase()) {
+      query = query.or(
+        `collection_id.eq.${normalizedCollectionId},collection_id.is.null`,
+      );
+    } else {
+      query = query.eq("collection_id", normalizedCollectionId);
+    }
+  }
+
+  if (clampedOffset > 0) {
+    query = query.range(clampedOffset, clampedOffset + clampedLimit - 1);
+  } else {
+    query = query.limit(clampedLimit);
+  }
+
+  const { data, error } = await query;
 
   if (error) throw new Error(error.message);
   return hydrateReferences(
@@ -411,7 +458,267 @@ export async function listReferences(
     userId,
     (data ?? []) as ReferenceRow[],
     unsortedCollectionId,
+    { skipSignedUrls: options?.skipSignedUrls },
   );
+}
+
+export type ReferenceDetail = {
+  id: string;
+  kind: ItemKind;
+  collectionId: string;
+  status: ReferenceStatus;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+  source: {
+    title: string | null;
+    description: string | null;
+    sourceUrl: string | null;
+    originalUrl: string | null;
+    canonicalUrl: string | null;
+    siteName: string | null;
+    previewImageUrl: string | null;
+  };
+  userAnnotations: {
+    userNote: string | null;
+    why: string | null;
+    sourceQuote: string | null;
+    originalSourceQuote: string | null;
+  };
+  extractedContent: {
+    extractor: string;
+    markdown: string;
+    ocrText: string;
+    imageDescription: string;
+    imageTags: string[];
+    extractedAt: string;
+  } | null;
+  transcript: {
+    provider: string;
+    model: string;
+    language: string;
+    text: string;
+    segments: unknown[];
+    createdAt: string;
+  } | null;
+  referenceLenses: {
+    model: string;
+    brief: string;
+    stealMasterclass: unknown;
+    receipts: unknown;
+    angles: unknown;
+    catchItems: unknown;
+    generatedAt: string;
+  } | null;
+  assets: {
+    id: string;
+    kind: ReferenceAssetRow["kind"];
+    name: string;
+    mimeType: string;
+    sizeBytes: number;
+    durationSec: number | null;
+  }[];
+};
+
+type DetailedTranscriptRow = {
+  reference_id: string;
+  provider: string;
+  model: string;
+  language: string | null;
+  text: string | null;
+  segments: unknown;
+  created_at: string;
+};
+
+type DetailedLensRow = {
+  reference_id: string;
+  model: string;
+  brief: string | null;
+  steal_masterclass: unknown;
+  receipts: unknown;
+  angles: unknown;
+  catch_items: unknown;
+  generated_at: string;
+};
+
+type DetailedAssetRow = {
+  id: string;
+  reference_id: string;
+  kind: ReferenceAssetRow["kind"];
+  storage_path: string;
+  mime_type: string;
+  size_bytes: number;
+  display_name: string | null;
+  duration_sec: number | null;
+};
+
+export async function getReferenceDetailById(
+  supabase: SupabaseClient,
+  userId: string,
+  id: string,
+  unsortedCollectionId: string,
+): Promise<ReferenceDetail | null> {
+  const { data, error } = await supabase
+    .from("references")
+    .select("*")
+    .eq("id", id)
+    .eq("user_id", userId)
+    .maybeSingle();
+
+  if (error) throw new Error(error.message);
+  if (!data) return null;
+
+  const row = data as ReferenceRow;
+  const [assetsRes, transcriptRes, lensesRes, extractedRes] = await Promise.all(
+    [
+      supabase
+        .from("reference_assets")
+        .select(
+          "id, reference_id, kind, storage_path, mime_type, size_bytes, display_name, duration_sec",
+        )
+        .eq("user_id", userId)
+        .eq("reference_id", row.id),
+      supabase
+        .from("transcripts")
+        .select(
+          "reference_id, provider, model, language, text, segments, created_at",
+        )
+        .eq("user_id", userId)
+        .eq("reference_id", row.id)
+        .maybeSingle(),
+      supabase
+        .from("reference_lenses")
+        .select(
+          "reference_id, model, brief, steal_masterclass, receipts, angles, catch_items, generated_at",
+        )
+        .eq("user_id", userId)
+        .eq("reference_id", row.id)
+        .maybeSingle(),
+      supabase
+        .from("extracted_content")
+        .select(
+          "reference_id, extractor, markdown, ocr_text, image_description, image_tags, extracted_at",
+        )
+        .eq("user_id", userId)
+        .eq("reference_id", row.id)
+        .maybeSingle(),
+    ],
+  );
+
+  if (assetsRes.error) throw new Error(assetsRes.error.message);
+  if (transcriptRes.error) throw new Error(transcriptRes.error.message);
+  if (lensesRes.error) throw new Error(lensesRes.error.message);
+  if (extractedRes.error) throw new Error(extractedRes.error.message);
+
+  const assetRows = (assetsRes.data ?? []) as DetailedAssetRow[];
+  const transcriptRow = transcriptRes.data as DetailedTranscriptRow | null;
+  const lensesRow = lensesRes.data as DetailedLensRow | null;
+  const extractedRow = extractedRes.data as ExtractedContentRow | null;
+
+  return {
+    id: row.id,
+    kind: row.source_type,
+    collectionId: row.collection_id ?? unsortedCollectionId,
+    status: row.status,
+    lastError: row.last_error,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    source: {
+      title: row.title,
+      description: row.description,
+      sourceUrl: row.source_url,
+      originalUrl: row.original_url ?? null,
+      canonicalUrl: row.canonical_url,
+      siteName: row.site_name,
+      previewImageUrl: row.preview_image_url,
+    },
+    userAnnotations: {
+      userNote: row.user_note,
+      why: row.why ?? null,
+      sourceQuote: row.source_quote ?? null,
+      originalSourceQuote: row.original_source_quote ?? null,
+    },
+    extractedContent: extractedRow
+      ? {
+          extractor: extractedRow.extractor,
+          markdown: extractedRow.markdown ?? "",
+          ocrText: extractedRow.ocr_text ?? "",
+          imageDescription: extractedRow.image_description ?? "",
+          imageTags: Array.isArray(extractedRow.image_tags)
+            ? extractedRow.image_tags.filter(
+                (tag): tag is string => typeof tag === "string",
+              )
+            : [],
+          extractedAt: extractedRow.extracted_at,
+        }
+      : null,
+    transcript: transcriptRow
+      ? {
+          provider: transcriptRow.provider,
+          model: transcriptRow.model,
+          language: transcriptRow.language ?? "",
+          text: transcriptRow.text ?? "",
+          segments: Array.isArray(transcriptRow.segments)
+            ? transcriptRow.segments
+            : [],
+          createdAt: transcriptRow.created_at,
+        }
+      : null,
+    referenceLenses: lensesRow
+      ? {
+          model: lensesRow.model,
+          brief: lensesRow.brief ?? "",
+          stealMasterclass: lensesRow.steal_masterclass ?? [],
+          receipts: lensesRow.receipts ?? [],
+          angles: lensesRow.angles ?? [],
+          catchItems: lensesRow.catch_items ?? [],
+          generatedAt: lensesRow.generated_at,
+        }
+      : null,
+    assets: assetRows.map((asset) => ({
+      id: asset.id,
+      kind: asset.kind,
+      name:
+        asset.display_name ||
+        asset.storage_path.split("/").pop() ||
+        "attachment",
+      mimeType: asset.mime_type,
+      sizeBytes: Number(asset.size_bytes) || 0,
+      durationSec: asset.duration_sec ?? null,
+    })),
+  };
+}
+
+export async function getCollectionById(
+  supabase: SupabaseClient,
+  userId: string,
+  id: string,
+  options?: RepositoryAuthOptions & { limit?: number; offset?: number },
+): Promise<{ collection: Collection; items: SavedItem[] } | null> {
+  const unsorted = await ensureUnsortedCollection(supabase, userId, options);
+  const { data, error } = await supabase
+    .from("collections")
+    .select("*")
+    .eq("id", id)
+    .eq("user_id", userId)
+    .maybeSingle();
+
+  if (error) throw new Error(error.message);
+  if (!data) return null;
+
+  const collection = mapCollectionRow(data as CollectionRow);
+  const items = await listReferences(
+    supabase,
+    userId,
+    unsorted.id,
+    options?.limit ?? 50,
+    {
+      collectionId: collection.id,
+      offset: options?.offset ?? 0,
+      skipSignedUrls: options?.skipSignedUrls,
+    },
+  );
+  return { collection, items };
 }
 
 export async function getReferenceById(
@@ -444,6 +751,7 @@ export async function retryReference(
   userId: string,
   id: string,
   unsortedCollectionId: string,
+  options?: { skipSignedUrls?: boolean; skipHydration?: boolean },
 ): Promise<RetryReferenceResult> {
   const { data: refData, error: refErr } = await supabase
     .from("references")
@@ -576,19 +884,26 @@ export async function retryReference(
   }
 
   let item: SavedItem;
-  try {
-    const hydrated = await hydrateReferences(
-      supabase,
-      userId,
-      [nextRow],
-      unsortedCollectionId,
-      { includeExtractedContent: true },
-    );
-    item = hydrated[0] ?? mapReferenceRow(nextRow, { unsortedCollectionId });
-  } catch {
-    // The job is already committed; avoid returning 500 on a post-commit hydration read failure.
+  if (options?.skipHydration) {
     item = mapReferenceRow(nextRow, { unsortedCollectionId });
-    statusWarning = true;
+  } else {
+    try {
+      const hydrated = await hydrateReferences(
+        supabase,
+        userId,
+        [nextRow],
+        unsortedCollectionId,
+        {
+          includeExtractedContent: true,
+          skipSignedUrls: options?.skipSignedUrls,
+        },
+      );
+      item = hydrated[0] ?? mapReferenceRow(nextRow, { unsortedCollectionId });
+    } catch {
+      // The job is already committed; avoid returning 500 on a post-commit hydration read failure.
+      item = mapReferenceRow(nextRow, { unsortedCollectionId });
+      statusWarning = true;
+    }
   }
 
   return {
@@ -806,6 +1121,7 @@ async function searchReferencesForServiceRole(
     collectionId?: string | null;
     limit?: number;
   },
+  options?: RepositoryAuthOptions,
 ): Promise<SearchMatch[]> {
   const limit = Math.max(1, Math.min(params.limit ?? 50, 100));
   const trimmedQuery = params.query
@@ -854,6 +1170,7 @@ async function searchReferencesForServiceRole(
       userId,
       refRows,
       unsortedCollectionId,
+      { skipSignedUrls: options?.skipSignedUrls },
     );
     return hydrated.map((item) => ({
       item,
@@ -1067,6 +1384,7 @@ async function searchReferencesForServiceRole(
     userId,
     matched.map((m) => m.row),
     unsortedCollectionId,
+    { skipSignedUrls: options?.skipSignedUrls },
   );
   const byId = new Map(hydrated.map((it) => [it.id, it]));
 
@@ -1101,6 +1419,7 @@ export async function searchReferences(
       userId,
       unsortedCollectionId,
       params,
+      options,
     );
   }
 
@@ -1133,6 +1452,7 @@ export async function searchReferences(
     userId,
     (refRows ?? []) as ReferenceRow[],
     unsortedCollectionId,
+    { skipSignedUrls: options?.skipSignedUrls },
   );
   const byId = new Map(hydrated.map((it) => [it.id, it]));
 
