@@ -688,7 +688,7 @@ class TranscriptionJobWorker:
     def recover_stale_locks(self) -> int:
         cutoff = iso_utc(utc_now() - dt.timedelta(minutes=self.stale_minutes))
         q = (
-            "/rest/v1/processing_jobs?select=id,reference_id,user_id,job_type,attempts,max_attempts,locked_by"
+            "/rest/v1/processing_jobs?select=id,reference_id,user_id,job_type,attempts,max_attempts,locked_by,last_error"
             f"&job_type={SUPPORTED_JOB_TYPES_FILTER}"
             "&status=eq.running"
             f"&locked_at=lt.{_q(cutoff)}"
@@ -705,9 +705,25 @@ class TranscriptionJobWorker:
             ref_id = str(row.get("reference_id") or "")
             user_id = str(row.get("user_id") or "")
             old_lock = str(row.get("locked_by") or "")
+            last_error = str(row.get("last_error") or "")
             attempts = int(row.get("attempts") or 0)
             max_attempts = int(row.get("max_attempts") or 3)
             if not (job_id and ref_id and user_id and old_lock):
+                continue
+            if last_error in RECONCILABLE_ERRORS:
+                ok = self._update_job_guarded(
+                    job_id,
+                    old_lock,
+                    {
+                        "status": "failed",
+                        "last_error": last_error,
+                        "locked_at": None,
+                        "locked_by": None,
+                    },
+                    locked_before=cutoff,
+                )
+                if ok:
+                    recovered += 1
                 continue
             if attempts >= max_attempts:
                 ok = self._update_job_guarded(

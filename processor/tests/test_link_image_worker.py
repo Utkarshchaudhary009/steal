@@ -1128,6 +1128,29 @@ class LinkImageJobWorkerTests(unittest.TestCase):
         self.assertEqual(self.state.jobs[1]["status"], "completed")
         self.assertEqual(self.state.references["r-tr"]["status"], "completed")
 
+        old_ts = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=30)).isoformat()
+        self.state.references["r-stale-rec"] = {"id": "r-stale-rec", "user_id": "u1", "status": "processing", "last_error": None}
+        self.state.extracted_content["r-stale-rec"] = {"reference_id": "r-stale-rec", "user_id": "u1", "extractor": "opencode-vision", "ocr_text": "saved"}
+        self.state.jobs.append({
+            "id": "j-stale-rec",
+            "reference_id": "r-stale-rec",
+            "user_id": "u1",
+            "job_type": "read_image",
+            "status": "running",
+            "attempts": 3,
+            "max_attempts": 3,
+            "locked_by": "crashed-worker",
+            "locked_at": old_ts,
+            "last_error": "reference_update_failed",
+        })
+        self.assertEqual(self.worker.recover_stale_locks(), 1)
+        self.assertEqual(self.state.jobs[-1]["status"], "failed")
+        self.assertEqual(self.state.jobs[-1]["last_error"], "reference_update_failed")
+        self.assertEqual(self.state.references["r-stale-rec"]["status"], "processing")
+        self.assertEqual(self.worker.reconcile_stranded_references(), 1)
+        self.assertEqual(self.state.references["r-stale-rec"]["status"], "completed")
+        self.assertEqual(self.state.jobs[-1]["status"], "completed")
+
     def test_empty_200_response_body_reports_processor_invalid_json(self) -> None:
         class EmptyHandler(http.server.BaseHTTPRequestHandler):
             def log_message(self, format: str, *args) -> None:
