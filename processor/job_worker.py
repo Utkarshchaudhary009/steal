@@ -1061,7 +1061,14 @@ class TranscriptionJobWorker:
             body.update(extra_fields)
         q = f"/rest/v1/references?id=eq.{_q(reference_id)}&user_id=eq.{_q(user_id)}"
         if only_if_status:
-            q += f"&status=eq.{_q(only_if_status)}"
+            q += f"&status=eq.{_q(only_if_status)}&select=id"
+            code, rows = self.db.request_json(
+                "PATCH",
+                q,
+                body=body,
+                extra_headers={"Prefer": "return=representation"},
+            )
+            return code == 200 and isinstance(rows, list) and len(rows) == 1
         code, _ = self.db.request_json(
             "PATCH",
             q,
@@ -1229,6 +1236,25 @@ class TranscriptionJobWorker:
                     recovered += 1
         return recovered
 
+    def _reference_matches_state(
+        self,
+        reference_id: str,
+        user_id: str,
+        status: str,
+        last_error: str | None,
+    ) -> bool:
+        q = (
+            "/rest/v1/references?select=status,last_error"
+            f"&id=eq.{_q(reference_id)}"
+            f"&user_id=eq.{_q(user_id)}"
+            "&limit=1"
+        )
+        code, rows = self.db.request_json("GET", q)
+        if code != 200 or not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+            return False
+        row = rows[0]
+        return row.get("status") == status and row.get("last_error") == last_error
+
     def _has_row(self, table: str, reference_id: str, user_id: str) -> bool:
         q = (
             f"/rest/v1/{table}?select=reference_id"
@@ -1306,17 +1332,18 @@ class TranscriptionJobWorker:
             if not (c_code == 200 and isinstance(c_rows, list) and len(c_rows) == 1 and c_rows[0].get("locked_by") == self.worker_id):
                 continue
             if not self._update_reference(ref_id, user_id, target_status, target_error, only_if_status="processing"):
-                self._update_job_guarded(
-                    job_id,
-                    self.worker_id,
-                    {
-                        "status": "failed",
-                        "last_error": last_error,
-                        "locked_at": None,
-                        "locked_by": None,
-                    },
-                )
-                continue
+                if not self._reference_matches_state(ref_id, user_id, target_status, target_error):
+                    self._update_job_guarded(
+                        job_id,
+                        self.worker_id,
+                        {
+                            "status": "failed",
+                            "last_error": last_error,
+                            "locked_at": None,
+                            "locked_by": None,
+                        },
+                    )
+                    continue
             if self._update_job_guarded(
                 job_id,
                 self.worker_id,
