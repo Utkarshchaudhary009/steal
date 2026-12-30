@@ -1,7 +1,7 @@
 name: coderabbit-autoreview
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, ready_for_review]
 
 permissions: {}
