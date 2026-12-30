@@ -856,7 +856,9 @@ export function ItemDetailView({
                   {item.lenses
                     .filter((l) => l.kind === "ai")
                     .map((lens) => {
+                      const isReadOnly = lens.key === "ai_receipts";
                       const edited =
+                        !isReadOnly &&
                         lens.originalBody !== undefined &&
                         lens.body !== lens.originalBody;
                       return (
@@ -895,21 +897,27 @@ export function ItemDetailView({
                                 </button>
                               )}
                             </div>
-                            <InlineEditableText
-                              value={lens.body}
-                              ariaLabel={lens.label}
-                              onChange={(next) =>
-                                onUpdateItem((it) => ({
-                                  ...it,
-                                  lenses: it.lenses?.map((l) =>
-                                    l.key === lens.key
-                                      ? { ...l, body: next }
-                                      : l,
-                                  ),
-                                }))
-                              }
-                              className="mt-0.5 text-sm leading-relaxed text-[#453f37]"
-                            />
+                            {isReadOnly ? (
+                              <p className="mt-0.5 whitespace-pre-wrap break-words text-sm leading-relaxed text-[#453f37]">
+                                {lens.body}
+                              </p>
+                            ) : (
+                              <InlineEditableText
+                                value={lens.body}
+                                ariaLabel={lens.label}
+                                onChange={(next) =>
+                                  onUpdateItem((it) => ({
+                                    ...it,
+                                    lenses: it.lenses?.map((l) =>
+                                      l.key === lens.key
+                                        ? { ...l, body: next }
+                                        : l,
+                                    ),
+                                  }))
+                                }
+                                className="mt-0.5 text-sm leading-relaxed text-[#453f37]"
+                              />
+                            )}
                           </div>
                         </div>
                       );
