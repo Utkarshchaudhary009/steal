@@ -393,18 +393,43 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 
     def connect(self) -> None:
         raw_sock = _connect_pinned_ips(self._pinned_ips, self.port, self.timeout, guard=self._guard)
+        if self._guard is None:
+            try:
+                self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+            except Exception:
+                raw_sock.close()
+                raise
+            return
+
+        tls_sock: ssl.SSLSocket | None = None
         try:
-            tls_sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
-        except Exception:
-            if self._guard is not None:
-                self._guard.set_socket(None)
-            raw_sock.close()
-            raise
-        if self._guard is not None:
+            remaining = self._guard.remaining()
+            if self._guard.expired.is_set() or remaining <= 0:
+                self._guard.abort()
+                raise TimeoutError("preflight deadline exceeded")
+            raw_sock.settimeout(min(self.timeout, remaining))
+            tls_sock = self._context.wrap_socket(
+                raw_sock,
+                server_hostname=self.host,
+                do_handshake_on_connect=False,
+            )
             self._guard.set_socket(tls_sock)
+            remaining = self._guard.remaining()
+            if self._guard.expired.is_set() or remaining <= 0:
+                self._guard.abort()
+                raise TimeoutError("preflight deadline exceeded")
+            tls_sock.settimeout(min(self.timeout, remaining))
+            tls_sock.do_handshake()
             if self._guard.expired.is_set():
                 raise TimeoutError("preflight deadline exceeded")
-        self.sock = tls_sock
+            self.sock = tls_sock
+        except Exception:
+            self._guard.set_socket(None)
+            if tls_sock is not None:
+                _force_close_socket(tls_sock)
+            else:
+                _force_close_socket(raw_sock)
+            raise
 
 
 def _request_target(parsed: urllib.parse.ParseResult) -> str:

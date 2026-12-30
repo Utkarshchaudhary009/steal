@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -1969,6 +1970,64 @@ class RedirectGuardTests(unittest.TestCase):
         self.assertLessEqual(seen_timeouts[0], 0.11)
         if len(seen_timeouts) > 1:
             self.assertLess(seen_timeouts[1], seen_timeouts[0])
+
+    def test_https_deadline_interrupts_stalled_tls_handshake_after_partial_budget(self) -> None:
+        # Local TCP server accepts the connection and stalls forever without sending ServerHello.
+        stop_event = threading.Event()
+        stalled_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        stalled_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        stalled_srv.bind(("127.0.0.1", 0))
+        stalled_srv.listen(1)
+        stalled_port = stalled_srv.getsockname()[1]
+        accepted: list[socket.socket] = []
+
+        def accept_and_stall() -> None:
+            stalled_srv.settimeout(0.5)
+            try:
+                client_sock, _addr = stalled_srv.accept()
+                accepted.append(client_sock)
+                stop_event.wait(2.0)
+            except OSError:
+                pass
+
+        srv_thread = threading.Thread(target=accept_and_stall, daemon=True)
+        srv_thread.start()
+
+        def connect_after_delay(address, timeout=None, *args, **kwargs):
+            # Simulate an earlier failed/slow connect consuming part of the deadline.
+            time.sleep(0.08)
+            return self._orig_create_connection(("127.0.0.1", stalled_port), timeout=timeout)
+
+        # Deadline is 0.18s total; socket timeout is 1.0s. With 0.08s already consumed,
+        # the stalled TLS handshake must abort near 0.18s (well under the 1.0s socket timeout).
+        ctx = ssl.create_default_context()
+        guard = job_worker._PreflightDeadlineGuard(time.monotonic() + 0.18)
+        self.assertTrue(guard.start())
+        start = time.monotonic()
+        try:
+            with mock.patch.object(socket, "create_connection", side_effect=connect_after_delay):
+                conn = job_worker._PinnedHTTPSConnection(
+                    "example.com",
+                    443,
+                    [self.PUBLIC_TEST_IP],
+                    timeout=1.0,
+                    context=ctx,
+                    guard=guard,
+                )
+                with self.assertRaises((OSError, ssl.SSLError, TimeoutError)):
+                    conn.connect()
+            elapsed = time.monotonic() - start
+            self.assertLess(elapsed, 0.5)
+        finally:
+            guard.cancel()
+            stop_event.set()
+            for s in accepted:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+            stalled_srv.close()
+            srv_thread.join(timeout=2)
 
 
 @unittest.skipUnless(shutil.which("blood"), "blood compiler not installed")
