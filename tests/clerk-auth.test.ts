@@ -981,7 +981,7 @@ describe("repository service-role ownership hardening", () => {
       logged.push(args);
     };
     try {
-      // 1. Null data response with null error logs instead of returning silently.
+      // 1. Null and non-array data responses with null error log instead of returning silently.
       const nullDataFake = makeFakeSupabase({
         resolve: baseResolve([makeAsset("a1", pathOk)]),
         createSignedUrlsResult: () => ({
@@ -997,6 +997,22 @@ describe("repository service-role ownership hardening", () => {
       );
       assert.ok(nullItem);
       assert.equal(nullItem.attachments?.[0]?.previewUrl, undefined);
+
+      const nonArrayDataFake = makeFakeSupabase({
+        resolve: baseResolve([makeAsset("a1", pathOk)]),
+        createSignedUrlsResult: () => ({
+          data: {} as never,
+          error: null,
+        }),
+      });
+      const nonArrayItem = await getReferenceById(
+        nonArrayDataFake.supabase,
+        userId,
+        refId,
+        unsortedId,
+      );
+      assert.ok(nonArrayItem);
+      assert.equal(nonArrayItem.attachments?.[0]?.previewUrl, undefined);
 
       // 2. Short data array preserves healthy URLs and counts every missing slot.
       const shortDataFake = makeFakeSupabase({
@@ -1037,7 +1053,7 @@ describe("repository service-role ownership hardening", () => {
       assert.equal(byId.get("a3"), undefined);
       assert.equal(byId.get("a4"), undefined);
 
-      assert.equal(logged.length, 2);
+      assert.equal(logged.length, 3);
       assert.deepEqual(logged[0], [
         "[steal] Failed to sign storage URLs",
         {
@@ -1046,17 +1062,26 @@ describe("repository service-role ownership hardening", () => {
           message: "Missing signed URL response",
         },
       ]);
-      const shortLog = logged[1]?.[1] as {
+      assert.deepEqual(logged[1], [
+        "[steal] Failed to sign storage URLs",
+        {
+          bucket: "steal-assets",
+          count: 1,
+          message: "Missing signed URL response",
+        },
+      ]);
+      const shortLog = logged[2]?.[1] as {
         bucket: string;
         failedCount: number;
         totalCount: number;
         errors: string[];
       };
-      assert.equal(logged[1]?.[0], "[steal] Some storage URLs failed to sign");
+      assert.equal(logged[2]?.[0], "[steal] Some storage URLs failed to sign");
       assert.equal(shortLog.bucket, "steal-assets");
       assert.equal(shortLog.failedCount, 3);
       assert.equal(shortLog.totalCount, 4);
       assert.equal(shortLog.errors.length, 3);
+      assert.match(shortLog.errors[0] ?? "", /Denied/);
       assert.equal(shortLog.errors[1], "Missing signed URL");
       assert.equal(shortLog.errors[2], "Missing signed URL");
 

@@ -415,7 +415,7 @@ async function hydrateReferences(
           });
           return;
         }
-        if (!data) {
+        if (!Array.isArray(data)) {
           console.error("[steal] Failed to sign storage URLs", {
             bucket,
             count: paths.length,
