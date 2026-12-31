@@ -1,0 +1,158 @@
+name: release-cli
+
+on:
+  push:
+    tags:
+      - "steal-cli-v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Matches cli/package.blood, ci.yml, processor/package.blood, and steal-processor.yml.
+  BLOOD_VERSION: v0.0.26
+  BLOOD_SHA256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate tag matches cli/package.blood
+        id: meta
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG_NAME" =~ ^steal-cli-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "::error::Invalid tag format '$TAG_NAME' (expected SemVer steal-cli-vX.Y.Z or steal-cli-vX.Y.Z-prerelease)"
+            exit 1
+          fi
+
+          TAG_VERSION="${TAG_NAME#steal-cli-v}"
+          PKG_VERSIONS="$(sed -nE 's/^[[:space:]]*version:[[:space:]]*"([^"]+)"[[:space:]]*$/\1/p' cli/package.blood)"
+          PKG_VERSION_COUNT="$(printf '%s\n' "$PKG_VERSIONS" | sed '/^$/d' | wc -l)"
+          if [[ "$PKG_VERSION_COUNT" -ne 1 ]]; then
+            echo "::error::Expected exactly one version entry in cli/package.blood, found $PKG_VERSION_COUNT"
+            exit 1
+          fi
+          if [[ "$PKG_VERSIONS" != "$TAG_VERSION" ]]; then
+            echo "::error::Tag version '$TAG_VERSION' does not match cli/package.blood version '$PKG_VERSIONS'"
+            exit 1
+          fi
+
+          CLI_VERSIONS="$(sed -nE 's/^[[:space:]]*pub const CLI_VERSION:[[:space:]]*str[[:space:]]*=[[:space:]]*"([^"]+)"[[:space:]]*$/\1/p' cli/src/config.blood)"
+          CLI_VERSION_COUNT="$(printf '%s\n' "$CLI_VERSIONS" | sed '/^$/d' | wc -l)"
+          if [[ "$CLI_VERSION_COUNT" -ne 1 ]]; then
+            echo "::error::Expected exactly one CLI_VERSION entry in cli/src/config.blood, found $CLI_VERSION_COUNT"
+            exit 1
+          fi
+          if [[ "$CLI_VERSIONS" != "$TAG_VERSION" ]]; then
+            echo "::error::Tag version '$TAG_VERSION' does not match cli/src/config.blood CLI_VERSION '$CLI_VERSIONS'"
+            exit 1
+          fi
+
+          PKG_TOOLCHAINS="$(sed -nE 's/^[[:space:]]*toolchain:[[:space:]]*"([^"]+)"[[:space:]]*$/\1/p' cli/package.blood)"
+          PKG_TOOLCHAIN_COUNT="$(printf '%s\n' "$PKG_TOOLCHAINS" | sed '/^$/d' | wc -l)"
+          if [[ "$PKG_TOOLCHAIN_COUNT" -ne 1 ]]; then
+            echo "::error::Expected exactly one toolchain entry in cli/package.blood, found $PKG_TOOLCHAIN_COUNT"
+            exit 1
+          fi
+          EXPECTED_TOOLCHAIN="${BLOOD_VERSION#v}"
+          if [[ "$PKG_TOOLCHAINS" != "$EXPECTED_TOOLCHAIN" ]]; then
+            echo "::error::BLOOD_VERSION '$EXPECTED_TOOLCHAIN' does not match cli/package.blood toolchain '$PKG_TOOLCHAINS'"
+            exit 1
+          fi
+
+          IS_PRERELEASE="false"
+          if [[ "$TAG_VERSION" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          {
+            echo "tag=${TAG_NAME}"
+            echo "version=${TAG_VERSION}"
+            echo "archive_name=steal-cli-${TAG_VERSION}-linux-x86_64.tar.gz"
+            echo "is_prerelease=${IS_PRERELEASE}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Install Blood toolchain (${{ env.BLOOD_VERSION }})
+        run: |
+          set -euo pipefail
+          ARCHIVE="${RUNNER_TEMP}/blood-${BLOOD_VERSION#v}-linux-x86_64.tar.gz"
+          curl -fsSL --retry 3 --max-time 120 --proto '=https' --proto-redir '=https' \
+            -o "$ARCHIVE" \
+            "https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}/blood-${BLOOD_VERSION#v}-linux-x86_64.tar.gz"
+          echo "${BLOOD_SHA256}  ${ARCHIVE}" | sha256sum -c -
+          mkdir -p "$HOME/.blood/toolchains/${BLOOD_VERSION}" "$HOME/.blood/bin"
+          tar -xzf "$ARCHIVE" -C "$HOME/.blood/toolchains/${BLOOD_VERSION}"
+          rm -f "$ARCHIVE"
+          ln -sfn "$HOME/.blood/toolchains/${BLOOD_VERSION}/blood" "$HOME/.blood/bin/blood"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Check, lint, test, and package CLI
+        env:
+          ARCHIVE_NAME: ${{ steps.meta.outputs.archive_name }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          STAGE_DIR="${RUNNER_TEMP}/steal-cli-stage"
+          DIST_DIR="${RUNNER_TEMP}/steal-cli-dist"
+          rm -rf "$STAGE_DIR" "$DIST_DIR"
+          mkdir -p "$STAGE_DIR" "$DIST_DIR"
+
+          (
+            cd cli
+            blood check
+            blood lint
+            blood test
+            blood build -o "${STAGE_DIR}/steal"
+          )
+
+          chmod 0755 "${STAGE_DIR}/steal"
+          BUILT_VERSION="$("${STAGE_DIR}/steal" --version)"
+          if [[ "$BUILT_VERSION" != "$VERSION" ]]; then
+            echo "::error::Built binary reported version '$BUILT_VERSION', expected '$VERSION'"
+            exit 1
+          fi
+          tar -czf "${DIST_DIR}/${ARCHIVE_NAME}" -C "$STAGE_DIR" steal
+          (
+            cd "$DIST_DIR"
+            sha256sum "$ARCHIVE_NAME" > SHA256SUMS
+            cat SHA256SUMS
+          )
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          ARCHIVE_NAME: ${{ steps.meta.outputs.archive_name }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          DIST_DIR="${RUNNER_TEMP}/steal-cli-dist"
+          ARGS=(
+            "$TAG"
+            "${DIST_DIR}/${ARCHIVE_NAME}"
+            "${DIST_DIR}/SHA256SUMS"
+            --title "Steal CLI v${VERSION}"
+            --verify-tag
+            --generate-notes
+          )
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            ARGS+=(--prerelease)
+          fi
+          gh release create "${ARGS[@]}"
