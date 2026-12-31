@@ -151,7 +151,7 @@ priv fn run_agent_browser(valid_url: str) -> BrowserOutcome needs { std.sys.Proc
             error: "both blood-browser and agent-browser failed to extract url",
         }
     }
-    let raw_final_url: str = run_ab_get(session, "get", "url", "")
+    let raw_final_url: str = run_ab_get(session, AbCommand { command: "get", subcommand: "url", target: "" })
     let final_url: str = match validate_agent_final_url(raw_final_url) {
         .Ok(u) => u,
         .Err(err_code) => {
@@ -164,8 +164,8 @@ priv fn run_agent_browser(valid_url: str) -> BrowserOutcome needs { std.sys.Proc
             }
         },
     }
-    let title: str = run_ab_get(session, "get", "title", "")
-    let body: str = run_ab_get(session, "get", "text", "body")
+    let title: str = run_ab_get(session, AbCommand { command: "get", subcommand: "title", target: "" })
+    let body: str = run_ab_get(session, AbCommand { command: "get", subcommand: "text", target: "body" })
     let _closed: bool = close_agent_browser(session)
     if title.len() == 0u64 && body.len() == 0u64 {
         return BrowserOutcome {
@@ -191,13 +191,19 @@ priv fn run_agent_browser(valid_url: str) -> BrowserOutcome needs { std.sys.Proc
     }
 }
 
-priv fn run_ab_get(session: str, a: str, b: str, c: str) -> str needs { std.sys.Process } {
+priv struct AbCommand {
+    pub command: str
+    pub subcommand: str
+    pub target: str
+}
+
+priv fn run_ab_get(session: str, args: AbCommand) -> str needs { std.sys.Process } {
     let cmd: std.sys.Command = std.sys.command("agent-browser")
     std.sys.arg(mut cmd, "--session")
     std.sys.arg(mut cmd, session)
-    if a.len() > 0u64 { std.sys.arg(mut cmd, a) }
-    if b.len() > 0u64 { std.sys.arg(mut cmd, b) }
-    if c.len() > 0u64 { std.sys.arg(mut cmd, c) }
+    if args.command.len() > 0u64 { std.sys.arg(mut cmd, args.command) }
+    if args.subcommand.len() > 0u64 { std.sys.arg(mut cmd, args.subcommand) }
+    if args.target.len() > 0u64 { std.sys.arg(mut cmd, args.target) }
     let out: std.sys.Output = try {
         std.sys.Process.run_status(cmd)?
     } catch {

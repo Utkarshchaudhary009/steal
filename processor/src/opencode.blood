@@ -38,7 +38,7 @@ pub fn read_image(image_path: str, mime_hint: str) -> steal_processor.types.Imag
     let model: str = env_or("OPENCODE_VISION_MODEL", DEFAULT_VISION_MODEL)
     let safe_path: str = match steal_processor.stt_audio.validate_media_path(image_path) {
         .Ok(p) => p,
-        .Err(err) => return empty_image_result(model, image_path, "", steal_processor.stt_audio.error_code(err)),
+        .Err(err) => return empty_image_result(ImageReadMeta { model: model, path: image_path.clone(), mime: "" }, steal_processor.stt_audio.error_code(err)),
     }
     let raw_mime: str = if mime_hint.trim().len() > 0u64 {
         to_lower_ascii(mime_hint.trim())
@@ -46,16 +46,17 @@ pub fn read_image(image_path: str, mime_hint: str) -> steal_processor.types.Imag
         detect_image_mime(safe_path)
     }
     if !is_allowed_image_mime(raw_mime) {
-        return empty_image_result(model, safe_path, "", "unsupported_image_mime")
+        return empty_image_result(ImageReadMeta { model: model, path: safe_path, mime: "" }, "unsupported_image_mime")
     }
     let bytes: std.bytes.Bytes = try {
         std.sys.Fs.read_regular_bounded(safe_path, MAX_IMAGE_BYTES)?
     } catch {
-        std.sys.IoError { .. } => return empty_image_result(model, safe_path, raw_mime, "image_read_failed_or_too_large"),
+        std.sys.IoError { .. } => return empty_image_result(ImageReadMeta { model: model, path: safe_path, mime: raw_mime }, "image_read_failed_or_too_large"),
     }
     if bytes.len() == 0u64 {
-        return empty_image_result(model, safe_path, raw_mime, "image_empty")
+        return empty_image_result(ImageReadMeta { model: model, path: safe_path, mime: raw_mime }, "image_empty")
     }
+    let meta: ImageReadMeta = ImageReadMeta { model: model.clone(), path: safe_path.clone(), mime: raw_mime.clone() }
     let encoded: str = encode_base64_bytes(bytes)
     let data_url: str = "data:${raw_mime};base64,${encoded}"
     let prompt: str = build_image_prompt()
@@ -66,7 +67,7 @@ pub fn read_image(image_path: str, mime_hint: str) -> steal_processor.types.Imag
             .Ok(safe_url) => {
                 match call_opencode_http(safe_url, model, prompt, .Some(ImageAttachment { mime: raw_mime.clone(), filename: basename(safe_path), data_url: data_url.clone() })) {
                     .Ok(text) => {
-                        let res: steal_processor.types.ImageReadResult = parse_image_reply(text, model, safe_path, raw_mime)
+                        let res: steal_processor.types.ImageReadResult = parse_image_reply(text, meta)
                         if res.error.len() == 0u64 { return res }
                         primary_err = res.error
                     },
@@ -81,36 +82,49 @@ pub fn read_image(image_path: str, mime_hint: str) -> steal_processor.types.Imag
         }
     }
     // Zero-token fallback: local llama-server serving a public Hugging Face GGUF (e.g. SmolVLM-500M-Instruct-GGUF).
-    match read_image_local_fallback(safe_path, raw_mime, prompt, data_url) {
+    match read_image_local_fallback(LocalFallbackRequest { path: safe_path, mime: raw_mime, prompt: prompt, data_url: data_url }) {
         .Some(res) => res,
-        .None => empty_image_result(model, safe_path, raw_mime, primary_err),
+        .None => empty_image_result(meta, primary_err),
     }
 }
 
-priv fn read_image_local_fallback(safe_path: str, raw_mime: str, prompt: str, data_url: str) -> Option<steal_processor.types.ImageReadResult> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv struct LocalFallbackRequest {
+    pub path: str
+    pub mime: str
+    pub prompt: str
+    pub data_url: str
+}
+
+priv fn read_image_local_fallback(req: LocalFallbackRequest) -> Option<steal_processor.types.ImageReadResult> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let endpoint: str = env_trimmed("VISION_FALLBACK_URL")
     if endpoint.len() == 0u64 { return .None }
     let provider: str = "local-smolvlm"
     let model: str = env_or("VISION_FALLBACK_MODEL", DEFAULT_LOCAL_VISION_MODEL)
+    let target: ImageReadTarget = ImageReadTarget {
+        provider: provider,
+        model: model.clone(),
+        path: req.path.clone(),
+        mime: req.mime.clone(),
+    }
     if !is_loopback_http(endpoint) {
-        return .Some(image_result_with_provider(provider, model, safe_path, raw_mime, "vision_fallback_must_be_loopback"))
+        return .Some(image_result_with_provider(target, "vision_fallback_must_be_loopback"))
     }
     let safe_url: str = match steal_processor.url_guard.validate_service_endpoint(endpoint) {
         .Ok(u) => u,
-        .Err(err) => return .Some(image_result_with_provider(provider, model, safe_path, raw_mime, steal_processor.url_guard.error_code(err))),
+        .Err(err) => return .Some(image_result_with_provider(target, steal_processor.url_guard.error_code(err))),
     }
     // Flatten transparent PNGs onto a white RGB background so SmolVLM/stb_image doesn't hallucinate on alpha channels.
-    let final_data_url: str = if raw_mime == "image/png" {
-        flatten_png_to_white_jpeg_data_url(safe_path) ?? data_url.clone()
+    let final_data_url: str = if req.mime == "image/png" {
+        flatten_png_to_white_jpeg_data_url(req.path) ?? req.data_url.clone()
     } else {
-        data_url.clone()
+        req.data_url.clone()
     }
-    let payload: str = build_openai_vision_payload(model, prompt, final_data_url)
+    let payload: str = build_openai_vision_payload(model, req.prompt, final_data_url)
     let raw_resp: str = match curl_json_post_inner(safe_url, payload, false) {
         .Ok(text) => text,
-        .Err(err) => return .Some(image_result_with_provider(provider, model, safe_path, raw_mime, err)),
+        .Err(err) => return .Some(image_result_with_provider(target, err)),
     }
-    .Some(parse_openai_vision_reply(raw_resp, provider, model, safe_path, raw_mime))
+    .Some(parse_openai_vision_reply(raw_resp, target))
 }
 
 priv fn flatten_png_to_white_jpeg_data_url(safe_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
@@ -167,12 +181,25 @@ priv fn is_loopback_http(raw: str) -> bool {
         || low == "http://[::1]" || low.starts_with("http://[::1]:") || low.starts_with("http://[::1]/")
 }
 
-priv fn image_result_with_provider(provider: str, model: str, path: str, mime: str, err: str) -> steal_processor.types.ImageReadResult {
+pub struct ImageReadMeta {
+    pub model: str
+    pub path: str
+    pub mime: str
+}
+
+pub struct ImageReadTarget {
+    pub provider: str
+    pub model: str
+    pub path: str
+    pub mime: str
+}
+
+priv fn image_result_with_provider(target: ImageReadTarget, err: str) -> steal_processor.types.ImageReadResult {
     steal_processor.types.ImageReadResult {
-        provider: provider.clone(),
-        model: model.clone(),
-        path: path.clone(),
-        mime: mime.clone(),
+        provider: target.provider.clone(),
+        model: target.model.clone(),
+        path: target.path.clone(),
+        mime: target.mime.clone(),
         text: "",
         description: "",
         tags: Vec.new(),
@@ -238,56 +265,56 @@ pub fn build_openai_vision_payload(model: str, prompt: str, data_url: str) -> st
     steal_processor.jsonutil.encode(steal_processor.jsonutil.finish(move root))
 }
 
-pub fn parse_openai_vision_reply(raw: str, provider: str, model: str, path: str, mime: str) -> steal_processor.types.ImageReadResult {
+pub fn parse_openai_vision_reply(raw: str, target: ImageReadTarget) -> steal_processor.types.ImageReadResult {
     let doc: std.json.Value = match steal_processor.jsonutil.parse(raw) {
         .Some(v) => v,
-        .None => return image_result_with_provider(provider, model, path, mime, "vision_response_not_json"),
+        .None => return image_result_with_provider(target, "vision_response_not_json"),
     }
     if steal_processor.jsonutil.field_opt(doc, "error") is .Some(err_val) {
         if !err_val.is_null() {
-            return image_result_with_provider(provider, model, path, mime, "vision_fallback_error")
+            return image_result_with_provider(target, "vision_fallback_error")
         }
     }
     let choices: std.json.Value = match steal_processor.jsonutil.field_opt(doc, "choices") {
         .Some(c) => c,
-        .None => return image_result_with_provider(provider, model, path, mime, "vision_missing_choices"),
+        .None => return image_result_with_provider(target, "vision_missing_choices"),
     }
     let first: std.json.Value = match steal_processor.jsonutil.at_opt(choices, 0u64) {
         .Some(f) => f,
-        .None => return image_result_with_provider(provider, model, path, mime, "vision_empty_choices"),
+        .None => return image_result_with_provider(target, "vision_empty_choices"),
     }
     let message: std.json.Value = match steal_processor.jsonutil.field_opt(first, "message") {
         .Some(m) => m,
-        .None => return image_result_with_provider(provider, model, path, mime, "vision_missing_message"),
+        .None => return image_result_with_provider(target, "vision_missing_message"),
     }
     let text: str = steal_processor.jsonutil.str_or_empty(message, "content")
     if text.trim().len() == 0u64 {
-        return image_result_with_provider(provider, model, path, mime, "vision_empty_content")
+        return image_result_with_provider(target, "vision_empty_content")
     }
     let cleaned: str = strip_code_fences(text)
     match steal_processor.jsonutil.parse(cleaned) {
         .Some(inner) => {
             if !inner.is_object() {
-                return image_result_with_provider(provider, model, path, mime, "vision_reply_not_object")
+                return image_result_with_provider(target, "vision_reply_not_object")
             }
             let ocr_text: str = steal_processor.jsonutil.str_or_empty(inner, "text")
             let desc: str = steal_processor.jsonutil.str_or_empty(inner, "description")
             let tags: Vec<str> = steal_processor.jsonutil.str_vec_field(inner, "tags")
             if ocr_text.trim().len() == 0u64 && desc.trim().len() == 0u64 && tags.len() == 0u64 {
-                return image_result_with_provider(provider, model, path, mime, "vision_reply_empty")
+                return image_result_with_provider(target, "vision_reply_empty")
             }
             steal_processor.types.ImageReadResult {
-                provider: provider.clone(),
-                model: model.clone(),
-                path: path.clone(),
-                mime: mime.clone(),
+                provider: target.provider.clone(),
+                model: target.model.clone(),
+                path: target.path.clone(),
+                mime: target.mime.clone(),
                 text: ocr_text,
                 description: desc,
                 tags: tags,
                 error: "",
             }
         },
-        .None => image_result_with_provider(provider, model, path, mime, "vision_reply_not_json"),
+        .None => image_result_with_provider(target, "vision_reply_not_json"),
     }
 }
 
@@ -297,12 +324,12 @@ priv struct ImageAttachment {
     pub data_url: str
 }
 
-priv fn empty_image_result(model: str, path: str, mime: str, err: str) -> steal_processor.types.ImageReadResult {
+priv fn empty_image_result(meta: ImageReadMeta, err: str) -> steal_processor.types.ImageReadResult {
     steal_processor.types.ImageReadResult {
         provider: "opencode-vision",
-        model: model.clone(),
-        path: path.clone(),
-        mime: mime.clone(),
+        model: meta.model.clone(),
+        path: meta.path.clone(),
+        mime: meta.mime.clone(),
         text: "",
         description: "",
         tags: Vec.new(),
@@ -485,24 +512,24 @@ pub fn parse_lens_reply(raw: str, model: str) -> Result<steal_processor.types.Le
     })
 }
 
-pub fn parse_image_reply(raw: str, model: str, path: str, mime: str) -> steal_processor.types.ImageReadResult {
+pub fn parse_image_reply(raw: str, meta: ImageReadMeta) -> steal_processor.types.ImageReadResult {
     let cleaned: str = strip_code_fences(raw)
     match steal_processor.jsonutil.parse(cleaned) {
         .Some(doc) => {
             if !doc.is_object() {
-                return empty_image_result(model, path, mime, "vision_reply_not_object")
+                return empty_image_result(meta, "vision_reply_not_object")
             }
             let ocr_text: str = steal_processor.jsonutil.str_or_empty(doc, "text")
             let desc: str = steal_processor.jsonutil.str_or_empty(doc, "description")
             let tags: Vec<str> = steal_processor.jsonutil.str_vec_field(doc, "tags")
             if ocr_text.trim().len() == 0u64 && desc.trim().len() == 0u64 && tags.len() == 0u64 {
-                return empty_image_result(model, path, mime, "vision_reply_empty")
+                return empty_image_result(meta, "vision_reply_empty")
             }
             steal_processor.types.ImageReadResult {
                 provider: "opencode-vision",
-                model: model.clone(),
-                path: path.clone(),
-                mime: mime.clone(),
+                model: meta.model.clone(),
+                path: meta.path.clone(),
+                mime: meta.mime.clone(),
                 text: ocr_text,
                 description: desc,
                 tags: tags,
@@ -511,7 +538,7 @@ pub fn parse_image_reply(raw: str, model: str, path: str, mime: str) -> steal_pr
         },
         .None => {
             // Do not mark non-JSON replies (refusals/errors) as successful image reads.
-            empty_image_result(model, path, mime, "vision_reply_not_json")
+            empty_image_result(meta, "vision_reply_not_json")
         },
     }
 }
@@ -796,48 +823,69 @@ test "parse_lens_reply strips fences and decodes all five lenses" {
 }
 
 test "parse_image_reply decodes structured json and rejects non-json replies" {
+    let meta: ImageReadMeta = ImageReadMeta {
+        model: "opencode/deepseek-v4.1-flash-free",
+        path: "/tmp/a.png",
+        mime: "image/png",
+    }
     let img: steal_processor.types.ImageReadResult = parse_image_reply(
         "{\"text\":\"HELLO\",\"description\":\"A red card with a green box.\",\"tags\":[\"red\",\"green\"]}",
-        "opencode/deepseek-v4.1-flash-free",
-        "/tmp/a.png",
-        "image/png",
+        meta,
     )
+    assert img.model == "opencode/deepseek-v4.1-flash-free"
+    assert img.path == "/tmp/a.png"
+    assert img.mime == "image/png"
     assert img.text == "HELLO"
     assert img.tags.len() == 2u64
     assert img.error == ""
 
     let bad: steal_processor.types.ImageReadResult = parse_image_reply(
         "I cannot view this image.",
-        "opencode/deepseek-v4.1-flash-free",
-        "/tmp/a.png",
-        "image/png",
+        meta,
     )
+    assert bad.model == "opencode/deepseek-v4.1-flash-free"
+    assert bad.path == "/tmp/a.png"
+    assert bad.mime == "image/png"
     assert bad.error == "vision_reply_not_json"
     assert bad.description == ""
 }
 
 test "parse_openai_vision_reply handles local smolvlm payloads" {
+    let target: ImageReadTarget = ImageReadTarget {
+        provider: "local-smolvlm",
+        model: "SmolVLM-500M-Instruct-Q8_0",
+        path: "/tmp/a.png",
+        mime: "image/png",
+    }
     let raw: str = "{\"choices\":[{\"message\":{\"content\":\"```json\\n{\\\"text\\\":\\\"STEAL\\\",\\\"description\\\":\\\"Logo card\\\",\\\"tags\\\":[\\\"logo\\\"]}\\n```\"}}]}"
-    let ok: steal_processor.types.ImageReadResult = parse_openai_vision_reply(
-        raw, "local-smolvlm", "SmolVLM-500M-Instruct-Q8_0", "/tmp/a.png", "image/png",
-    )
+    let ok: steal_processor.types.ImageReadResult = parse_openai_vision_reply(raw, target)
     assert ok.provider == "local-smolvlm"
+    assert ok.model == "SmolVLM-500M-Instruct-Q8_0"
+    assert ok.path == "/tmp/a.png"
+    assert ok.mime == "image/png"
     assert ok.text == "STEAL"
     assert ok.tags.len() == 1u64
     assert ok.error == ""
 
     let err_res: steal_processor.types.ImageReadResult = parse_openai_vision_reply(
-        "{\"error\":{\"message\":\"failed\"}}", "local-smolvlm", "SmolVLM-500M-Instruct-Q8_0", "/tmp/a.png", "image/png",
+        "{\"error\":{\"message\":\"failed\"}}",
+        target,
     )
+    assert err_res.provider == "local-smolvlm"
+    assert err_res.model == "SmolVLM-500M-Instruct-Q8_0"
+    assert err_res.path == "/tmp/a.png"
+    assert err_res.mime == "image/png"
     assert err_res.error == "vision_fallback_error"
 
     let arr_res: steal_processor.types.ImageReadResult = parse_openai_vision_reply(
-        "{\"choices\":[{\"message\":{\"content\":\"[]\"}}]}", "local-smolvlm", "SmolVLM-500M-Instruct-Q8_0", "/tmp/a.png", "image/png",
+        "{\"choices\":[{\"message\":{\"content\":\"[]\"}}]}",
+        target,
     )
     assert arr_res.error == "vision_reply_not_object"
 
     let empty_obj_res: steal_processor.types.ImageReadResult = parse_openai_vision_reply(
-        "{\"choices\":[{\"message\":{\"content\":\"{}\"}}]}", "local-smolvlm", "SmolVLM-500M-Instruct-Q8_0", "/tmp/a.png", "image/png",
+        "{\"choices\":[{\"message\":{\"content\":\"{}\"}}]}",
+        target,
     )
     assert empty_obj_res.error == "vision_reply_empty"
 
