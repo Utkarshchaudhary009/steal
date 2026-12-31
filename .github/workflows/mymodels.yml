@@ -46,8 +46,6 @@ env:
   LLAMA_PORT: "8080"
   TS_HOSTNAME: ${{ inputs.hostname || 'steal-lfm3' }}
   TS_TAG: ${{ inputs.tag || 'tag:steal-ai' }}
-  TS_STATEDIR: ${{ runner.temp }}/tailscale-state
-  TS_CERT_CACHE_DIR: ${{ runner.temp }}/ts-certs-enc
   ENABLE_FUNNEL: ${{ (inputs.enable_funnel == true || inputs.enable_funnel == 'true') && 'true' || 'false' }}
   RUN_MINUTES: ${{ inputs.run_minutes || '300' }}
   CTX_SIZE: ${{ inputs.ctx_size || '8192' }}
@@ -130,7 +128,7 @@ jobs:
         if: ${{ steps.validate.outputs.has_cert_key == 'true' }}
         uses: actions/cache/restore@v4
         with:
-          path: ${{ env.TS_CERT_CACHE_DIR }}
+          path: ${{ runner.temp }}/ts-certs-enc
           key: ts-certs-enc-${{ env.TS_HOSTNAME }}-${{ github.run_id }}
           restore-keys: |
             ts-certs-enc-${{ env.TS_HOSTNAME }}-
@@ -143,6 +141,8 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
+          TS_STATEDIR="${RUNNER_TEMP}/tailscale-state"
+          TS_CERT_CACHE_DIR="${RUNNER_TEMP}/ts-certs-enc"
           mkdir -p "$TS_STATEDIR" "$TS_CERT_CACHE_DIR"
           chmod 700 "$TS_STATEDIR" "$TS_CERT_CACHE_DIR"
           ENC_FILE="${TS_CERT_CACHE_DIR}/certs.tar.gz.enc"
@@ -182,7 +182,7 @@ jobs:
           oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
           tags: ${{ env.TS_TAG }}
           hostname: ${{ env.TS_HOSTNAME }}
-          statedir: ${{ env.TS_STATEDIR }}
+          statedir: ${{ runner.temp }}/tailscale-state
           timeout: 2m
 
       - name: Connect Tailscale (Auth key)
@@ -191,7 +191,7 @@ jobs:
         with:
           authkey: ${{ secrets.TS_AUTHKEY }}
           hostname: ${{ env.TS_HOSTNAME }}
-          statedir: ${{ env.TS_STATEDIR }}
+          statedir: ${{ runner.temp }}/tailscale-state
           timeout: 2m
 
       - name: Cache LFM3-Omni-2B GGUF weights
@@ -291,6 +291,7 @@ jobs:
           HOLD_MIN: ${{ steps.validate.outputs.hold_minutes }}
         run: |
           set -euo pipefail
+          TS_STATEDIR="${RUNNER_TEMP}/tailscale-state"
           if [ "$ENABLE_FUNNEL" = "true" ]; then
             MODE="funnel"
             sudo tailscale funnel --bg --https=443 "http://127.0.0.1:${LLAMA_PORT}"
@@ -345,6 +346,8 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
+          TS_STATEDIR="${RUNNER_TEMP}/tailscale-state"
+          TS_CERT_CACHE_DIR="${RUNNER_TEMP}/ts-certs-enc"
           if ! sudo test -d "${TS_STATEDIR}/certs"; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "No Tailscale certs directory found; skipping encrypted save."
@@ -383,7 +386,7 @@ jobs:
         if: ${{ always() && steps.cert_pack.outputs.changed == 'true' }}
         uses: actions/cache/save@v4
         with:
-          path: ${{ env.TS_CERT_CACHE_DIR }}
+          path: ${{ runner.temp }}/ts-certs-enc
           key: ts-certs-enc-${{ env.TS_HOSTNAME }}-${{ steps.cert_pack.outputs.post_sha }}
 
       - name: Keep tunnel and server alive
@@ -435,6 +438,8 @@ jobs:
         if: always()
         run: |
           set -euo pipefail
+          TS_STATEDIR="${RUNNER_TEMP}/tailscale-state"
+          TS_CERT_CACHE_DIR="${RUNNER_TEMP}/ts-certs-enc"
           sudo tailscale serve reset >/dev/null 2>&1 || true
           if [ -f "${RUNNER_TEMP}/llama-server.pid" ]; then
             LPID=$(cat "${RUNNER_TEMP}/llama-server.pid" || true)
