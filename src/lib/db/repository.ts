@@ -415,24 +415,34 @@ async function hydrateReferences(
           });
           return;
         }
-        if (!data) return;
+        if (!data) {
+          console.error("[steal] Failed to sign storage URLs", {
+            bucket,
+            count: paths.length,
+            message: "Missing signed URL response",
+          });
+          return;
+        }
         let failedCount = 0;
         const sampleErrors: string[] = [];
-        data.forEach((entry, idx) => {
+        for (let idx = 0; idx < list.length; idx += 1) {
           const asset = list[idx];
-          if (entry.error || !entry.signedUrl) {
+          const entry = data[idx];
+          if (entry?.error || !entry?.signedUrl) {
             failedCount += 1;
-            if (entry.error && sampleErrors.length < 3) {
+            if (sampleErrors.length < 3) {
               sampleErrors.push(
-                redactStorageError(entry.error, { userId, paths }),
+                entry?.error
+                  ? redactStorageError(entry.error, { userId, paths })
+                  : "Missing signed URL",
               );
             }
-            return;
+            continue;
           }
           if (asset) {
             signedUrls[asset.id] = entry.signedUrl;
           }
-        });
+        }
         if (failedCount > 0) {
           console.error("[steal] Some storage URLs failed to sign", {
             bucket,

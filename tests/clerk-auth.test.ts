@@ -928,6 +928,161 @@ describe("repository service-role ownership hardening", () => {
     }
   });
 
+  it("hydrateReferences logs missing and short batch signed URL responses without leaking secrets or paths", async () => {
+    const pathOk = `${userId}/${refId}/ok.png`;
+    const pathErr = `${userId}/${refId}/err.png`;
+    const pathMissing1 = `${userId}/${refId}/missing-1.png`;
+    const pathMissing2 = `${userId}/${refId}/missing-2.png`;
+    const refRow = {
+      id: refId,
+      user_id: userId,
+      collection_id: unsortedId,
+      source_type: "image",
+      source_url: null,
+      canonical_url: null,
+      original_url: null,
+      title: "Img",
+      description: null,
+      site_name: null,
+      preview_image_url: null,
+      user_note: null,
+      why: "",
+      source_quote: null,
+      original_source_quote: null,
+      status: "completed",
+      last_error: null,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+    const makeAsset = (id: string, storagePath: string) => ({
+      id,
+      reference_id: refId,
+      kind: "preview_image",
+      bucket: "steal-assets",
+      storage_path: storagePath,
+      mime_type: "image/png",
+      size_bytes: 10,
+      display_name: `${id}.png`,
+      duration_sec: null,
+    });
+    const baseResolve = (assets: ReturnType<typeof makeAsset>[]) => {
+      return (call: RecordedCall) => {
+        if (call.table === "references") return { data: refRow, error: null };
+        if (call.table === "reference_assets") {
+          return { data: assets, error: null };
+        }
+        return { data: [], error: null };
+      };
+    };
+
+    const logged: unknown[][] = [];
+    const origError = console.error;
+    console.error = (...args: unknown[]) => {
+      logged.push(args);
+    };
+    try {
+      // 1. Null data response with null error logs instead of returning silently.
+      const nullDataFake = makeFakeSupabase({
+        resolve: baseResolve([makeAsset("a1", pathOk)]),
+        createSignedUrlsResult: () => ({
+          data: null,
+          error: null,
+        }),
+      });
+      const nullItem = await getReferenceById(
+        nullDataFake.supabase,
+        userId,
+        refId,
+        unsortedId,
+      );
+      assert.ok(nullItem);
+      assert.equal(nullItem.attachments?.[0]?.previewUrl, undefined);
+
+      // 2. Short data array preserves healthy URLs and counts every missing slot.
+      const shortDataFake = makeFakeSupabase({
+        resolve: baseResolve([
+          makeAsset("a1", pathOk),
+          makeAsset("a2", pathErr),
+          makeAsset("a3", pathMissing1),
+          makeAsset("a4", pathMissing2),
+        ]),
+        createSignedUrlsResult: () => ({
+          data: [
+            {
+              path: pathOk,
+              signedUrl: "https://signed.example/ok?token=secret-ok",
+              error: null,
+            },
+            {
+              path: pathErr,
+              signedUrl: null,
+              error: `Denied /object/sign/steal-assets/${pathErr}?token=eyJshort owner=${userId}`,
+            },
+          ],
+          error: null,
+        }),
+      });
+      const shortItem = await getReferenceById(
+        shortDataFake.supabase,
+        userId,
+        refId,
+        unsortedId,
+      );
+      assert.ok(shortItem);
+      const byId = new Map(
+        (shortItem.attachments ?? []).map((att) => [att.id, att.previewUrl]),
+      );
+      assert.equal(byId.get("a1"), "https://signed.example/ok?token=secret-ok");
+      assert.equal(byId.get("a2"), undefined);
+      assert.equal(byId.get("a3"), undefined);
+      assert.equal(byId.get("a4"), undefined);
+
+      assert.equal(logged.length, 2);
+      assert.deepEqual(logged[0], [
+        "[steal] Failed to sign storage URLs",
+        {
+          bucket: "steal-assets",
+          count: 1,
+          message: "Missing signed URL response",
+        },
+      ]);
+      const shortLog = logged[1]?.[1] as {
+        bucket: string;
+        failedCount: number;
+        totalCount: number;
+        errors: string[];
+      };
+      assert.equal(logged[1]?.[0], "[steal] Some storage URLs failed to sign");
+      assert.equal(shortLog.bucket, "steal-assets");
+      assert.equal(shortLog.failedCount, 3);
+      assert.equal(shortLog.totalCount, 4);
+      assert.equal(shortLog.errors.length, 3);
+      assert.equal(shortLog.errors[1], "Missing signed URL");
+      assert.equal(shortLog.errors[2], "Missing signed URL");
+
+      const serialized = JSON.stringify(logged);
+      for (const secret of [
+        "eyJshort",
+        "secret-ok",
+        "https://",
+        "/object/sign/",
+        pathOk,
+        pathErr,
+        pathMissing1,
+        pathMissing2,
+        userId,
+      ]) {
+        assert.equal(
+          serialized.includes(secret),
+          false,
+          `Expected redacted log output not to contain ${secret}`,
+        );
+      }
+    } finally {
+      console.error = origError;
+    }
+  });
+
   it("searchReferences uses user_id-scoped queries instead of JWT RPC in service-role mode", async () => {
     const fake = makeFakeSupabase({
       resolve: (call) => {
