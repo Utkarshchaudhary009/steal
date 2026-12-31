@@ -200,21 +200,16 @@ export function parseCollectionPatch(body: unknown):
   return { ok: true, data: out };
 }
 
-export type ValidReferenceListQuery = {
+export type ValidReferenceFilterQuery = {
   kind: ItemKind | "all";
   collectionId: string | null;
-  limit: number;
-  offset: number;
 };
 
-export function parseReferenceListQuery(
+export function parseReferenceFilterQuery(
   searchParams: URLSearchParams,
-): { ok: true; data: ValidReferenceListQuery } | { ok: false; error: string } {
-  const limitRaw = Number.parseInt(searchParams.get("limit") ?? "100", 10);
-  const limit = Number.isFinite(limitRaw)
-    ? Math.max(1, Math.min(limitRaw, 200))
-    : 100;
-
+):
+  | { ok: true; data: ValidReferenceFilterQuery }
+  | { ok: false; error: string } {
   const rawKind = searchParams.get("kind");
   const kindValue =
     rawKind === null || rawKind === "" ? "all" : rawKind.toLowerCase();
@@ -229,6 +224,27 @@ export function parseReferenceListQuery(
   }
   const collectionId = rawCol ? rawCol.toLowerCase() : null;
 
+  return { ok: true, data: { kind, collectionId } };
+}
+
+export type ValidReferenceListQuery = ValidReferenceFilterQuery & {
+  limit: number;
+  offset: number;
+};
+
+export function parseReferenceListQuery(
+  searchParams: URLSearchParams,
+): { ok: true; data: ValidReferenceListQuery } | { ok: false; error: string } {
+  const filters = parseReferenceFilterQuery(searchParams);
+  if (!filters.ok) {
+    return filters;
+  }
+
+  const limitRaw = Number.parseInt(searchParams.get("limit") ?? "100", 10);
+  const limit = Number.isFinite(limitRaw)
+    ? Math.max(1, Math.min(limitRaw, 200))
+    : 100;
+
   const rawOffset = searchParams.get("offset");
   let offset = 0;
   if (rawOffset !== null && rawOffset !== "") {
@@ -242,7 +258,15 @@ export function parseReferenceListQuery(
     offset = parsedOffset;
   }
 
-  return { ok: true, data: { kind, collectionId, limit, offset } };
+  return {
+    ok: true,
+    data: {
+      kind: filters.data.kind,
+      collectionId: filters.data.collectionId,
+      limit,
+      offset,
+    },
+  };
 }
 
 export type ValidReferenceCreate = {
