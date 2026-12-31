@@ -228,23 +228,139 @@ export function parseAssetCompleteBody(body: unknown):
   return { ok: true, data: { storagePath, name, mimeType, durationSec } };
 }
 
+const MAX_REDACTED_ERROR_LENGTH = 160;
+const CREDENTIAL_KEY_BODY = "(?:token|signature|sig|apikey|x-amz-[a-z0-9_-]+)";
+const CREDENTIAL_KEY_RE = new RegExp(
+  `(?:(?<!\\\\)(\\\\+)"${CREDENTIAL_KEY_BODY}\\1"|"(?:${CREDENTIAL_KEY_BODY})"|'(?:${CREDENTIAL_KEY_BODY})'|\\b(?:token|signature|sig|apikey)|(?<![a-z0-9_-])x-amz-[a-z0-9_-]+)\\s*[:=]\\s*`,
+  "gi",
+);
+const REDACTED_TOKEN_RE = /^\[redacted(?:-[a-z]+)?\](?=$|[\s&"',;}\])])/i;
+
+function findCredentialValueEnd(
+  input: string,
+  start: number,
+  escLen: number,
+): number {
+  const alreadyRedacted = REDACTED_TOKEN_RE.exec(input.slice(start));
+  if (alreadyRedacted) {
+    return start + alreadyRedacted[0].length;
+  }
+
+  // Handle escaped JSON quotes like \"value\" or \\"value\\".
+  if (
+    escLen > 0 &&
+    input.slice(start, start + escLen + 1) === `${"\\".repeat(escLen)}"`
+  ) {
+    const mod = 2 * (escLen + 1);
+    let i = start + escLen + 1;
+    while (i < input.length) {
+      if (input[i] === "\\") {
+        let bs = 0;
+        while (i + bs < input.length && input[i + bs] === "\\") {
+          bs += 1;
+        }
+        if (
+          input[i + bs] === '"' &&
+          bs >= escLen &&
+          (bs - escLen) % mod === 0
+        ) {
+          return i + bs + 1;
+        }
+        i += bs + (input[i + bs] === '"' ? 1 : 0);
+        continue;
+      }
+      i += 1;
+    }
+    return input.length;
+  }
+
+  const quote = input[start];
+  if (quote === '"' || quote === "'") {
+    let i = start + 1;
+    while (i < input.length) {
+      if (input[i] === "\\") {
+        i += 2;
+        continue;
+      }
+      if (input[i] === quote) {
+        return i + 1;
+      }
+      i += 1;
+    }
+    return input.length;
+  }
+
+  let i = start;
+  let bracketDepth = 0;
+  while (i < input.length) {
+    const ch = input[i] ?? "";
+    if (ch === "[") {
+      bracketDepth += 1;
+    } else if (ch === "]") {
+      if (bracketDepth === 0) break;
+      bracketDepth -= 1;
+    } else if (/[\s&"',;})]/.test(ch)) {
+      break;
+    }
+    i += 1;
+  }
+  return i;
+}
+
+function redactCredentialAssignments(input: string): string {
+  CREDENTIAL_KEY_RE.lastIndex = 0;
+  let out = "";
+  let cursor = 0;
+  for (
+    let match = CREDENTIAL_KEY_RE.exec(input);
+    match !== null;
+    match = CREDENTIAL_KEY_RE.exec(input)
+  ) {
+    const prefixEnd = match.index + match[0].length;
+    const escLen = match[1]?.length ?? 0;
+    const valueEnd = findCredentialValueEnd(input, prefixEnd, escLen);
+    if (valueEnd <= prefixEnd) {
+      continue;
+    }
+    const value = input.slice(prefixEnd, valueEnd);
+    out += input.slice(cursor, prefixEnd);
+    out += REDACTED_TOKEN_RE.test(value) ? value : "[redacted]";
+    cursor = valueEnd;
+    CREDENTIAL_KEY_RE.lastIndex = valueEnd;
+  }
+  return out + input.slice(cursor);
+}
+
 export function redactStorageError(
   message: string,
   sensitive?: { userId?: string; paths?: readonly string[] },
 ): string {
-  let out = message
-    .replace(/https?:\/\/\S+/gi, "[redacted-url]")
-    .replace(/\/object\/sign\/\S+/gi, "[redacted-url]")
-    .replace(/token=[^\s&"']+/gi, "token=[redacted]");
+  let out = message.replace(/\s+/g, " ").trim();
+  if (!out) {
+    return "Unknown storage error";
+  }
+  // Redact paths before URLs so space-containing paths inside URLs never leak suffixes.
   if (sensitive?.paths) {
+    const variants = new Set<string>();
     for (const path of sensitive.paths) {
-      if (path) {
-        out = out.replaceAll(path, "[redacted-path]");
-      }
+      if (!path) continue;
+      variants.add(path);
+      const collapsed = path.replace(/\s+/g, " ").trim();
+      if (collapsed) variants.add(collapsed);
+      variants.add(encodeURIComponent(path));
+      variants.add(path.split("/").map(encodeURIComponent).join("/"));
+    }
+    for (const variant of [...variants].sort((a, b) => b.length - a.length)) {
+      out = out.replaceAll(variant, "[redacted-path]");
     }
   }
+  out = out
+    .replace(/https?:\/\/\S+/gi, "[redacted-url]")
+    .replace(/\/storage\/v1\/\S+/gi, "[redacted-url]")
+    .replace(/\/object\/sign\/\S+/gi, "[redacted-url]");
   if (sensitive?.userId) {
     out = out.replaceAll(sensitive.userId, "[redacted-user]");
   }
-  return out;
+  out = redactCredentialAssignments(out);
+  return out.slice(0, MAX_REDACTED_ERROR_LENGTH);
 }

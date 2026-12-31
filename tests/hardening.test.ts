@@ -16,6 +16,7 @@ import {
   parseAssetCompleteBody,
   parseAssetPrepareBody,
   parseDurationSec,
+  redactStorageError,
   sanitizeAssetFilename,
   stripMimeParameters,
 } from "../src/lib/uploads.ts";
@@ -191,6 +192,150 @@ describe("asset MIME normalization and storage paths", () => {
       }).ok,
       true,
     );
+  });
+});
+
+describe("redactStorageError", () => {
+  it("collapses whitespace and falls back on empty or whitespace-only messages", () => {
+    assert.equal(redactStorageError(""), "Unknown storage error");
+    assert.equal(redactStorageError("   \n\t\r\n  "), "Unknown storage error");
+    assert.equal(
+      redactStorageError("  Upload\n\tfailed   for   asset  "),
+      "Upload failed for asset",
+    );
+  });
+
+  it("caps output length to 160 characters after redaction", () => {
+    const long = `Storage error: ${"x".repeat(220)}`;
+    const out = redactStorageError(long);
+    assert.equal(out.length, 160);
+    assert.equal(out, long.slice(0, 160));
+
+    const longSecret = `{"token":"${"s".repeat(250)}"}`;
+    const redactedSecret = redactStorageError(longSecret);
+    assert.equal(redactedSecret, '{"token":[redacted]}');
+    assert.equal(redactedSecret.includes("sss"), false);
+
+    const straddling = `${"x".repeat(150)} token=supersecretvalue`;
+    const redactedStraddling = redactStorageError(straddling);
+    assert.equal(redactedStraddling, `${"x".repeat(150)} token=[re`);
+    assert.equal(redactedStraddling.includes("supersecret"), false);
+  });
+
+  it("redacts absolute URLs, /object/sign/ paths, and /storage/v1/ relative paths", () => {
+    const out = redactStorageError(
+      "Failed https://example.com/a?x=1 and /object/sign/bucket/a.png?t=1 and /storage/v1/object/sign/bucket/b.png?t=2",
+    );
+    assert.equal(
+      out,
+      "Failed [redacted-url] and [redacted-url] and [redacted-url]",
+    );
+  });
+
+  it("redacts raw, percent-encoded, and segment-encoded paths longest-first before URLs and userId", () => {
+    const prefix = "user_1/ref/my doc";
+    const longer = "user_1/ref/my doc/version-2.png";
+    const multiSpace = "user_1/ref/a  b.png";
+    const out = redactStorageError(
+      [
+        `longer=${longer}`,
+        `prefix=${prefix}`,
+        `enc=${encodeURIComponent(longer)}`,
+        `seg=${longer.split("/").map(encodeURIComponent).join("/")}`,
+        `multi=${multiSpace}`,
+        `owner=user_1`,
+      ].join(" "),
+      { paths: ["", prefix, longer, multiSpace], userId: "user_1" },
+    );
+    assert.equal(
+      out,
+      "longer=[redacted-path] prefix=[redacted-path] enc=[redacted-path] seg=[redacted-path] multi=[redacted-path] owner=[redacted-user]",
+    );
+    assert.equal(out.includes("version-2.png"), false);
+    assert.equal(out.includes("user_1"), false);
+
+    const spacePathInUrl = redactStorageError(
+      `Failed https://example.com/bucket/${longer}?token=secret and /storage/v1/object/sign/bucket/${longer}?token=secret`,
+      { paths: [longer] },
+    );
+    assert.equal(spacePathInUrl, "Failed [redacted-url] and [redacted-url]");
+    assert.equal(spacePathInUrl.includes("version-2.png"), false);
+  });
+
+  it("redacts userId while preserving surrounding text", () => {
+    const out = redactStorageError("Denied for owner user_owner_42 in bucket", {
+      userId: "user_owner_42",
+    });
+    assert.equal(out, "Denied for owner [redacted-user] in bucket");
+  });
+
+  it("redacts credential assignments across JSON, escaped JSON, quotes, colons, spaces, and escaped quotes", () => {
+    assert.equal(
+      redactStorageError(
+        '{"token":"abc123","x-amz-signature":"aws\\"escaped"}',
+      ),
+      '{"token":[redacted],"x-amz-signature":[redacted]}',
+    );
+    assert.equal(
+      redactStorageError(
+        'Failed: "{\\"token\\":\\"eyJsecret\\",\\"signature\\":\\"deadbeef\\"}"',
+      ),
+      'Failed: "{\\"token\\":[redacted],\\"signature\\":[redacted]}"',
+    );
+    assert.equal(
+      redactStorageError(
+        '{\\\\"token\\\\":\\\\"abc\\\\",\\\\"sig\\\\":\\\\"xyz\\\\"}',
+      ),
+      '{\\\\"token\\\\":[redacted],\\\\"sig\\\\":[redacted]}',
+    );
+    assert.equal(
+      redactStorageError(
+        'Failed: "{\\"token\\":\\"a\\\\\\"b\\",\\"signature\\":\\"c\\\\\\\\\\"}"',
+      ),
+      'Failed: "{\\"token\\":[redacted],\\"signature\\":[redacted]}"',
+    );
+    assert.equal(redactStorageError("token = eyJsecret"), "token = [redacted]");
+    assert.equal(redactStorageError("sig: deadbeef"), "sig: [redacted]");
+    assert.equal(
+      redactStorageError("'apikey': 'sk_live_secret'"),
+      "'apikey': [redacted]",
+    );
+    assert.equal(
+      redactStorageError('signature = "sig with space"'),
+      "signature = [redacted]",
+    );
+    assert.equal(
+      redactStorageError("X-Amz-Security-Token=tok123&ok=1"),
+      "X-Amz-Security-Token=[redacted]&ok=1",
+    );
+    assert.equal(
+      redactStorageError("token='it\\'s secret'"),
+      "token=[redacted]",
+    );
+    assert.equal(
+      redactStorageError('signature="unclosed secret value'),
+      "signature=[redacted]",
+    );
+    assert.equal(redactStorageError('token="secret\\'), "token=[redacted]");
+    assert.equal(
+      redactStorageError("token=https://example.com/a"),
+      "token=[redacted-url]",
+    );
+    assert.equal(
+      redactStorageError("token=[redacted]mysecret"),
+      "token=[redacted]",
+    );
+    assert.equal(
+      redactStorageError(redactStorageError('{"token":"abc"}')),
+      '{"token":[redacted]}',
+    );
+    assert.equal(
+      redactStorageError("design: clean assign=value"),
+      "design: clean assign=value",
+    );
+    const start = performance.now();
+    redactStorageError("x-amz-".repeat(10_000));
+    assert.ok(performance.now() - start < 200);
   });
 });
 
