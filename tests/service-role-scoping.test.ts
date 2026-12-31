@@ -268,6 +268,32 @@ describe("N1: signed storage URL error surfacing", () => {
     assert.match(encodedErr, /\[redacted-url\]/);
     assert.match(encodedErr, /signature=\[redacted\]/);
     assert.match(encodedErr, /apikey=\[redacted\]/);
+
+    // Cover quoted JSON keys/values, colon separators, spaced separators, and escaped quotes.
+    const assignmentErr = sanitizeStorageError(
+      '{"token":"tok_json_secret","x-amz-signature":"aws\\"escaped_secret"} token = tok_spaced sig: sig_colon \'apikey\': \'key_single\' signature = "sig with space"',
+    );
+    for (const leaked of [
+      "tok_json_secret",
+      "escaped_secret",
+      "aws",
+      "tok_spaced",
+      "sig_colon",
+      "key_single",
+      "sig with space",
+    ]) {
+      assert.equal(
+        assignmentErr.includes(leaked),
+        false,
+        `Expected "${leaked}" to be redacted from: ${assignmentErr}`,
+      );
+    }
+    assert.match(assignmentErr, /"token":\[redacted\]/);
+    assert.match(assignmentErr, /"x-amz-signature":\[redacted\]/);
+    assert.match(assignmentErr, /token = \[redacted\]/);
+    assert.match(assignmentErr, /sig: \[redacted\]/);
+    assert.match(assignmentErr, /'apikey': \[redacted\]/);
+    assert.match(assignmentErr, /signature = \[redacted\]/);
   });
 
   it("logs top-level createSignedUrls error without leaking paths or signed URLs", async () => {
@@ -877,14 +903,19 @@ describe("service-role user_id scoping guard", () => {
       }
     }
 
-    // Verify every direct DB .from("<table>") chain in non-repository route files scopes by user_id.
-    const routeFiles = [
-      "src/app/api/references/[id]/assets/route.ts",
-      "src/app/api/webhooks/clerk/route.ts",
-    ];
-    for (const routeFile of routeFiles) {
-      const src = readFileSync(routeFile, "utf8");
-      const matches = [...src.matchAll(/\??\.\s*from\s*\(\s*"([^"]+)"\s*\)/g)];
+    // Verify every direct DB .from("<table>") chain in non-repository route files
+    // scopes by the expected authenticated user identity (not just column name).
+    function assertRouteQueriesScoped(
+      src: string,
+      routeFile: string,
+      allowedUserIdExprs: ReadonlySet<string>,
+    ) {
+      const stripped = src
+        .replace(/\/\*[\s\S]*?\*\//g, "")
+        .replace(/(^|[^:])\/\/.*$/gm, "$1");
+      const matches = [
+        ...stripped.matchAll(/\??\.\s*from\s*\(\s*["']([^"']+)["']\s*\)/g),
+      ];
       assert.ok(
         matches.length > 0,
         `Expected DB .from() calls in ${routeFile}`,
@@ -896,20 +927,84 @@ describe("service-role user_id scoping guard", () => {
           `Unexpected uncategorized table "${table}" in ${routeFile}`,
         );
         const start = match.index ?? 0;
-        const statementEnd = src.indexOf(";", start);
-        const chain = src.slice(
+        const statementEnd = stripped.indexOf(";", start);
+        const chain = stripped.slice(
           start,
           statementEnd === -1 ? undefined : statementEnd,
         );
-        const isInsertScoped =
-          /\.insert\s*\(/.test(chain) && /\buser_id\s*:/.test(chain);
-        const isEqScoped = /\.eq\s*\(\s*"user_id"\s*,/.test(chain);
+        const insertMatches = [
+          ...chain.matchAll(
+            /\.insert\s*\(\s*\{[\s\S]*?\buser_id\s*:\s*([^,\n}]+)/g,
+          ),
+        ].map((m) => m[1].trim());
+        const eqMatches = [
+          ...chain.matchAll(/\.eq\s*\(\s*["']user_id["']\s*,\s*([^,\n)]+)/g),
+        ].map((m) => m[1].trim());
+        const hasValidInsert = insertMatches.some((expr) =>
+          allowedUserIdExprs.has(expr),
+        );
+        const hasValidEq = eqMatches.some((expr) =>
+          allowedUserIdExprs.has(expr),
+        );
         assert.equal(
-          isInsertScoped || isEqScoped,
+          hasValidInsert || hasValidEq,
           true,
-          `DB query on "${table}" in ${routeFile} must scope by user_id:\n${chain}`,
+          `DB query on "${table}" in ${routeFile} must scope user_id to ${[...allowedUserIdExprs].join(" | ")}:\n${chain}`,
         );
       }
+    }
+
+    // Negative controls: mismatched filter/insert identities must be rejected.
+    assert.throws(() =>
+      assertRouteQueriesScoped(
+        'await supabase.from("references").select("id").eq("user_id", "user_other");',
+        "negative-control-eq.ts",
+        new Set(["auth.userId"]),
+      ),
+    );
+    assert.throws(() =>
+      assertRouteQueriesScoped(
+        'await supabase.from("references").select("id").eq("user_id", otherUserId);',
+        "negative-control-var.ts",
+        new Set(["auth.userId"]),
+      ),
+    );
+    assert.throws(() =>
+      assertRouteQueriesScoped(
+        'await supabase.from("reference_assets").insert({ reference_id: id, user_id: "user_other" });',
+        "negative-control-insert.ts",
+        new Set(["params.userId"]),
+      ),
+    );
+
+    const routeExpectations: { file: string; allowed: string[] }[] = [
+      {
+        file: "src/app/api/references/[id]/assets/route.ts",
+        allowed: ["auth.userId", "params.userId"],
+      },
+      {
+        file: "src/app/api/webhooks/clerk/route.ts",
+        allowed: ["userId"],
+      },
+    ];
+    for (const { file, allowed } of routeExpectations) {
+      const src = readFileSync(file, "utf8");
+      assertRouteQueriesScoped(src, file, new Set(allowed));
+    }
+
+    // Ensure every caller of recordAssetAndRespond passes auth.userId.
+    const assetsSrc = readFileSync(
+      "src/app/api/references/[id]/assets/route.ts",
+      "utf8",
+    );
+    const assetHelperCalls = [
+      ...assetsSrc.matchAll(
+        /(?<!function\s+)recordAssetAndRespond\s*\([\s\S]*?\}\s*\);/g,
+      ),
+    ];
+    assert.equal(assetHelperCalls.length, 2);
+    for (const call of assetHelperCalls) {
+      assert.match(call[0], /\buserId:\s*auth\.userId\b/);
     }
   });
 });

@@ -268,8 +268,8 @@ export function sanitizeStorageError(
   }
 
   cleaned = cleaned.replace(
-    /\b(token|signature|sig|apikey|x-amz-[a-z-]+)=[^\s&;,]+/gi,
-    "$1=[redacted]",
+    /(["']?)\b(token|signature|sig|apikey|x-amz-[a-z-]+)\1(\s*[:=]\s*)(?:(["'])(?:\\.|(?!\4).)*\4|[^\s&;,}]+)/gi,
+    "$1$2$1$3[redacted]",
   );
 
   return cleaned.slice(0, 160);
