@@ -1,0 +1,451 @@
+name: mymodels
+run-name: mymodels [${{ inputs.hostname || 'steal-lfm3' }}]
+
+on:
+  workflow_dispatch:
+    inputs:
+      hostname:
+        description: Tailscale MagicDNS hostname (alphanumeric and dashes, 1-48 chars)
+        required: false
+        default: steal-lfm3
+      tag:
+        description: Tailscale ACL tag when using OAuth client credentials
+        required: false
+        default: tag:steal-ai
+      enable_funnel:
+        description: Expose publicly via Tailscale Funnel (requires LLAMA_API_KEY secret)
+        required: false
+        type: boolean
+        default: false
+      run_minutes:
+        description: Minutes to keep the server running before chaining the next run (1-300)
+        required: false
+        default: "300"
+      ctx_size:
+        description: llama-server context window (2048-32768)
+        required: false
+        default: "8192"
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: mymodels-${{ inputs.hostname || 'steal-lfm3' }}
+  cancel-in-progress: true
+
+env:
+  LLAMA_CPP_TAG: b13852
+  LLAMA_CPP_SHA256: 62927c0cfcea705df8f2186c2ccf180957b825a90ab811f158c3c24f7a341894
+  LFM3_REPO: LiquidAI/LFM3-Omni-2B-GGUF
+  LFM3_REV: d508b88f08a5b4286f2d2805a6a8d69a0ff44c72
+  LFM3_MODEL: LFM3-Omni-2B-Q4_K_M.gguf
+  LFM3_MODEL_SHA256: 9f8d30e9d4fd7a9349d586e077988229b3ca0a0e4ad730897563d1eccc9893e2
+  LFM3_MMPROJ: mmproj-LFM3-Omni-2B-Q8_0.gguf
+  LFM3_MMPROJ_SHA256: 8a25f9d1931244429de404fccacfb7fb933970a36aa5688d2f5069f29c6b27b1
+  LLAMA_PORT: "8080"
+  TS_HOSTNAME: ${{ inputs.hostname || 'steal-lfm3' }}
+  TS_TAG: ${{ inputs.tag || 'tag:steal-ai' }}
+  TS_STATEDIR: ${{ runner.temp }}/tailscale-state
+  TS_CERT_CACHE_DIR: ${{ runner.temp }}/ts-certs-enc
+  ENABLE_FUNNEL: ${{ (inputs.enable_funnel == true || inputs.enable_funnel == 'true') && 'true' || 'false' }}
+  RUN_MINUTES: ${{ inputs.run_minutes || '300' }}
+  CTX_SIZE: ${{ inputs.ctx_size || '8192' }}
+
+jobs:
+  serve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - name: Validate inputs and required secrets
+        id: validate
+        env:
+          TS_OAUTH_CLIENT_ID: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          TS_OAUTH_SECRET: ${{ secrets.TS_OAUTH_SECRET }}
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+          TS_CERT_CACHE_KEY: ${{ secrets.TS_CERT_CACHE_KEY }}
+          LLAMA_API_KEY: ${{ secrets.LLAMA_API_KEY }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$TS_HOSTNAME" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,46}[a-zA-Z0-9])?$ ]]; then
+            echo "::error::Invalid hostname (allowed: DNS label, alphanumeric and dashes, cannot start/end with '-', max 48 chars)."
+            exit 1
+          fi
+          if ! [[ "$TS_TAG" =~ ^tag:[a-zA-Z0-9_-]{1,64}$ ]]; then
+            echo "::error::Invalid Tailscale tag (expected tag:<name>)."
+            exit 1
+          fi
+          if ! [[ "$RUN_MINUTES" =~ ^[0-9]+$ ]]; then
+            echo "::error::run_minutes must be an integer."
+            exit 1
+          fi
+          if ! [[ "$CTX_SIZE" =~ ^[0-9]+$ ]]; then
+            echo "::error::ctx_size must be an integer."
+            exit 1
+          fi
+          HOLD_MIN=$(python3 -c "import os; print(min(300, max(1, int(os.environ['RUN_MINUTES']))))")
+          CTX=$(python3 -c "import os; print(min(32768, max(2048, int(os.environ['CTX_SIZE']))))")
+          echo "hold_minutes=${HOLD_MIN}" >> "$GITHUB_OUTPUT"
+          echo "ctx_size=${CTX}" >> "$GITHUB_OUTPUT"
+
+          if [ -n "${TS_OAUTH_CLIENT_ID:-}" ] && [ -n "${TS_OAUTH_SECRET:-}" ]; then
+            echo "auth_mode=oauth" >> "$GITHUB_OUTPUT"
+          elif [ -n "${TS_AUTHKEY:-}" ]; then
+            echo "::warning::Using TS_AUTHKEY; ensure the key is ephemeral and tagged appropriately in Tailscale (OAuth client credentials are recommended)."
+            echo "auth_mode=authkey" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Set TS_OAUTH_CLIENT_ID + TS_OAUTH_SECRET (recommended) or TS_AUTHKEY in repository Actions secrets."
+            exit 1
+          fi
+
+          if [ -n "${LLAMA_API_KEY:-}" ]; then
+            KEY_CHECK=$(python3 - <<'PY'
+          import os
+          k = os.environ["LLAMA_API_KEY"]
+          if not k.strip() or any(ch.isspace() for ch in k) or k.startswith("#"):
+              raise SystemExit(1)
+          PY
+            ) || {
+              echo "::error::LLAMA_API_KEY must be a single non-empty token without whitespace or a leading '#'."
+              exit 1
+            }
+            unset KEY_CHECK
+            echo "has_api_key=true" >> "$GITHUB_OUTPUT"
+          elif [ "$ENABLE_FUNNEL" = "true" ]; then
+            echo "::error::LLAMA_API_KEY secret is required when enable_funnel=true (refusing to expose an unauthenticated public endpoint)."
+            exit 1
+          else
+            echo "::warning::LLAMA_API_KEY is not set; endpoint will rely strictly on private Tailscale tailnet ACLs."
+            echo "has_api_key=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ -n "${TS_CERT_CACHE_KEY:-}" ]; then
+            echo "has_cert_key=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::TS_CERT_CACHE_KEY secret is not set; encrypted Tailscale TLS cert caching is disabled (repeated runs may hit Let's Encrypt duplicate-cert rate limits)."
+            echo "has_cert_key=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Restore encrypted Tailscale certs cache
+        if: ${{ steps.validate.outputs.has_cert_key == 'true' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.TS_CERT_CACHE_DIR }}
+          key: ts-certs-enc-${{ env.TS_HOSTNAME }}-${{ github.run_id }}
+          restore-keys: |
+            ts-certs-enc-${{ env.TS_HOSTNAME }}-
+
+      - name: Decrypt cached Tailscale TLS certificates into statedir
+        id: cert_restore
+        if: ${{ steps.validate.outputs.has_cert_key == 'true' }}
+        env:
+          TS_CERT_CACHE_KEY: ${{ secrets.TS_CERT_CACHE_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$TS_STATEDIR" "$TS_CERT_CACHE_DIR"
+          chmod 700 "$TS_STATEDIR" "$TS_CERT_CACHE_DIR"
+          ENC_FILE="${TS_CERT_CACHE_DIR}/certs.tar.gz.enc"
+          PRE_SHA=""
+          if [ -f "$ENC_FILE" ]; then
+            if openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
+              -pass env:TS_CERT_CACHE_KEY \
+              -in "$ENC_FILE" | tar -xz --no-same-owner -C "$TS_STATEDIR"; then
+              if [ -d "${TS_STATEDIR}/certs" ]; then
+                chmod 700 "${TS_STATEDIR}/certs"
+                find "${TS_STATEDIR}/certs" -type f -exec chmod 600 {} +
+                PRE_SHA=$(cd "${TS_STATEDIR}/certs" && find . -type f | sort | xargs -r sha256sum | sha256sum | awk '{print $1}')
+                echo "Restored encrypted Tailscale TLS certs (sha=${PRE_SHA:0:12})."
+              fi
+            else
+              echo "::warning::Failed to decrypt cached Tailscale certs (wrong TS_CERT_CACHE_KEY or corrupt archive); starting fresh."
+              rm -rf "${TS_STATEDIR}/certs"
+            fi
+          else
+            echo "No cached encrypted Tailscale certs found for hostname=${TS_HOSTNAME}."
+          fi
+          echo "pre_sha=${PRE_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Install ffmpeg and poppler-utils
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg poppler-utils
+          ffmpeg -version | head -n 1
+          pdftotext -v 2>&1 | head -n 1 || true
+
+      - name: Connect Tailscale (OAuth)
+        if: ${{ steps.validate.outputs.auth_mode == 'oauth' }}
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: ${{ env.TS_TAG }}
+          hostname: ${{ env.TS_HOSTNAME }}
+          statedir: ${{ env.TS_STATEDIR }}
+          timeout: 2m
+
+      - name: Connect Tailscale (Auth key)
+        if: ${{ steps.validate.outputs.auth_mode == 'authkey' }}
+        uses: tailscale/github-action@v4
+        with:
+          authkey: ${{ secrets.TS_AUTHKEY }}
+          hostname: ${{ env.TS_HOSTNAME }}
+          statedir: ${{ env.TS_STATEDIR }}
+          timeout: 2m
+
+      - name: Cache LFM3-Omni-2B GGUF weights
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/lfm3-models
+          key: lfm3-omni-2b-${{ env.LFM3_REV }}-${{ env.LFM3_MODEL_SHA256 }}-${{ env.LFM3_MMPROJ_SHA256 }}
+
+      - name: Download and SHA-256 verify llama.cpp and LFM3-Omni-2B
+        run: |
+          set -euo pipefail
+          MDIR="${RUNNER_TEMP}/lfm3-models"
+          BDIR="${RUNNER_TEMP}/llama-bin"
+          mkdir -p "$MDIR" "$BDIR"
+
+          ensure_model_file() {
+            local fname="$1"
+            local expected_sha="$2"
+            local target="${MDIR}/${fname}"
+            if [ -f "$target" ] && ! echo "${expected_sha}  ${target}" | sha256sum -c - >/dev/null 2>&1; then
+              echo "::warning::Cached ${fname} failed SHA-256 verification; re-downloading."
+              rm -f "$target"
+            fi
+            if [ ! -f "$target" ]; then
+              curl -fL --retry 3 --proto '=https' --proto-redir '=https' \
+                -o "${target}.part" \
+                "https://huggingface.co/${LFM3_REPO}/resolve/${LFM3_REV}/${fname}"
+              mv "${target}.part" "$target"
+            fi
+            echo "${expected_sha}  ${target}" | sha256sum -c -
+          }
+
+          ensure_model_file "$LFM3_MODEL" "$LFM3_MODEL_SHA256"
+          ensure_model_file "$LFM3_MMPROJ" "$LFM3_MMPROJ_SHA256"
+
+          ARCHIVE="${RUNNER_TEMP}/llama-${LLAMA_CPP_TAG}-bin-ubuntu-x64.tar.gz"
+          curl -fL --retry 3 --proto '=https' --proto-redir '=https' \
+            -o "$ARCHIVE" \
+            "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_CPP_TAG}/llama-${LLAMA_CPP_TAG}-bin-ubuntu-x64.tar.gz"
+          echo "${LLAMA_CPP_SHA256}  ${ARCHIVE}" | sha256sum -c -
+          tar -xzf "$ARCHIVE" -C "$BDIR" --strip-components=1
+          rm -f "$ARCHIVE"
+
+          LD_LIBRARY_PATH="$BDIR" "$BDIR/llama-server" --version 2>&1 | head -n 3
+
+      - name: Start OpenAI-compatible llama-server on loopback
+        env:
+          LLAMA_API_KEY: ${{ secrets.LLAMA_API_KEY }}
+          HAS_API_KEY: ${{ steps.validate.outputs.has_api_key }}
+          CTX: ${{ steps.validate.outputs.ctx_size }}
+        run: |
+          set -euo pipefail
+          MDIR="${RUNNER_TEMP}/lfm3-models"
+          BDIR="${RUNNER_TEMP}/llama-bin"
+          THREADS=$(nproc)
+          KEY_ARGS=()
+          if [ "$HAS_API_KEY" = "true" ]; then
+            umask 077
+            printf '%s\n' "$LLAMA_API_KEY" > "${RUNNER_TEMP}/llama-api-key"
+            chmod 600 "${RUNNER_TEMP}/llama-api-key"
+            KEY_ARGS=(--api-key-file "${RUNNER_TEMP}/llama-api-key")
+          fi
+          env -u LLAMA_API_KEY LD_LIBRARY_PATH="$BDIR" nohup "$BDIR/llama-server" \
+            --host 127.0.0.1 \
+            --port "$LLAMA_PORT" \
+            -m "$MDIR/$LFM3_MODEL" \
+            --mmproj "$MDIR/$LFM3_MMPROJ" \
+            -c "$CTX" \
+            -t "$THREADS" \
+            --reasoning off \
+            --jinja \
+            --alias lfm3-omni-2b \
+            "${KEY_ARGS[@]}" \
+            > "${RUNNER_TEMP}/llama-server.log" 2>&1 &
+          LPID=$!
+          echo "$LPID" > "${RUNNER_TEMP}/llama-server.pid"
+
+          for i in $(seq 1 45); do
+            if ! kill -0 "$LPID" 2>/dev/null; then
+              echo "::error::llama-server exited during startup."
+              tail -n 50 "${RUNNER_TEMP}/llama-server.log" || true
+              exit 1
+            fi
+            if curl -sf "http://127.0.0.1:${LLAMA_PORT}/health" >/dev/null; then
+              echo "llama-server ready on 127.0.0.1:${LLAMA_PORT} (threads=${THREADS}, ctx=${CTX})"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::llama-server failed to become healthy."
+          tail -n 50 "${RUNNER_TEMP}/llama-server.log" || true
+          exit 1
+
+      - name: Start Tailscale HTTPS tunnel
+        id: tunnel
+        env:
+          HOLD_MIN: ${{ steps.validate.outputs.hold_minutes }}
+        run: |
+          set -euo pipefail
+          if [ "$ENABLE_FUNNEL" = "true" ]; then
+            MODE="funnel"
+            sudo tailscale funnel --bg --https=443 "http://127.0.0.1:${LLAMA_PORT}"
+          else
+            MODE="serve"
+            sudo tailscale serve --bg --https=443 "http://127.0.0.1:${LLAMA_PORT}"
+          fi
+          DNS_NAME=$(sudo tailscale status --json | python3 -c "import json,sys; print((json.load(sys.stdin).get('Self',{}).get('DNSName','') or '').rstrip('.'))")
+          if [ -z "$DNS_NAME" ]; then
+            echo "::error::Could not determine Tailscale MagicDNS name (ensure MagicDNS and HTTPS certs are enabled in your tailnet)."
+            exit 1
+          fi
+          BASE_URL="https://${DNS_NAME}/v1"
+          echo "base_url=${BASE_URL}" >> "$GITHUB_OUTPUT"
+          echo "dns_name=${DNS_NAME}" >> "$GITHUB_OUTPUT"
+          echo "mode=${MODE}" >> "$GITHUB_OUTPUT"
+          echo "Tailscale ${MODE} active: ${BASE_URL}"
+
+          # Ensure tailscaled has materialized and cached the TLS cert inside TS_STATEDIR/certs
+          # before the encrypted cache step runs (serve provisions lazily on first TLS handshake).
+          TMP_CRT="${RUNNER_TEMP}/ts-cert-warm.crt"
+          TMP_KEY="${RUNNER_TEMP}/ts-cert-warm.key"
+          if sudo tailscale cert --min-validity=24h --cert-file="$TMP_CRT" --key-file="$TMP_KEY" "$DNS_NAME"; then
+            sudo mkdir -p "${TS_STATEDIR}/certs"
+            if [ ! -s "${TS_STATEDIR}/certs/${DNS_NAME}.crt" ] || [ ! -s "${TS_STATEDIR}/certs/${DNS_NAME}.key" ]; then
+              sudo cp "$TMP_CRT" "${TS_STATEDIR}/certs/${DNS_NAME}.crt"
+              sudo cp "$TMP_KEY" "${TS_STATEDIR}/certs/${DNS_NAME}.key"
+              sudo chmod 700 "${TS_STATEDIR}/certs"
+              sudo chmod 600 "${TS_STATEDIR}/certs/${DNS_NAME}.crt" "${TS_STATEDIR}/certs/${DNS_NAME}.key"
+            fi
+          else
+            echo "::warning::tailscale cert warm-up failed; continuing (verify HTTPS Certificates are enabled in Tailscale)."
+          fi
+          sudo rm -f "$TMP_CRT" "$TMP_KEY"
+
+          {
+            echo "### LFM3-Omni-2B OpenAI-Compatible Endpoint"
+            echo ""
+            echo "- **Base URL:** \`${BASE_URL}\`"
+            echo "- **Model:** \`lfm3-omni-2b\`"
+            echo "- **Exposure:** Tailscale \`${MODE}\` (\`https://443 -> http://127.0.0.1:${LLAMA_PORT}\`)"
+            echo "- **Auth:** $( [ "$ENABLE_FUNNEL" = "true" ] || [ -f "${RUNNER_TEMP}/llama-api-key" ] && echo 'Bearer `LLAMA_API_KEY` required' || echo 'Private tailnet ACL only (no API key set)' )"
+            echo "- **Duration:** ${HOLD_MIN} minute(s)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Encrypt Tailscale TLS certificates for cache
+        id: cert_pack
+        if: ${{ always() && steps.validate.outputs.has_cert_key == 'true' }}
+        env:
+          TS_CERT_CACHE_KEY: ${{ secrets.TS_CERT_CACHE_KEY }}
+          PRE_SHA: ${{ steps.cert_restore.outputs.pre_sha }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if ! sudo test -d "${TS_STATEDIR}/certs"; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "No Tailscale certs directory found; skipping encrypted save."
+            exit 0
+          fi
+          # Only copy cert/key material (never tailscaled.state node identity keys).
+          STAGING=$(mktemp -d)
+          trap 'rm -rf -- "$STAGING"' EXIT
+          mkdir -p "${STAGING}/certs" "$TS_CERT_CACHE_DIR"
+          chmod 700 "$STAGING" "${STAGING}/certs" "$TS_CERT_CACHE_DIR"
+          sudo cp -a "${TS_STATEDIR}/certs/." "${STAGING}/certs/"
+          sudo chown -R "$(id -u):$(id -g)" "${STAGING}/certs"
+          find "${STAGING}/certs" -type f -exec chmod 600 {} +
+          FILE_COUNT=$(find "${STAGING}/certs" -type f | wc -l)
+          if [ "$FILE_COUNT" -eq 0 ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Tailscale certs directory is empty; skipping encrypted save."
+            exit 0
+          fi
+          POST_SHA=$(cd "${STAGING}/certs" && find . -type f | sort | xargs sha256sum | sha256sum | awk '{print $1}')
+          if [ -n "${PRE_SHA:-}" ] && [ "$POST_SHA" = "$PRE_SHA" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Tailscale certs unchanged (sha=${POST_SHA:0:12}); reusing existing encrypted cache."
+            exit 0
+          fi
+          tar -czf - -C "$STAGING" certs | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 \
+            -pass env:TS_CERT_CACHE_KEY \
+            -out "${TS_CERT_CACHE_DIR}/certs.tar.gz.enc.part"
+          mv "${TS_CERT_CACHE_DIR}/certs.tar.gz.enc.part" "${TS_CERT_CACHE_DIR}/certs.tar.gz.enc"
+          chmod 600 "${TS_CERT_CACHE_DIR}/certs.tar.gz.enc"
+          echo "post_sha=${POST_SHA}" >> "$GITHUB_OUTPUT"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "Encrypted ${FILE_COUNT} Tailscale cert file(s) (sha=${POST_SHA:0:12})."
+
+      - name: Save encrypted Tailscale certs cache
+        if: ${{ always() && steps.cert_pack.outputs.changed == 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.TS_CERT_CACHE_DIR }}
+          key: ts-certs-enc-${{ env.TS_HOSTNAME }}-${{ steps.cert_pack.outputs.post_sha }}
+
+      - name: Keep tunnel and server alive
+        env:
+          HOLD_MIN: ${{ steps.validate.outputs.hold_minutes }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ELAPSED=0
+          FAILS=0
+          LIMIT=$((HOLD_MIN * 60))
+          while [ "$ELAPSED" -lt "$LIMIT" ]; do
+            STEP=$((LIMIT - ELAPSED))
+            if [ "$STEP" -gt 60 ]; then STEP=60; fi
+            sleep "$STEP"
+            ELAPSED=$((ELAPSED + STEP))
+            if [ -f "${RUNNER_TEMP}/llama-server.pid" ]; then
+              LPID=$(cat "${RUNNER_TEMP}/llama-server.pid")
+              if ! kill -0 "$LPID" 2>/dev/null; then
+                echo "::error::llama-server exited unexpectedly."
+                tail -n 40 "${RUNNER_TEMP}/llama-server.log" || true
+                exit 1
+              fi
+            fi
+            if ! curl -sf --max-time 10 "http://127.0.0.1:${LLAMA_PORT}/health" >/dev/null; then
+              FAILS=$((FAILS + 1))
+              echo "::warning::llama-server /health check failed (${FAILS}/3)."
+              if [ "$FAILS" -ge 3 ]; then
+                echo "::error::llama-server /health check failed 3 consecutive times."
+                tail -n 40 "${RUNNER_TEMP}/llama-server.log" || true
+                exit 1
+              fi
+            else
+              FAILS=0
+            fi
+          done
+          echo "Completed ${HOLD_MIN}-minute hold window cleanly; dispatching the next mymodels run."
+          gh workflow run mymodels.yml \
+            --repo "$GITHUB_REPOSITORY" \
+            --ref main \
+            -f "hostname=${TS_HOSTNAME}" \
+            -f "tag=${TS_TAG}" \
+            -f "enable_funnel=${ENABLE_FUNNEL}" \
+            -f "ctx_size=${CTX_SIZE}" \
+            -f "run_minutes=${HOLD_MIN}"
+          echo "Next mymodels run dispatched; concurrency will replace this run."
+
+      - name: Teardown tunnel and server
+        if: always()
+        run: |
+          set -euo pipefail
+          sudo tailscale serve reset >/dev/null 2>&1 || true
+          if [ -f "${RUNNER_TEMP}/llama-server.pid" ]; then
+            LPID=$(cat "${RUNNER_TEMP}/llama-server.pid" || true)
+            if [ -n "$LPID" ] && kill -0 "$LPID" 2>/dev/null; then
+              kill "$LPID" 2>/dev/null || true
+              for i in $(seq 1 10); do
+                kill -0 "$LPID" 2>/dev/null || break
+                sleep 1
+              done
+              kill -9 "$LPID" 2>/dev/null || true
+            fi
+          fi
+          rm -f "${RUNNER_TEMP}/llama-api-key" "${RUNNER_TEMP}/llama-server.pid" "${RUNNER_TEMP}/ts-cert-warm.crt" "${RUNNER_TEMP}/ts-cert-warm.key"
+          sudo rm -rf "${TS_STATEDIR}/certs" "${TS_CERT_CACHE_DIR}"
