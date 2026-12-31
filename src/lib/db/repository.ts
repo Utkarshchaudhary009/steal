@@ -8,7 +8,12 @@ import type {
   SearchMatch,
   UserPreferences,
 } from "../types.ts";
-import { isSafeUserAssetPath, STEAL_ASSETS_BUCKET } from "../uploads.ts";
+import {
+  isSafeUserAssetPath,
+  redactStorageError,
+  SIGNED_ASSET_URL_TTL_SECONDS,
+  STEAL_ASSETS_BUCKET,
+} from "../uploads.ts";
 import {
   isUuid,
   type ValidCollectionInput,
@@ -28,8 +33,36 @@ import {
   type TranscriptRow,
 } from "./mappers.ts";
 
-const SIGNED_URL_TTL_SECONDS = 60 * 15;
 const MAX_SEARCH_QUERY_LENGTH = 200;
+
+export async function createSignedAssetUrl(
+  supabase: SupabaseClient,
+  storagePath: string,
+  assetId: string,
+  userId: string,
+): Promise<string | undefined> {
+  const { data, error } = await supabase.storage
+    .from(STEAL_ASSETS_BUCKET)
+    .createSignedUrl(storagePath, SIGNED_ASSET_URL_TTL_SECONDS);
+  if (error || !data?.signedUrl) {
+    console.error("[steal] Failed to sign asset URL", {
+      bucket: STEAL_ASSETS_BUCKET,
+      assetId,
+      code:
+        error && "statusCode" in error && error.statusCode !== undefined
+          ? error.statusCode
+          : undefined,
+      message: error
+        ? redactStorageError(error.message, {
+            userId,
+            paths: [storagePath],
+          })
+        : "Missing signed URL",
+    });
+    return undefined;
+  }
+  return data.signedUrl;
+}
 
 export type RepositoryAuthOptions = {
   /**
@@ -367,15 +400,47 @@ async function hydrateReferences(
     await Promise.all(
       [...byBucket.entries()].map(async ([bucket, list]) => {
         const paths = list.map((a) => a.storage_path);
-        const { data } = await supabase.storage
+        const { data, error } = await supabase.storage
           .from(bucket)
-          .createSignedUrls(paths, SIGNED_URL_TTL_SECONDS);
+          .createSignedUrls(paths, SIGNED_ASSET_URL_TTL_SECONDS);
+        if (error) {
+          console.error("[steal] Failed to sign storage URLs", {
+            bucket,
+            count: paths.length,
+            code:
+              "statusCode" in error && error.statusCode !== undefined
+                ? error.statusCode
+                : undefined,
+            message: redactStorageError(error.message, { userId, paths }),
+          });
+          return;
+        }
         if (!data) return;
+        let failedCount = 0;
+        const sampleErrors: string[] = [];
         data.forEach((entry, idx) => {
-          if (entry.signedUrl && list[idx]) {
-            signedUrls[list[idx].id] = entry.signedUrl;
+          const asset = list[idx];
+          if (entry.error || !entry.signedUrl) {
+            failedCount += 1;
+            if (entry.error && sampleErrors.length < 3) {
+              sampleErrors.push(
+                redactStorageError(entry.error, { userId, paths }),
+              );
+            }
+            return;
+          }
+          if (asset) {
+            signedUrls[asset.id] = entry.signedUrl;
           }
         });
+        if (failedCount > 0) {
+          console.error("[steal] Some storage URLs failed to sign", {
+            bucket,
+            failedCount,
+            totalCount: list.length,
+            errors: sampleErrors,
+          });
+        }
       }),
     );
   }
