@@ -482,6 +482,26 @@ pub fn validate_rm_target_count(positional_len: u64) -> Result<(), str> {
     .Ok(())
 }
 
+pub fn find_unsorted_collection_id(cols: std.json.Value) -> Option<str> {
+    if !cols.is_array() { return .None }
+    let i: u64 = 0u64
+    while i < cols.len() {
+        match steal_cli.jsonutil.at_opt(cols, i) {
+            .Some(c) => {
+                if c.is_object() && steal_cli.jsonutil.str_or_empty(c, "systemKey") == "unsorted" {
+                    let cid: str = steal_cli.jsonutil.str_or_empty(c, "id").trim().clone()
+                    if cid.len() > 0u64 {
+                        return .Some(cid)
+                    }
+                }
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+    .None
+}
+
 priv fn resolve_collection_id(cfg: steal_cli.config.ResolvedConfig, selector: str) -> Result<str, CmdResult> needs { std.sys.Fs, std.sys.Process } {
     let sel: str = match validate_collection_selector(selector) {
         .Ok(s) => s,
@@ -495,21 +515,15 @@ priv fn resolve_collection_id(cfg: steal_cli.config.ResolvedConfig, selector: st
     let sel_low: str = to_lower_ascii(sel)
     if sel_low == "unsorted" {
         let cols: std.json.Value = fetch_collections(cfg)?
-        if cols.is_array() {
-            let i: u64 = 0u64
-            while i < cols.len() {
-                match steal_cli.jsonutil.at_opt(cols, i) {
-                    .Some(c) => {
-                        if steal_cli.jsonutil.str_or_empty(c, "systemKey") == "unsorted" {
-                            return .Ok(steal_cli.jsonutil.str_or_empty(c, "id"))
-                        }
-                    },
-                    .None => (),
-                }
-                i += 1u64
-            }
+        match find_unsorted_collection_id(cols) {
+            .Some(cid) => return .Ok(cid),
+            .None => return .Err(err_result(
+                steal_cli.http.EXIT_NOT_FOUND,
+                "collection_not_found",
+                "Collection '${sel}' not found",
+                "List collections with `steal collections`.",
+            )),
         }
-        return .Ok("unsorted")
     }
     if steal_cli.url_guard.is_uuid(sel) {
         return .Ok(sel_low)
@@ -2701,4 +2715,105 @@ test "build_references_url encodes server-side filters and offset" {
     assert build_references_url("https://steal.example.com", 50u64, "all", "unsorted", 0u64) == "https://steal.example.com/api/references?limit=50"
     assert build_references_url("https://steal.example.com", 100u64, "video", "11111111-2222-3333-4444-555555555555", 0u64) == "https://steal.example.com/api/references?limit=100&kind=video&collectionId=11111111-2222-3333-4444-555555555555"
     assert build_references_url("https://steal.example.com", 10u64, "note", "col id&x=1", 40u64) == "https://steal.example.com/api/references?limit=10&offset=40&kind=note&collectionId=col%20id%26x%3D1"
+}
+
+test "find_unsorted_collection_id returns valid id or None" {
+    let with_unsorted: std.json.Value = match steal_cli.jsonutil.parse("[{\"id\":\"col-design\",\"systemKey\":null},{\"id\":\"col-unsorted\",\"systemKey\":\"unsorted\"}]") {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert find_unsorted_collection_id(with_unsorted) == .Some("col-unsorted")
+
+    let missing_unsorted: std.json.Value = match steal_cli.jsonutil.parse("[{\"id\":\"col-design\",\"name\":\"Design\"},{\"id\":\"col-other\",\"systemKey\":\"inbox\"}]") {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert find_unsorted_collection_id(missing_unsorted) == .None
+
+    let empty_array: std.json.Value = match steal_cli.jsonutil.parse("[]") {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert find_unsorted_collection_id(empty_array) == .None
+
+    let not_array: std.json.Value = match steal_cli.jsonutil.parse("{\"systemKey\":\"unsorted\",\"id\":\"col-unsorted\"}") {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert find_unsorted_collection_id(not_array) == .None
+
+    let empty_id: std.json.Value = match steal_cli.jsonutil.parse("[{\"id\":\"\",\"systemKey\":\"unsorted\"}]") {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert find_unsorted_collection_id(empty_id) == .None
+
+    let whitespace_id: std.json.Value = match steal_cli.jsonutil.parse("[{\"id\":\"   \",\"systemKey\":\"unsorted\"}]") {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert find_unsorted_collection_id(whitespace_id) == .None
+
+    let missing_id: std.json.Value = match steal_cli.jsonutil.parse("[{\"systemKey\":\"unsorted\"}]") {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert find_unsorted_collection_id(missing_id) == .None
+
+    let skip_empty_then_valid: std.json.Value = match steal_cli.jsonutil.parse("[{\"id\":\"\",\"systemKey\":\"unsorted\"},{\"id\":\"col-real\",\"systemKey\":\"unsorted\"}]") {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert find_unsorted_collection_id(skip_empty_then_valid) == .Some("col-real")
+
+    let non_object_elements: std.json.Value = match steal_cli.jsonutil.parse("[null,123,\"unsorted\",[],{\"id\":\"  col-trimmed  \",\"systemKey\":\"unsorted\"}]") {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert find_unsorted_collection_id(non_object_elements) == .Some("col-trimmed")
+
+    let non_string_id: std.json.Value = match steal_cli.jsonutil.parse("[{\"id\":42,\"systemKey\":\"unsorted\"}]") {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert find_unsorted_collection_id(non_string_id) == .None
+
+    let null_cols: std.json.Value = match steal_cli.jsonutil.parse("null") {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert find_unsorted_collection_id(null_cols) == .None
 }
