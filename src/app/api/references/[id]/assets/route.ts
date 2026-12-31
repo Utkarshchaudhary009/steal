@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { NextResponse } from "next/server";
+import { createSignedAssetUrl } from "@/lib/db/repository";
 import { requireAuthenticatedSupabase } from "@/lib/supabase/api-auth";
 import {
   buildAssetStoragePath,
@@ -10,7 +11,6 @@ import {
   parseAssetCompleteBody,
   parseAssetPrepareBody,
   parseDurationSec,
-  SIGNED_ASSET_URL_TTL_SECONDS,
   STEAL_ASSETS_BUCKET,
   sanitizeAssetFilename,
 } from "@/lib/uploads";
@@ -29,18 +29,16 @@ type InsertedAsset = {
 
 async function formatAssetResponse(
   supabase: SupabaseClient,
+  userId: string,
   row: InsertedAsset,
   safeName: string,
   status: number,
 ) {
   const normalized = normalizeAssetMime(row.mime_type);
-  let signedUrl: string | undefined;
-  if (normalized.isImage || normalized.isAudio) {
-    const { data: signed } = await supabase.storage
-      .from(STEAL_ASSETS_BUCKET)
-      .createSignedUrl(row.storage_path, SIGNED_ASSET_URL_TTL_SECONDS);
-    signedUrl = signed?.signedUrl;
-  }
+  const signedUrl =
+    normalized.isImage || normalized.isAudio
+      ? await createSignedAssetUrl(supabase, row.storage_path, row.id, userId)
+      : undefined;
 
   return NextResponse.json(
     {
@@ -109,6 +107,7 @@ async function recordAssetAndRespond(
       if (existing) {
         return formatAssetResponse(
           supabase,
+          params.userId,
           existing as InsertedAsset,
           safeName,
           200,
@@ -135,7 +134,13 @@ async function recordAssetAndRespond(
     );
   }
 
-  return formatAssetResponse(supabase, asset as InsertedAsset, safeName, 201);
+  return formatAssetResponse(
+    supabase,
+    params.userId,
+    asset as InsertedAsset,
+    safeName,
+    201,
+  );
 }
 
 export async function POST(

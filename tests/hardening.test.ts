@@ -246,29 +246,34 @@ describe("Clerk user.deleted webhook secret & cleanup", () => {
       }),
     );
 
+    const userId = "user_del";
+    const ignoredOtherBucketPath = `${userId}/ref-1/ignored-other-bucket.png`;
+    const ignoredOtherUserPath = "user_other/ref-1/ignored-other-user.png";
+    const ignoredTraversalPath = `${userId}/../user_other/ignored-traversal.png`;
+
     const client: UserCleanupClient = {
-      listAssetRows: async (userId) => {
-        ops.push(`listAssetRows:${userId}`);
+      listAssetRows: async (uid) => {
+        ops.push(`listAssetRows:${uid}`);
         return [
           {
             bucket: "steal-assets",
-            path: `${userId}/ref-1/file-0.png`,
+            path: `${uid}/ref-1/file-0.png`,
           },
           {
             bucket: "steal-assets",
-            path: `${userId}/ref-1/db-only.png`,
+            path: `${uid}/ref-1/db-only.png`,
           },
           {
             bucket: "other-bucket",
-            path: `${userId}/ref-1/ignored.png`,
+            path: ignoredOtherBucketPath,
           },
           {
             bucket: "steal-assets",
-            path: "user_other/ref-1/ignored.png",
+            path: ignoredOtherUserPath,
           },
           {
             bucket: "steal-assets",
-            path: `${userId}/../user_other/ignored.png`,
+            path: ignoredTraversalPath,
           },
         ];
       },
@@ -310,10 +315,15 @@ describe("Clerk user.deleted webhook secret & cleanup", () => {
     assert.ok(lastRemoveIdx < delRefsIdx);
     assert.ok(delRefsIdx < delColsIdx);
     assert.ok(delColsIdx < delPrefsIdx);
-    // Ensure ignored cross-bucket / cross-user rows were never removed.
+    // Ensure ignored cross-bucket / cross-user / traversal rows were never removed.
+    assert.equal(
+      removed.every((r) => r.bucket === "steal-assets"),
+      true,
+    );
     const allRemoved = removed.flatMap((r) => r.paths);
-    assert.equal(allRemoved.includes("user_other/ref-1/ignored.png"), false);
-    assert.equal(allRemoved.includes("user_del/ref-1/ignored.png"), false);
+    assert.equal(allRemoved.includes(ignoredOtherBucketPath), false);
+    assert.equal(allRemoved.includes(ignoredOtherUserPath), false);
+    assert.equal(allRemoved.includes(ignoredTraversalPath), false);
 
     // Second invocation (webhook retry after data is gone) succeeds cleanly with 0 removals.
     const emptyClient: UserCleanupClient = {

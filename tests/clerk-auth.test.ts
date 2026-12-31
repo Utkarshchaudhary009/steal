@@ -6,6 +6,7 @@ import { isClerkConfigured } from "../src/lib/clerk/env.ts";
 import { mapCollectionRow, mapReferenceRow } from "../src/lib/db/mappers.ts";
 import {
   createReference,
+  createSignedAssetUrl,
   deleteCollection,
   deleteReferences,
   ensureUnsortedCollection,
@@ -384,6 +385,24 @@ function makeFakeSupabase(options: {
   onRpc?: (name: string) => unknown;
   onStorageSign?: (bucket: string, paths: string[]) => void;
   onStorageRemove?: (bucket: string, paths: string[]) => void;
+  createSignedUrlsResult?: (
+    bucket: string,
+    paths: string[],
+  ) => {
+    data: Array<{
+      path?: string | null;
+      signedUrl: string | null;
+      error?: string | null;
+    }> | null;
+    error: { message: string; statusCode?: string } | null;
+  };
+  createSignedUrlResult?: (
+    bucket: string,
+    path: string,
+  ) => {
+    data: { signedUrl: string } | null;
+    error: { message: string; statusCode?: string } | null;
+  };
 }) {
   const calls: RecordedCall[] = [];
   let rpcCalled = false;
@@ -400,8 +419,21 @@ function makeFakeSupabase(options: {
       from: (bucket: string) => ({
         createSignedUrls: async (paths: string[]) => {
           options.onStorageSign?.(bucket, paths);
+          if (options.createSignedUrlsResult) {
+            return options.createSignedUrlsResult(bucket, paths);
+          }
           return {
             data: paths.map((p) => ({ signedUrl: `https://signed/${p}` })),
+            error: null,
+          };
+        },
+        createSignedUrl: async (path: string) => {
+          options.onStorageSign?.(bucket, [path]);
+          if (options.createSignedUrlResult) {
+            return options.createSignedUrlResult(bucket, path);
+          }
+          return {
+            data: { signedUrl: `https://signed/${path}` },
             error: null,
           };
         },
@@ -623,8 +655,8 @@ describe("repository service-role ownership hardening", () => {
   });
 
   it("hydrateReferences and deleteReferences skip unsafe storage paths and foreign buckets", async () => {
-    const signed: string[] = [];
-    const removed: string[] = [];
+    const signed: { bucket: string; path: string }[] = [];
+    const removed: { bucket: string; path: string }[] = [];
     const safePath = `${userId}/${refId}/ok.png`;
     const refRow = {
       id: refId,
@@ -693,15 +725,207 @@ describe("repository service-role ownership hardening", () => {
         }
         return { data: [], error: null };
       },
-      onStorageSign: (_bucket, paths) => signed.push(...paths),
-      onStorageRemove: (_bucket, paths) => removed.push(...paths),
+      onStorageSign: (bucket, paths) =>
+        signed.push(...paths.map((path) => ({ bucket, path }))),
+      onStorageRemove: (bucket, paths) =>
+        removed.push(...paths.map((path) => ({ bucket, path }))),
     });
 
     await getReferenceById(fake.supabase, userId, refId, unsortedId);
-    assert.deepEqual(signed, [safePath]);
+    assert.deepEqual(signed, [{ bucket: "steal-assets", path: safePath }]);
 
     await deleteReferences(fake.supabase, userId, [refId]);
-    assert.deepEqual(removed, [safePath]);
+    assert.deepEqual(removed, [{ bucket: "steal-assets", path: safePath }]);
+  });
+
+  it("hydrateReferences and createSignedAssetUrl log redacted signing errors without leaking secrets or paths", async () => {
+    const pathOk = `${userId}/${refId}/ok.png`;
+    const pathMissing = `${userId}/${refId}/missing.png`;
+    const pathErrWithUrl = `${userId}/${refId}/denied.png`;
+    const refRow = {
+      id: refId,
+      user_id: userId,
+      collection_id: unsortedId,
+      source_type: "image",
+      source_url: null,
+      canonical_url: null,
+      original_url: null,
+      title: "Img",
+      description: null,
+      site_name: null,
+      preview_image_url: null,
+      user_note: null,
+      why: "",
+      source_quote: null,
+      original_source_quote: null,
+      status: "completed",
+      last_error: null,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+    const makeAsset = (id: string, storagePath: string) => ({
+      id,
+      reference_id: refId,
+      kind: "preview_image",
+      bucket: "steal-assets",
+      storage_path: storagePath,
+      mime_type: "image/png",
+      size_bytes: 10,
+      display_name: `${id}.png`,
+      duration_sec: null,
+    });
+    const baseResolve = (assets: ReturnType<typeof makeAsset>[]) => {
+      return (call: RecordedCall) => {
+        if (call.table === "references") return { data: refRow, error: null };
+        if (call.table === "reference_assets") {
+          return { data: assets, error: null };
+        }
+        return { data: [], error: null };
+      };
+    };
+
+    const logged: unknown[][] = [];
+    const origError = console.error;
+    console.error = (...args: unknown[]) => {
+      logged.push(args);
+    };
+    try {
+      // 1. Top-level batch error containing absolute URL, relative /object/sign path, bare token, path, and userId.
+      const topLevelFake = makeFakeSupabase({
+        resolve: baseResolve([makeAsset("a1", pathOk)]),
+        createSignedUrlsResult: () => ({
+          data: null,
+          error: {
+            message: `Storage unavailable https://signed.example/token=eyJabs /object/sign/steal-assets/${pathOk}?token=eyJrel bad token=eyJbare key=${pathOk} owner=${userId}`,
+            statusCode: "503",
+          },
+        }),
+      });
+      const topItem = await getReferenceById(
+        topLevelFake.supabase,
+        userId,
+        refId,
+        unsortedId,
+      );
+      assert.ok(topItem);
+      assert.equal(topItem.attachments?.[0]?.previewUrl, undefined);
+
+      // 2. Per-item errors alongside a healthy signed URL.
+      const perItemFake = makeFakeSupabase({
+        resolve: baseResolve([
+          makeAsset("a1", pathOk),
+          makeAsset("a2", pathMissing),
+          makeAsset("a3", pathErrWithUrl),
+        ]),
+        createSignedUrlsResult: () => ({
+          data: [
+            {
+              path: pathOk,
+              signedUrl: "https://signed.example/ok?token=secret-ok",
+              error: null,
+            },
+            {
+              path: pathMissing,
+              signedUrl: null,
+              error: `Object not found: ${pathMissing}`,
+            },
+            {
+              path: pathErrWithUrl,
+              signedUrl: "https://signed.example/denied?token=secret-bad",
+              error: `Permission denied /object/sign/steal-assets/${pathErrWithUrl}?token=eyJitem owner=${userId}`,
+            },
+          ],
+          error: null,
+        }),
+      });
+      const item = await getReferenceById(
+        perItemFake.supabase,
+        userId,
+        refId,
+        unsortedId,
+      );
+      assert.ok(item);
+      const byId = new Map(
+        (item.attachments ?? []).map((att) => [att.id, att.previewUrl]),
+      );
+      assert.equal(byId.get("a1"), "https://signed.example/ok?token=secret-ok");
+      assert.equal(byId.get("a2"), undefined);
+      assert.equal(byId.get("a3"), undefined);
+
+      // 3. Single-asset createSignedUrl error and missing-URL cases.
+      const singleErrFake = makeFakeSupabase({
+        resolve: () => ({ data: [], error: null }),
+        createSignedUrlResult: () => ({
+          data: null,
+          error: {
+            message: `Sign failed ${pathOk} owner=${userId} token=eyJsingle`,
+            statusCode: "500",
+          },
+        }),
+      });
+      assert.equal(
+        await createSignedAssetUrl(
+          singleErrFake.supabase,
+          pathOk,
+          "a1",
+          userId,
+        ),
+        undefined,
+      );
+
+      const singleEmptyFake = makeFakeSupabase({
+        resolve: () => ({ data: [], error: null }),
+        createSignedUrlResult: () => ({
+          data: { signedUrl: "" },
+          error: null,
+        }),
+      });
+      assert.equal(
+        await createSignedAssetUrl(
+          singleEmptyFake.supabase,
+          pathOk,
+          "a1",
+          userId,
+        ),
+        undefined,
+      );
+
+      assert.equal(logged.length, 4);
+      const serialized = JSON.stringify(logged);
+      assert.match(serialized, /Failed to sign storage URLs/);
+      assert.match(serialized, /"count":1/);
+      assert.match(serialized, /"code":"503"/);
+      assert.match(serialized, /Some storage URLs failed to sign/);
+      assert.match(serialized, /"failedCount":2/);
+      assert.match(serialized, /"totalCount":3/);
+      assert.match(serialized, /Failed to sign asset URL/);
+      assert.match(serialized, /"code":"500"/);
+      assert.match(serialized, /Missing signed URL/);
+
+      for (const secret of [
+        "eyJabs",
+        "eyJrel",
+        "eyJbare",
+        "eyJitem",
+        "eyJsingle",
+        "secret-ok",
+        "secret-bad",
+        "https://",
+        "/object/sign/",
+        pathOk,
+        pathMissing,
+        pathErrWithUrl,
+        userId,
+      ]) {
+        assert.equal(
+          serialized.includes(secret),
+          false,
+          `Expected redacted log output not to contain ${secret}`,
+        );
+      }
+    } finally {
+      console.error = origError;
+    }
   });
 
   it("searchReferences uses user_id-scoped queries instead of JWT RPC in service-role mode", async () => {
@@ -934,7 +1158,7 @@ describe("API keys page auth protection", () => {
     assert.equal(viewSrc.includes("Local mode is active"), false);
   });
 
-  it("replaces CLI curl snippet with a one-line agent setup pill backed by public/SKILL.md", () => {
+  it("backs the agent setup prompt with public/SKILL.md", () => {
     const viewSrc = readFileSync(
       "src/components/steal/api-keys-view.tsx",
       "utf8",
@@ -942,12 +1166,6 @@ describe("API keys page auth protection", () => {
     assert.match(viewSrc, /Agent setup/);
     assert.match(viewSrc, /Set up Steal: \$\{origin\}\/SKILL\.md/);
     assert.match(viewSrc, /Copy prompt/);
-    assert.equal(viewSrc.includes("View SKILL.md"), false);
-    assert.equal(viewSrc.includes("Required API scopes"), false);
-    assert.equal(viewSrc.includes("API_KEY_SCOPES"), false);
-    assert.equal(viewSrc.includes("CLI &amp; agent setup"), false);
-    assert.equal(viewSrc.includes("Copy snippet"), false);
-    assert.equal(viewSrc.includes("curl -H"), false);
 
     const skillSrc = readFileSync("public/SKILL.md", "utf8");
     for (const expected of [

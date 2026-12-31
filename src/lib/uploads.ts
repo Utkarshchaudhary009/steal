@@ -227,3 +227,24 @@ export function parseAssetCompleteBody(body: unknown):
   const durationSec = parseDurationSec(b.durationSec);
   return { ok: true, data: { storagePath, name, mimeType, durationSec } };
 }
+
+export function redactStorageError(
+  message: string,
+  sensitive?: { userId?: string; paths?: readonly string[] },
+): string {
+  let out = message
+    .replace(/https?:\/\/\S+/gi, "[redacted-url]")
+    .replace(/\/object\/sign\/\S+/gi, "[redacted-url]")
+    .replace(/token=[^\s&"']+/gi, "token=[redacted]");
+  if (sensitive?.paths) {
+    for (const path of sensitive.paths) {
+      if (path) {
+        out = out.replaceAll(path, "[redacted-path]");
+      }
+    }
+  }
+  if (sensitive?.userId) {
+    out = out.replaceAll(sensitive.userId, "[redacted-user]");
+  }
+  return out;
+}
