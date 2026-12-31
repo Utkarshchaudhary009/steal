@@ -264,6 +264,295 @@ function makeRecordingClient(
   };
 }
 
+const ALLOWED_USER_ID_EXPRS: Record<string, ReadonlySet<string>> = {
+  "src/app/api/references/[id]/assets/route.ts": new Set([
+    "auth.userId",
+    "params.userId",
+  ]),
+  "src/app/api/webhooks/clerk/route.ts": new Set(["userId"]),
+};
+
+const ASSETS_ROUTE_PATH = "src/app/api/references/[id]/assets/route.ts";
+const AUTH_USER_ID_ONLY = new Set(["auth.userId"]);
+const PARAMS_USER_ID_ONLY = new Set(["params.userId"]);
+
+function unwrapExpression(node: ts.Expression): ts.Expression {
+  let cur = node;
+  while (
+    ts.isParenthesizedExpression(cur) ||
+    ts.isAsExpression(cur) ||
+    ts.isSatisfiesExpression(cur) ||
+    ts.isNonNullExpression(cur)
+  ) {
+    cur = cur.expression;
+  }
+  return cur;
+}
+
+function getStaticString(node: ts.Expression | undefined): string | null {
+  if (!node) return null;
+  const unwrapped = unwrapExpression(node);
+  if (
+    ts.isStringLiteral(unwrapped) ||
+    ts.isNoSubstitutionTemplateLiteral(unwrapped)
+  ) {
+    return unwrapped.text;
+  }
+  return null;
+}
+
+function isPropNamed(name: ts.PropertyName, expected: string): boolean {
+  return (
+    (ts.isIdentifier(name) ||
+      ts.isStringLiteral(name) ||
+      ts.isNoSubstitutionTemplateLiteral(name)) &&
+    name.text === expected
+  );
+}
+
+function extractIdentityPath(expr: ts.Expression): string | null {
+  if (ts.isIdentifier(expr)) return expr.text;
+  if (ts.isPropertyAccessExpression(expr) && !expr.questionDotToken) {
+    const base = extractIdentityPath(expr.expression);
+    return base ? `${base}.${expr.name.text}` : null;
+  }
+  return null;
+}
+
+function isAllowedUserIdExpr(
+  expr: ts.Expression,
+  allowedExprs: ReadonlySet<string>,
+): boolean {
+  const path = extractIdentityPath(expr);
+  return path !== null && allowedExprs.has(path);
+}
+
+function objectHasAllowedProp(
+  obj: ts.ObjectLiteralExpression,
+  propName: string,
+  allowedExprs: ReadonlySet<string>,
+): boolean {
+  const matches: ts.PropertyAssignment[] = [];
+  for (const prop of obj.properties) {
+    if (ts.isSpreadAssignment(prop)) return false;
+    if ("name" in prop && prop.name && ts.isComputedPropertyName(prop.name)) {
+      return false;
+    }
+    if (
+      (ts.isGetAccessorDeclaration(prop) ||
+        ts.isSetAccessorDeclaration(prop) ||
+        ts.isMethodDeclaration(prop)) &&
+      isPropNamed(prop.name, propName)
+    ) {
+      return false;
+    }
+    if (
+      ts.isShorthandPropertyAssignment(prop) &&
+      isPropNamed(prop.name, propName)
+    ) {
+      return false;
+    }
+    if (ts.isPropertyAssignment(prop) && isPropNamed(prop.name, propName)) {
+      matches.push(prop);
+    }
+  }
+  if (matches.length === 0) return false;
+  return matches.every((prop) =>
+    isAllowedUserIdExpr(prop.initializer, allowedExprs),
+  );
+}
+
+function getUserIdEqCalls(chain: ts.CallExpression[]): ts.CallExpression[] {
+  return chain.filter((call) => {
+    if (
+      !ts.isPropertyAccessExpression(call.expression) ||
+      call.expression.name.text !== "eq"
+    ) {
+      return false;
+    }
+    return getStaticString(call.arguments[0]) === "user_id";
+  });
+}
+
+function hasEqUserId(
+  chain: ts.CallExpression[],
+  allowedExprs: ReadonlySet<string>,
+): boolean {
+  const userIdEqs = getUserIdEqCalls(chain);
+  if (userIdEqs.length === 0) return false;
+  return userIdEqs.every(
+    (call) =>
+      call.arguments[1] !== undefined &&
+      isAllowedUserIdExpr(call.arguments[1], allowedExprs),
+  );
+}
+
+function hasInsertUserId(
+  call: ts.CallExpression,
+  allowedExprs: ReadonlySet<string>,
+): boolean {
+  const arg = call.arguments[0];
+  if (!arg) return false;
+  if (ts.isObjectLiteralExpression(arg)) {
+    return objectHasAllowedProp(arg, "user_id", allowedExprs);
+  }
+  if (ts.isArrayLiteralExpression(arg)) {
+    if (arg.elements.length === 0) return false;
+    return arg.elements.every(
+      (el) =>
+        ts.isObjectLiteralExpression(el) &&
+        objectHasAllowedProp(el, "user_id", allowedExprs),
+    );
+  }
+  return false;
+}
+
+function collectFluentChain(node: ts.Node): ts.CallExpression[] {
+  const chain: ts.CallExpression[] = [];
+  let cur: ts.Node = node;
+  while (cur.parent) {
+    if (
+      ts.isParenthesizedExpression(cur.parent) ||
+      ts.isAsExpression(cur.parent) ||
+      ts.isSatisfiesExpression(cur.parent) ||
+      ts.isNonNullExpression(cur.parent)
+    ) {
+      cur = cur.parent;
+      continue;
+    }
+    if (
+      ts.isPropertyAccessExpression(cur.parent) &&
+      cur.parent.expression === cur &&
+      cur.parent.parent &&
+      ts.isCallExpression(cur.parent.parent) &&
+      cur.parent.parent.expression === cur.parent
+    ) {
+      chain.push(cur.parent.parent);
+      cur = cur.parent.parent;
+      continue;
+    }
+    break;
+  }
+  return chain;
+}
+
+function parseSource(sourceText: string, filePath: string): ts.SourceFile {
+  return ts.createSourceFile(
+    filePath,
+    sourceText,
+    ts.ScriptTarget.Latest,
+    true,
+    filePath.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+  );
+}
+
+function assertDirectQueriesScoped(
+  sourceText: string,
+  filePath: string,
+  allowedUserIdExprs: ReadonlySet<string>,
+): number {
+  const sf = parseSource(sourceText, filePath);
+  const allowedList = [...allowedUserIdExprs].join(" | ");
+  let checked = 0;
+
+  const visit = (node: ts.Node) => {
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      node.expression.name.text === "from"
+    ) {
+      const tableName = getStaticString(node.arguments[0]);
+      if (tableName !== null && USER_OWNED_TABLES.has(tableName)) {
+        checked += 1;
+        assert.ok(
+          allowedUserIdExprs.size > 0,
+          `No allowed user_id identity expressions configured for direct ${tableName} query in ${filePath}`,
+        );
+        const chain = collectFluentChain(node);
+        const mutationCalls = chain.filter(
+          (c) =>
+            ts.isPropertyAccessExpression(c.expression) &&
+            (c.expression.name.text === "insert" ||
+              c.expression.name.text === "upsert"),
+        );
+        if (mutationCalls.length > 0) {
+          for (const mutationCall of mutationCalls) {
+            assert.equal(
+              hasInsertUserId(mutationCall, allowedUserIdExprs),
+              true,
+              `Direct ${tableName} insert/upsert in ${filePath} must set user_id to ${allowedList}`,
+            );
+          }
+          const userIdEqs = getUserIdEqCalls(chain);
+          if (userIdEqs.length > 0) {
+            assert.equal(
+              hasEqUserId(chain, allowedUserIdExprs),
+              true,
+              `Direct ${tableName} query in ${filePath} must chain .eq("user_id", ${allowedList})`,
+            );
+          }
+        } else {
+          assert.equal(
+            hasEqUserId(chain, allowedUserIdExprs),
+            true,
+            `Direct ${tableName} query in ${filePath} must chain .eq("user_id", ${allowedList})`,
+          );
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return checked;
+}
+
+function assertHelperUserIdCalls(
+  sourceText: string,
+  filePath: string,
+  spec: {
+    fnName: string;
+    argIndex: number;
+    propName?: string;
+    allowedExprs: ReadonlySet<string>;
+    minCalls: number;
+  },
+): number {
+  const sf = parseSource(sourceText, filePath);
+  const allowedList = [...spec.allowedExprs].join(" | ");
+  let checked = 0;
+
+  const visit = (node: ts.Node) => {
+    if (ts.isCallExpression(node)) {
+      const callee = unwrapExpression(node.expression);
+      if (ts.isIdentifier(callee) && callee.text === spec.fnName) {
+        checked += 1;
+        const arg = node.arguments[spec.argIndex];
+        if (spec.propName) {
+          assert.ok(
+            arg !== undefined &&
+              ts.isObjectLiteralExpression(arg) &&
+              objectHasAllowedProp(arg, spec.propName, spec.allowedExprs),
+            `Call to ${spec.fnName} in ${filePath} must pass ${spec.propName}: ${allowedList}`,
+          );
+        } else {
+          assert.ok(
+            arg !== undefined && isAllowedUserIdExpr(arg, spec.allowedExprs),
+            `Call to ${spec.fnName} in ${filePath} must pass ${allowedList} as argument ${spec.argIndex}`,
+          );
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+
+  assert.ok(
+    checked >= spec.minCalls,
+    `Expected >=${spec.minCalls} call(s) to ${spec.fnName} in ${filePath}, got ${checked}`,
+  );
+  return checked;
+}
+
 function collectTsFiles(dir: string): string[] {
   const out: string[] = [];
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -664,6 +953,192 @@ describe("service-role user_id scoping guardrails", () => {
     );
   });
 
+  it("AST checker rejects mismatched, literal, shorthand, and ambiguous user_id expressions", () => {
+    const allowed = new Set(["auth.userId", "params.userId"]);
+
+    // Valid baseline: exact allowed expressions pass.
+    assert.equal(
+      assertDirectQueriesScoped(
+        `
+        await auth.supabase.from("references").select("id").eq("user_id", auth.userId);
+        await supabase.from("reference_assets").insert({ user_id: params.userId });
+        `,
+        "fixture.ts",
+        allowed,
+      ),
+      2,
+    );
+
+    // Mismatched .eq("user_id", ...) expressions.
+    for (const [label, snippet] of [
+      [
+        "string literal",
+        `auth.supabase.from("references").select("id").eq("user_id", "user_other");`,
+      ],
+      [
+        "template literal",
+        "auth.supabase.from('references').select('id').eq('user_id', `user_other`);",
+      ],
+      [
+        "arbitrary identifier",
+        `auth.supabase.from("references").select("id").eq("user_id", otherUserId);`,
+      ],
+      [
+        "optional chaining",
+        `auth.supabase.from("references").select("id").eq("user_id", auth?.userId);`,
+      ],
+      [
+        "call expression",
+        `auth.supabase.from("references").select("id").eq("user_id", getUserId());`,
+      ],
+      [
+        "second conflicting .eq",
+        `auth.supabase.from("references").select("id").eq("user_id", auth.userId).eq("user_id", "user_other");`,
+      ],
+      [
+        "parenthesized column name",
+        `auth.supabase.from("references").select("id").eq("user_id", auth.userId).eq(("user_id"), "user_other");`,
+      ],
+      [
+        "parenthesized chain",
+        `(auth.supabase.from("references").select("id").eq("user_id", auth.userId)).eq("user_id", "user_other");`,
+      ],
+      [
+        "update missing user_id",
+        `auth.supabase.from("references").update({ title: "x" }).eq("id", refId);`,
+      ],
+      [
+        "delete mismatched user_id",
+        `auth.supabase.from("references").delete().eq("user_id", "user_other");`,
+      ],
+      [
+        "insert chained with mismatched .eq",
+        `supabase.from("reference_assets").insert({ user_id: auth.userId }).eq("user_id", "user_other");`,
+      ],
+    ] as const) {
+      assert.throws(
+        () => assertDirectQueriesScoped(snippet, "fixture.ts", allowed),
+        /must chain \.eq\("user_id"/,
+        `Expected .eq rejection for ${label}`,
+      );
+    }
+
+    // Mismatched .insert(...) / .upsert(...) user_id expressions.
+    for (const [label, snippet] of [
+      [
+        "insert string literal",
+        `supabase.from("reference_assets").insert({ user_id: "user_other" });`,
+      ],
+      [
+        "insert arbitrary identifier",
+        `supabase.from("reference_assets").insert({ user_id: otherUserId });`,
+      ],
+      [
+        "insert shorthand user_id",
+        `supabase.from("reference_assets").insert({ user_id });`,
+      ],
+      [
+        "insert duplicate conflicting key",
+        `supabase.from("reference_assets").insert({ user_id: auth.userId, user_id: "user_other" });`,
+      ],
+      [
+        "insert spread override",
+        `supabase.from("reference_assets").insert({ user_id: auth.userId, ...overrides });`,
+      ],
+      [
+        "insert computed property key",
+        `supabase.from("reference_assets").insert({ user_id: auth.userId, ["user_id"]: "user_other" });`,
+      ],
+      [
+        "insert getter override",
+        `supabase.from("reference_assets").insert({ user_id: auth.userId, get user_id() { return "user_other"; } });`,
+      ],
+      [
+        "insert non-object payload",
+        `supabase.from("reference_assets").insert(row);`,
+      ],
+      [
+        "insert array with mismatched row",
+        `supabase.from("reference_assets").insert([{ user_id: auth.userId }, { user_id: "user_other" }]);`,
+      ],
+      [
+        "upsert string literal",
+        `supabase.from("reference_assets").upsert({ user_id: "user_other" });`,
+      ],
+    ] as const) {
+      assert.throws(
+        () => assertDirectQueriesScoped(snippet, "fixture.ts", allowed),
+        /must set user_id to/,
+        `Expected insert/upsert rejection for ${label}`,
+      );
+    }
+
+    // Unregistered file with direct query fails closed.
+    assert.throws(
+      () =>
+        assertDirectQueriesScoped(
+          `supabase.from("references").select("id").eq("user_id", auth.userId);`,
+          "unregistered.ts",
+          new Set(),
+        ),
+      /No allowed user_id identity expressions configured/,
+    );
+
+    // Helper call argument checks reject mismatched or shorthand userId.
+    for (const [label, snippet] of [
+      [
+        "literal userId",
+        `recordAssetAndRespond(auth.supabase, { userId: "user_other" });`,
+      ],
+      [
+        "arbitrary identifier",
+        `recordAssetAndRespond(auth.supabase, { userId: otherUserId });`,
+      ],
+      ["shorthand userId", `recordAssetAndRespond(auth.supabase, { userId });`],
+      [
+        "wrong identity expression",
+        `recordAssetAndRespond(auth.supabase, { userId: params.userId });`,
+      ],
+      [
+        "spread override",
+        `recordAssetAndRespond(auth.supabase, { userId: auth.userId, ...overrides });`,
+      ],
+      ["non-literal payload", `recordAssetAndRespond(auth.supabase, payload);`],
+      [
+        "parenthesized callee",
+        `(recordAssetAndRespond)(auth.supabase, { userId: "user_other" });`,
+      ],
+    ] as const) {
+      assert.throws(
+        () =>
+          assertHelperUserIdCalls(snippet, "fixture.ts", {
+            fnName: "recordAssetAndRespond",
+            argIndex: 1,
+            propName: "userId",
+            allowedExprs: AUTH_USER_ID_ONLY,
+            minCalls: 1,
+          }),
+        /must pass userId: auth\.userId/,
+        `Expected helper rejection for ${label}`,
+      );
+    }
+
+    assert.throws(
+      () =>
+        assertHelperUserIdCalls(
+          `formatAssetResponse(supabase, otherUserId, row, safeName, 200);`,
+          "fixture.ts",
+          {
+            fnName: "formatAssetResponse",
+            argIndex: 1,
+            allowedExprs: PARAMS_USER_ID_ONLY,
+            minCalls: 1,
+          },
+        ),
+      /must pass params\.userId as argument 1/,
+    );
+  });
+
   it("AST-checks direct non-repository queries, JWT RPCs, and per-call serviceRole forwarding", () => {
     const SERVICE_ROLE_AWARE_FNS = new Set([
       "ensureUnsortedCollection",
@@ -682,53 +1157,6 @@ describe("service-role user_id scoping guardrails", () => {
             'auth.authMethod === "api_key"',
       );
 
-    const hasEqUserId = (chain: ts.CallExpression[]): boolean =>
-      chain.some((call) => {
-        if (
-          !ts.isPropertyAccessExpression(call.expression) ||
-          call.expression.name.text !== "eq"
-        ) {
-          return false;
-        }
-        const firstArg = call.arguments[0];
-        return (
-          firstArg !== undefined &&
-          ts.isStringLiteral(firstArg) &&
-          firstArg.text === "user_id"
-        );
-      });
-
-    const hasInsertUserId = (call: ts.CallExpression): boolean => {
-      const arg = call.arguments[0];
-      if (!arg || !ts.isObjectLiteralExpression(arg)) return false;
-      return arg.properties.some(
-        (prop) =>
-          (ts.isPropertyAssignment(prop) ||
-            ts.isShorthandPropertyAssignment(prop)) &&
-          ts.isIdentifier(prop.name) &&
-          prop.name.text === "user_id",
-      );
-    };
-
-    const collectFluentChain = (node: ts.Node): ts.CallExpression[] => {
-      const chain: ts.CallExpression[] = [];
-      let cur: ts.Node = node;
-      while (cur.parent) {
-        if (
-          ts.isPropertyAccessExpression(cur.parent) &&
-          cur.parent.expression === cur &&
-          cur.parent.parent &&
-          ts.isCallExpression(cur.parent.parent)
-        ) {
-          chain.push(cur.parent.parent);
-          cur = cur.parent.parent;
-          continue;
-        }
-        break;
-      }
-      return chain;
-    };
-
     const files = [
       ...collectTsFiles("src/app/api"),
       ...collectTsFiles("src/lib"),
@@ -736,19 +1164,36 @@ describe("service-role user_id scoping guardrails", () => {
 
     let checkedDirectQueries = 0;
     let checkedRouteCalls = 0;
+    let checkedHelperCalls = 0;
 
     for (const file of files) {
       const src = readFileSync(file, "utf8");
-      const sf = ts.createSourceFile(
-        file,
-        src,
-        ts.ScriptTarget.Latest,
-        true,
-        file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
-      );
+      const sf = parseSource(src, file);
       const isApiRoute = file.startsWith("src/app/api/");
       const usesRequireAuth = src.includes("requireAuthenticatedSupabase");
       const serviceRoleOptionVars = new Set<string>();
+
+      checkedDirectQueries += assertDirectQueriesScoped(
+        src,
+        file,
+        ALLOWED_USER_ID_EXPRS[file] ?? new Set<string>(),
+      );
+
+      if (file === ASSETS_ROUTE_PATH) {
+        checkedHelperCalls += assertHelperUserIdCalls(src, file, {
+          fnName: "recordAssetAndRespond",
+          argIndex: 1,
+          propName: "userId",
+          allowedExprs: AUTH_USER_ID_ONLY,
+          minCalls: 2,
+        });
+        checkedHelperCalls += assertHelperUserIdCalls(src, file, {
+          fnName: "formatAssetResponse",
+          argIndex: 1,
+          allowedExprs: PARAMS_USER_ID_ONLY,
+          minCalls: 2,
+        });
+      }
 
       const collectVars = (node: ts.Node) => {
         if (
@@ -778,41 +1223,6 @@ describe("service-role user_id scoping guardrails", () => {
                 false,
                 `Non-repository file ${file} must not call JWT-dependent RPC "${rpcArg.text}"`,
               );
-            }
-          }
-
-          // Check direct .from("<table>") queries on user-owned tables.
-          if (
-            ts.isPropertyAccessExpression(node.expression) &&
-            node.expression.name.text === "from"
-          ) {
-            const tableArg = node.arguments[0];
-            if (
-              tableArg &&
-              ts.isStringLiteral(tableArg) &&
-              USER_OWNED_TABLES.has(tableArg.text)
-            ) {
-              checkedDirectQueries += 1;
-              const chain = collectFluentChain(node);
-              const mutationCall = chain.find(
-                (c) =>
-                  ts.isPropertyAccessExpression(c.expression) &&
-                  (c.expression.name.text === "insert" ||
-                    c.expression.name.text === "upsert"),
-              );
-              if (mutationCall) {
-                assert.equal(
-                  hasInsertUserId(mutationCall),
-                  true,
-                  `Direct ${tableArg.text} insert/upsert in ${file} must set user_id`,
-                );
-              } else {
-                assert.equal(
-                  hasEqUserId(chain),
-                  true,
-                  `Direct ${tableArg.text} query in ${file} must chain .eq("user_id", ...)`,
-                );
-              }
             }
           }
 
@@ -853,6 +1263,10 @@ describe("service-role user_id scoping guardrails", () => {
     assert.ok(
       checkedDirectQueries >= 8,
       `Expected >=8 direct queries checked outside repository.ts, got ${checkedDirectQueries}`,
+    );
+    assert.ok(
+      checkedHelperCalls >= 4,
+      `Expected >=4 helper userId call sites checked in assets route, got ${checkedHelperCalls}`,
     );
     assert.ok(
       checkedRouteCalls >= 7,
