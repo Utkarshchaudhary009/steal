@@ -49,11 +49,16 @@ pub struct TranscriptResult {
     pub error: str
 }
 
-pub fn empty_transcript(status: str, provider: str, model: str, err: str) -> TranscriptResult {
+pub struct TranscriptSource {
+    pub provider: str
+    pub model: str
+}
+
+pub fn empty_transcript(status: str, source: TranscriptSource, err: str) -> TranscriptResult {
     TranscriptResult {
         status: status.clone(),
-        provider: provider.clone(),
-        model: model.clone(),
+        provider: source.provider.clone(),
+        model: source.model.clone(),
         language: "",
         text: "",
         segments: Vec.new(),
