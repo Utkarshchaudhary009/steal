@@ -24,7 +24,7 @@ on:
       ctx_size:
         description: llama-server context window (2048-32768)
         required: false
-        default: "8192"
+        default: "32768"
 
 permissions:
   actions: write
@@ -48,7 +48,7 @@ env:
   TS_TAG: ${{ inputs.tag || 'tag:steal-ai' }}
   ENABLE_FUNNEL: ${{ (inputs.enable_funnel == true || inputs.enable_funnel == 'true') && 'true' || 'false' }}
   RUN_MINUTES: ${{ inputs.run_minutes || '300' }}
-  CTX_SIZE: ${{ inputs.ctx_size || '8192' }}
+  CTX_SIZE: ${{ inputs.ctx_size || '32768' }}
 
 jobs:
   serve:
