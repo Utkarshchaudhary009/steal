@@ -8,7 +8,11 @@ import type {
   SearchMatch,
   UserPreferences,
 } from "../types.ts";
-import { isSafeUserAssetPath, STEAL_ASSETS_BUCKET } from "../uploads.ts";
+import {
+  isSafeUserAssetPath,
+  STEAL_ASSETS_BUCKET,
+  sanitizeStorageError,
+} from "../uploads.ts";
 import {
   isUuid,
   type ValidCollectionInput,
@@ -367,15 +371,49 @@ async function hydrateReferences(
     await Promise.all(
       [...byBucket.entries()].map(async ([bucket, list]) => {
         const paths = list.map((a) => a.storage_path);
-        const { data } = await supabase.storage
+        const { data, error } = await supabase.storage
           .from(bucket)
           .createSignedUrls(paths, SIGNED_URL_TTL_SECONDS);
-        if (!data) return;
-        data.forEach((entry, idx) => {
-          if (entry.signedUrl && list[idx]) {
-            signedUrls[list[idx].id] = entry.signedUrl;
+        if (error) {
+          console.error("Failed to create signed storage URLs", {
+            bucket,
+            count: list.length,
+            error: sanitizeStorageError(error, paths),
+          });
+          return;
+        }
+        if (!data) {
+          console.error("Failed to create signed storage URLs", {
+            bucket,
+            count: list.length,
+            error: "Missing signed URL response",
+          });
+          return;
+        }
+        let failedCount = 0;
+        let firstError: string | null = null;
+        for (let idx = 0; idx < list.length; idx += 1) {
+          const entry = data[idx];
+          if (!entry || entry.error || !entry.signedUrl) {
+            failedCount += 1;
+            if (entry?.error && firstError === null) {
+              const sanitized = sanitizeStorageError(entry.error, paths);
+              if (sanitized !== "Unknown storage error") {
+                firstError = sanitized;
+              }
+            }
+            continue;
           }
-        });
+          signedUrls[list[idx].id] = entry.signedUrl;
+        }
+        if (failedCount > 0) {
+          console.warn("Some signed storage URLs failed to generate", {
+            bucket,
+            failedCount,
+            totalCount: list.length,
+            error: firstError ?? "Missing signed URL",
+          });
+        }
       }),
     );
   }

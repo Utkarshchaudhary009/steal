@@ -227,3 +227,50 @@ export function parseAssetCompleteBody(body: unknown):
   const durationSec = parseDurationSec(b.durationSec);
   return { ok: true, data: { storagePath, name, mimeType, durationSec } };
 }
+
+export function sanitizeStorageError(
+  error: unknown,
+  redactedPaths: readonly string[] = [],
+): string {
+  const raw =
+    error instanceof Error
+      ? error.message
+      : typeof error === "string"
+        ? error
+        : error &&
+            typeof error === "object" &&
+            "message" in error &&
+            typeof (error as { message: unknown }).message === "string"
+          ? (error as { message: string }).message
+          : "";
+  const normalized = raw.replace(/\s+/g, " ").trim();
+  if (!normalized) return "Unknown storage error";
+
+  let cleaned = normalized
+    .replace(/https?:\/\/\S+/gi, "[redacted-url]")
+    .replace(/\/storage\/v1\/\S+/gi, "[redacted-url]");
+
+  const candidates = new Set<string>();
+  for (const path of redactedPaths) {
+    if (!path) continue;
+    candidates.add(path);
+    candidates.add(encodeURIComponent(path));
+    candidates.add(
+      path
+        .split("/")
+        .map((segment) => encodeURIComponent(segment))
+        .join("/"),
+    );
+  }
+  const sortedCandidates = [...candidates].sort((a, b) => b.length - a.length);
+  for (const candidate of sortedCandidates) {
+    cleaned = cleaned.replaceAll(candidate, "[redacted-path]");
+  }
+
+  cleaned = cleaned.replace(
+    /\b(token|signature|sig|apikey|x-amz-[a-z-]+)=[^\s&;,]+/gi,
+    "$1=[redacted]",
+  );
+
+  return cleaned.slice(0, 160);
+}

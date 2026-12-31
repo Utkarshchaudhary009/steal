@@ -934,20 +934,21 @@ describe("API keys page auth protection", () => {
     assert.equal(viewSrc.includes("Local mode is active"), false);
   });
 
-  it("replaces CLI curl snippet with a one-line agent setup pill backed by public/SKILL.md", () => {
+  it("exposes accessible clipboard agent setup backed by public/SKILL.md without leaking server keys", () => {
     const viewSrc = readFileSync(
       "src/components/steal/api-keys-view.tsx",
       "utf8",
     );
-    assert.match(viewSrc, /Agent setup/);
     assert.match(viewSrc, /Set up Steal: \$\{origin\}\/SKILL\.md/);
-    assert.match(viewSrc, /Copy prompt/);
-    assert.equal(viewSrc.includes("View SKILL.md"), false);
-    assert.equal(viewSrc.includes("Required API scopes"), false);
-    assert.equal(viewSrc.includes("API_KEY_SCOPES"), false);
-    assert.equal(viewSrc.includes("CLI &amp; agent setup"), false);
-    assert.equal(viewSrc.includes("Copy snippet"), false);
-    assert.equal(viewSrc.includes("curl -H"), false);
+    assert.match(viewSrc, /setOrigin\(window\.location\.origin\)/);
+    assert.match(viewSrc, /navigator\.clipboard\.writeText\(/);
+    assert.match(viewSrc, /catch\s*\{\s*setCopyError\(true\);?\s*\}/);
+    assert.match(viewSrc, /copyError\s*&&[\s\S]*?role="alert"/);
+    assert.match(
+      viewSrc,
+      /<output[^>]*aria-live="polite"[^>]*>[\s\S]*?copied\s*\?\s*"Agent prompt copied to clipboard\."/,
+    );
+    assert.equal(viewSrc.includes("process.env."), false);
 
     const skillSrc = readFileSync("public/SKILL.md", "utf8");
     for (const expected of [

@@ -13,6 +13,7 @@ import {
   SIGNED_ASSET_URL_TTL_SECONDS,
   STEAL_ASSETS_BUCKET,
   sanitizeAssetFilename,
+  sanitizeStorageError,
 } from "@/lib/uploads";
 import { isUuid } from "@/lib/validation";
 
@@ -36,10 +37,19 @@ async function formatAssetResponse(
   const normalized = normalizeAssetMime(row.mime_type);
   let signedUrl: string | undefined;
   if (normalized.isImage || normalized.isAudio) {
-    const { data: signed } = await supabase.storage
+    const { data: signed, error: signErr } = await supabase.storage
       .from(STEAL_ASSETS_BUCKET)
       .createSignedUrl(row.storage_path, SIGNED_ASSET_URL_TTL_SECONDS);
-    signedUrl = signed?.signedUrl;
+    if (signErr || !signed?.signedUrl) {
+      console.warn("Failed to create signed storage URL", {
+        bucket: STEAL_ASSETS_BUCKET,
+        error: signErr
+          ? sanitizeStorageError(signErr, [row.storage_path])
+          : "Missing signed URL",
+      });
+    } else {
+      signedUrl = signed.signedUrl;
+    }
   }
 
   return NextResponse.json(
