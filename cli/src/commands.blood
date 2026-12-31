@@ -563,6 +563,81 @@ priv fn resolve_collection_id(cfg: steal_cli.config.ResolvedConfig, selector: st
     ))
 }
 
+pub const PREFIX_SCAN_PAGE_SIZE: u64 = 200u64
+pub const PREFIX_SCAN_MAX_OFFSET: u64 = 10000u64
+
+@derive(Copy)
+pub enum PrefixScanDecision {
+    Continue { next_offset: u64 },
+    Found,
+    Ambiguous { count: u64 },
+    NotFound,
+    LimitReached { stopped_offset: u64, match_count: u64 },
+}
+
+priv fn contains_id_ci(ids: Vec<str>, candidate_low: str) -> bool {
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if to_lower_ascii(ids[i]) == candidate_low {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn collect_prefix_matches(existing: Vec<str>, items: std.json.Value, prefix: str) -> (Vec<str>, u64) {
+    let out: Vec<str> = Vec.new()
+    let k: u64 = 0u64
+    while k < existing.len() {
+        out.push(existing[k].clone())
+        k += 1u64
+    }
+    if !items.is_array() {
+        return (out, 0u64)
+    }
+    let pref: str = to_lower_ascii(prefix)
+    let page_len: u64 = items.len()
+    if pref.len() == 0u64 {
+        return (out, page_len)
+    }
+    let i: u64 = 0u64
+    while i < page_len {
+        match steal_cli.jsonutil.at_opt(items, i) {
+            .Some(item) => {
+                if item.is_object() {
+                    let id: str = steal_cli.jsonutil.str_or_empty(item, "id").trim().clone()
+                    if id.len() > 0u64 {
+                        let id_low: str = to_lower_ascii(id)
+                        if id_low.starts_with(pref) && !contains_id_ci(out, id_low) {
+                            out.push(id)
+                        }
+                    }
+                }
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+    (out, page_len)
+}
+
+pub fn decide_prefix_scan(match_count: u64, page_len: u64, offset: u64, page_size: u64, max_offset: u64) -> PrefixScanDecision {
+    if match_count > 1u64 {
+        return .Ambiguous { count: match_count }
+    }
+    if page_len < page_size {
+        if match_count == 1u64 {
+            return .Found
+        }
+        return .NotFound
+    }
+    if page_size == 0u64 || offset >= max_offset || max_offset - offset < page_size {
+        return .LimitReached { stopped_offset: offset, match_count: match_count }
+    }
+    .Continue { next_offset: offset + page_size }
+}
+
 priv fn resolve_ref_id(cfg: steal_cli.config.ResolvedConfig, target: str) -> Result<(str, str), CmdResult> needs { std.sys.Fs, std.sys.Process } {
     let tok: str = target.trim().clone()
     if tok.len() == 0u64 {
@@ -588,56 +663,70 @@ priv fn resolve_ref_id(cfg: steal_cli.config.ResolvedConfig, target: str) -> Res
     }
     if steal_cli.url_guard.is_uuid_prefix(tok) {
         let prefix: str = to_lower_ascii(tok)
-        let resp: steal_cli.http.HttpResponse = steal_cli.http.request(steal_cli.http.HttpRequest {
-            method: "GET",
-            url: "${cfg.api_url}/api/references?limit=200",
-            api_key: cfg.api_key.clone(),
-            body: "",
-            use_auth: true,
-        })
-        if !resp.ok { return .Err(err_from_http(resp)) }
-        let parsed: std.json.Value = match steal_cli.jsonutil.parse(resp.body) {
-            .Some(v) => v,
-            .None => return .Err(err_result(steal_cli.http.EXIT_RUNTIME, "bad_response", "API returned invalid JSON", "")),
-        }
         let matches: Vec<str> = Vec.new()
-        match steal_cli.jsonutil.field_opt(parsed, "items") {
-            .Some(arr) => {
-                if arr.is_array() {
-                    let i: u64 = 0u64
-                    while i < arr.len() {
-                        match steal_cli.jsonutil.at_opt(arr, i) {
-                            .Some(item) => {
-                                let id: str = steal_cli.jsonutil.str_or_empty(item, "id")
-                                if to_lower_ascii(id).starts_with(prefix) {
-                                    matches.push(id)
-                                }
-                            },
-                            .None => (),
-                        }
-                        i += 1u64
+        let offset: u64 = 0u64
+        loop {
+            let resp: steal_cli.http.HttpResponse = steal_cli.http.request(steal_cli.http.HttpRequest {
+                method: "GET",
+                url: build_references_url(cfg.api_url, PREFIX_SCAN_PAGE_SIZE, "", "", offset),
+                api_key: cfg.api_key.clone(),
+                body: "",
+                use_auth: true,
+            })
+            if !resp.ok { return .Err(err_from_http(resp)) }
+            let parsed: std.json.Value = match steal_cli.jsonutil.parse(resp.body) {
+                .Some(v) => v,
+                .None => return .Err(err_result(steal_cli.http.EXIT_RUNTIME, "bad_response", "API returned invalid JSON", "")),
+            }
+            let items: std.json.Value = match steal_cli.jsonutil.field_opt(parsed, "items") {
+                .Some(arr) => {
+                    if !arr.is_array() {
+                        return .Err(err_result(steal_cli.http.EXIT_RUNTIME, "bad_response", "API returned unexpected response: missing items array", ""))
                     }
-                }
-            },
-            .None => (),
+                    arr
+                },
+                .None => return .Err(err_result(steal_cli.http.EXIT_RUNTIME, "bad_response", "API returned unexpected response: missing items array", "")),
+            }
+            let (next_matches, page_len) = collect_prefix_matches(matches, items, prefix)
+            matches = next_matches
+            match decide_prefix_scan(matches.len(), page_len, offset, PREFIX_SCAN_PAGE_SIZE, PREFIX_SCAN_MAX_OFFSET) {
+                .Continue { next_offset } => {
+                    offset = next_offset
+                },
+                .Found => {
+                    return .Ok((matches[0u64].clone(), ""))
+                },
+                .Ambiguous { count } => {
+                    return .Err(err_result(
+                        steal_cli.http.EXIT_USAGE,
+                        "ambiguous_id",
+                        "Prefix '${tok}' matches ${std.text.show(count)} references",
+                        "Pass a longer UUID prefix or an @rN handle from `steal list`.",
+                    ))
+                },
+                .NotFound => {
+                    return .Err(err_result(
+                        steal_cli.http.EXIT_NOT_FOUND,
+                        "not_found",
+                        "No reference found with prefix '${tok}'",
+                        "Run `steal list` or `steal search` to inspect saved references.",
+                    ))
+                },
+                .LimitReached { stopped_offset, match_count } => {
+                    let msg: str = if match_count == 1u64 {
+                        "Found 1 match for prefix '${tok}' before reaching scan limit (offset ${std.text.show(stopped_offset)}); more references may exist"
+                    } else {
+                        "Stopped scanning for prefix '${tok}' after offset ${std.text.show(stopped_offset)}; more references may exist"
+                    }
+                    return .Err(err_result(
+                        steal_cli.http.EXIT_USAGE,
+                        "prefix_scan_limit",
+                        msg,
+                        "Pass a full UUID or an @rN handle from `steal search` or `steal list`.",
+                    ))
+                },
+            }
         }
-        if matches.len() == 1u64 {
-            return .Ok((matches[0u64].clone(), ""))
-        }
-        if matches.len() > 1u64 {
-            return .Err(err_result(
-                steal_cli.http.EXIT_USAGE,
-                "ambiguous_id",
-                "Prefix '${tok}' matches ${std.text.show(matches.len())} references",
-                "Pass a longer UUID prefix or an @rN handle from `steal list`.",
-            ))
-        }
-        return .Err(err_result(
-            steal_cli.http.EXIT_NOT_FOUND,
-            "not_found",
-            "No reference found with prefix '${tok}'",
-            "Run `steal list` or `steal search` to inspect saved references.",
-        ))
     }
     .Err(err_result(
         steal_cli.http.EXIT_USAGE,
@@ -2816,4 +2905,128 @@ test "find_unsorted_collection_id returns valid id or None" {
         },
     }
     assert find_unsorted_collection_id(null_cols) == .None
+}
+
+test "collect_prefix_matches and decide_prefix_scan handle page 2 match" {
+    let page1: std.json.Value = match steal_cli.jsonutil.parse("[{\"id\":\"aaaa0000-0000-0000-0000-000000000001\"}]") {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    let page2: std.json.Value = match steal_cli.jsonutil.parse("[{\"id\":\"DEADbeef-1111-2222-3333-444444444444\"}]") {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    let (m1, _len1) = collect_prefix_matches(Vec.new(), page1, "dead")
+    assert m1.len() == 0u64
+    let d1: PrefixScanDecision = decide_prefix_scan(m1.len(), 200u64, 0u64, PREFIX_SCAN_PAGE_SIZE, PREFIX_SCAN_MAX_OFFSET)
+    assert d1 is .Continue { next_offset: 200u64 }
+
+    let (m2, len2) = collect_prefix_matches(m1, page2, "DEAD")
+    assert len2 == 1u64
+    assert m2.len() == 1u64
+    assert m2[0u64] == "DEADbeef-1111-2222-3333-444444444444"
+    let d2: PrefixScanDecision = decide_prefix_scan(m2.len(), len2, 200u64, PREFIX_SCAN_PAGE_SIZE, PREFIX_SCAN_MAX_OFFSET)
+    assert d2 is .Found
+}
+
+test "collect_prefix_matches deduplicates across pages case-insensitively" {
+    let page1: std.json.Value = match steal_cli.jsonutil.parse("[{\"id\":\"abcd0000-0000-0000-0000-000000000001\"},{\"id\":\"ABCD0000-0000-0000-0000-000000000001\"}]") {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    let page2: std.json.Value = match steal_cli.jsonutil.parse("[{\"id\":\"  abcd0000-0000-0000-0000-000000000001  \"}]") {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    let (m1, _l1) = collect_prefix_matches(Vec.new(), page1, "abcd")
+    assert m1.len() == 1u64
+    let (m2, len2) = collect_prefix_matches(m1, page2, "abcd")
+    assert m2.len() == 1u64
+    assert m2[0u64] == "abcd0000-0000-0000-0000-000000000001"
+    let d: PrefixScanDecision = decide_prefix_scan(m2.len(), len2, 200u64, PREFIX_SCAN_PAGE_SIZE, PREFIX_SCAN_MAX_OFFSET)
+    assert d is .Found
+}
+
+test "decide_prefix_scan stops immediately when ambiguous across pages" {
+    let page1: std.json.Value = match steal_cli.jsonutil.parse("[{\"id\":\"beef0000-0000-0000-0000-000000000001\"}]") {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    let page2: std.json.Value = match steal_cli.jsonutil.parse("[{\"id\":\"beef0000-0000-0000-0000-000000000002\"}]") {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    let (m1, _l1) = collect_prefix_matches(Vec.new(), page1, "beef")
+    assert m1.len() == 1u64
+    let d1: PrefixScanDecision = decide_prefix_scan(m1.len(), 200u64, 0u64, PREFIX_SCAN_PAGE_SIZE, PREFIX_SCAN_MAX_OFFSET)
+    assert d1 is .Continue { next_offset: 200u64 }
+
+    let (m2, _l2) = collect_prefix_matches(m1, page2, "beef")
+    assert m2.len() == 2u64
+    let d2: PrefixScanDecision = decide_prefix_scan(m2.len(), 200u64, 200u64, PREFIX_SCAN_PAGE_SIZE, PREFIX_SCAN_MAX_OFFSET)
+    assert d2 is .Ambiguous { count: 2u64 }
+
+    let d_at_cap: PrefixScanDecision = decide_prefix_scan(m2.len(), 200u64, PREFIX_SCAN_MAX_OFFSET, PREFIX_SCAN_PAGE_SIZE, PREFIX_SCAN_MAX_OFFSET)
+    assert d_at_cap is .Ambiguous { count: 2u64 }
+}
+
+test "decide_prefix_scan stops on short page and enforces safety cap" {
+    let empty_page: std.json.Value = match steal_cli.jsonutil.parse("[]") {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    let (m0, l0) = collect_prefix_matches(Vec.new(), empty_page, "cafe")
+    assert l0 == 0u64
+    assert decide_prefix_scan(m0.len(), l0, 0u64, PREFIX_SCAN_PAGE_SIZE, PREFIX_SCAN_MAX_OFFSET) is .NotFound
+    assert decide_prefix_scan(0u64, 199u64, 200u64, PREFIX_SCAN_PAGE_SIZE, PREFIX_SCAN_MAX_OFFSET) is .NotFound
+    assert decide_prefix_scan(1u64, 199u64, PREFIX_SCAN_MAX_OFFSET, PREFIX_SCAN_PAGE_SIZE, PREFIX_SCAN_MAX_OFFSET) is .Found
+    assert decide_prefix_scan(0u64, 199u64, PREFIX_SCAN_MAX_OFFSET, PREFIX_SCAN_PAGE_SIZE, PREFIX_SCAN_MAX_OFFSET) is .NotFound
+
+    assert decide_prefix_scan(0u64, 200u64, 9800u64, PREFIX_SCAN_PAGE_SIZE, PREFIX_SCAN_MAX_OFFSET) is .Continue { next_offset: 10000u64 }
+    assert decide_prefix_scan(0u64, 200u64, 10000u64, PREFIX_SCAN_PAGE_SIZE, PREFIX_SCAN_MAX_OFFSET) is .LimitReached { stopped_offset: 10000u64, match_count: 0u64 }
+    assert decide_prefix_scan(1u64, 200u64, 10000u64, PREFIX_SCAN_PAGE_SIZE, PREFIX_SCAN_MAX_OFFSET) is .LimitReached { stopped_offset: 10000u64, match_count: 1u64 }
+    assert decide_prefix_scan(0u64, 200u64, 400u64, 200u64, 500u64) is .LimitReached { stopped_offset: 400u64, match_count: 0u64 }
+    assert decide_prefix_scan(0u64, 0u64, 0u64, 0u64, 500u64) is .LimitReached { stopped_offset: 0u64, match_count: 0u64 }
+
+    let messy: std.json.Value = match steal_cli.jsonutil.parse("[null,123,\"abcd\",[],{\"id\":\"\"},{\"id\":\"   \"},{\"id\":42}]") {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    let (mm, lm) = collect_prefix_matches(Vec.new(), messy, "abcd")
+    assert lm == 7u64
+    assert mm.len() == 0u64
+
+    let (m_non_arr, l_non_arr) = collect_prefix_matches(Vec.new(), match steal_cli.jsonutil.parse("null") {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }, "abcd")
+    assert l_non_arr == 0u64
+    assert m_non_arr.len() == 0u64
 }
