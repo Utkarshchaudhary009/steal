@@ -4,6 +4,7 @@ import { describe, it } from "node:test";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { listReferences } from "../src/lib/db/repository.ts";
 import {
+  parseReferenceFilterQuery,
   parseReferenceListQuery,
   VALID_ITEM_KINDS,
 } from "../src/lib/validation.ts";
@@ -71,6 +72,88 @@ function makeRecordingSupabase() {
   } as unknown as SupabaseClient;
   return { supabase, queries };
 }
+
+describe("parseReferenceFilterQuery", () => {
+  it("uses defaults when kind and collectionId are omitted", () => {
+    assert.deepEqual(parseReferenceFilterQuery(new URLSearchParams()), {
+      ok: true,
+      data: { kind: "all", collectionId: null },
+    });
+  });
+
+  it("accepts all valid item kinds case-insensitively, plus ALL and empty string", () => {
+    for (const kind of VALID_ITEM_KINDS) {
+      assert.deepEqual(
+        parseReferenceFilterQuery(new URLSearchParams({ kind })),
+        {
+          ok: true,
+          data: { kind, collectionId: null },
+        },
+      );
+      assert.deepEqual(
+        parseReferenceFilterQuery(
+          new URLSearchParams({ kind: kind.toUpperCase() }),
+        ),
+        {
+          ok: true,
+          data: { kind, collectionId: null },
+        },
+      );
+    }
+
+    assert.deepEqual(
+      parseReferenceFilterQuery(new URLSearchParams({ kind: "ALL" })),
+      {
+        ok: true,
+        data: { kind: "all", collectionId: null },
+      },
+    );
+    assert.deepEqual(
+      parseReferenceFilterQuery(new URLSearchParams({ kind: "" })),
+      {
+        ok: true,
+        data: { kind: "all", collectionId: null },
+      },
+    );
+  });
+
+  it("rejects invalid kind values", () => {
+    for (const badKind of ["bad", "podcast", "article", "   "]) {
+      assert.deepEqual(
+        parseReferenceFilterQuery(new URLSearchParams({ kind: badKind })),
+        { ok: false, error: "Invalid kind filter" },
+      );
+    }
+  });
+
+  it("accepts uppercase UUIDs lowercased, empty string as null, and rejects invalid collectionId", () => {
+    assert.deepEqual(
+      parseReferenceFilterQuery(
+        new URLSearchParams({ collectionId: COLLECTION_ID.toUpperCase() }),
+      ),
+      {
+        ok: true,
+        data: { kind: "all", collectionId: COLLECTION_ID },
+      },
+    );
+    assert.deepEqual(
+      parseReferenceFilterQuery(new URLSearchParams({ collectionId: "" })),
+      {
+        ok: true,
+        data: { kind: "all", collectionId: null },
+      },
+    );
+
+    for (const badCol of ["not-a-uuid", "unsorted", "1234", "   "]) {
+      assert.deepEqual(
+        parseReferenceFilterQuery(
+          new URLSearchParams({ collectionId: badCol }),
+        ),
+        { ok: false, error: "Invalid collectionId" },
+      );
+    }
+  });
+});
 
 describe("parseReferenceListQuery", () => {
   it("uses defaults when query parameters are omitted", () => {
@@ -314,5 +397,23 @@ describe("GET /api/references route wiring", () => {
       /if \(message === "INVALID_COLLECTION"\) \{\s*return NextResponse\.json\(\s*\{ error: "Collection not found" \},\s*\{ status: 400 \},/,
     );
     assert.match(getBody, /NextResponse\.json\(\{ items \}\)/);
+  });
+});
+
+describe("GET /api/search route wiring", () => {
+  it("reuses parseReferenceFilterQuery, returns 400 on invalid filters, and forwards parsed filters", () => {
+    const src = readFileSync("src/app/api/search/route.ts", "utf8");
+    assert.match(src, /parseReferenceFilterQuery\(searchParams\)/);
+    assert.doesNotMatch(src, /\bVALID_ITEM_KINDS\b/);
+    assert.doesNotMatch(src, /\bisUuid\b/);
+    assert.match(
+      src,
+      /if \(!filters\.ok\) \{\s*return NextResponse\.json\(\{ error: filters\.error \}, \{ status: 400 \}\);/,
+    );
+    assert.match(src, /const \{ kind, collectionId \} = filters\.data;/);
+    assert.match(
+      src,
+      /searchReferences\(\s*auth\.supabase,\s*auth\.userId,\s*unsorted\.id,\s*\{ query, kind, collectionId, limit: 50 \},/,
+    );
   });
 });

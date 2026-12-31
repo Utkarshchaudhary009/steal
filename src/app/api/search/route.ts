@@ -4,8 +4,7 @@ import {
   searchReferences,
 } from "@/lib/db/repository";
 import { requireAuthenticatedSupabase } from "@/lib/supabase/api-auth";
-import type { ItemKind } from "@/lib/types";
-import { isUuid, VALID_ITEM_KINDS } from "@/lib/validation";
+import { parseReferenceFilterQuery } from "@/lib/validation";
 
 export async function GET(request: Request) {
   const auth = await requireAuthenticatedSupabase({
@@ -15,19 +14,11 @@ export async function GET(request: Request) {
 
   const { searchParams } = new URL(request.url);
   const query = (searchParams.get("q") ?? "").slice(0, 200);
-  const rawKind = (searchParams.get("kind") ?? "all").toLowerCase();
-  if (rawKind !== "all" && !VALID_ITEM_KINDS.has(rawKind as ItemKind)) {
-    return NextResponse.json({ error: "Invalid kind filter" }, { status: 400 });
+  const filters = parseReferenceFilterQuery(searchParams);
+  if (!filters.ok) {
+    return NextResponse.json({ error: filters.error }, { status: 400 });
   }
-  const kind: ItemKind | "all" = rawKind as ItemKind | "all";
-  const rawCol = searchParams.get("collectionId");
-  if (rawCol && !isUuid(rawCol)) {
-    return NextResponse.json(
-      { error: "Invalid collectionId" },
-      { status: 400 },
-    );
-  }
-  const collectionId = rawCol ? rawCol.toLowerCase() : null;
+  const { kind, collectionId } = filters.data;
 
   try {
     const repoOptions = { serviceRole: auth.authMethod === "api_key" };
