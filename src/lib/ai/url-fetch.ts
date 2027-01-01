@@ -39,7 +39,6 @@ export type FetchedPage = {
 export type FetchPageError = {
   ok: false;
   error: string;
-  terminal: boolean;
 };
 
 export async function validatePublicUrlWithDns(
@@ -112,64 +111,6 @@ function decodeHtmlEntities(input: string): string {
     });
 }
 
-function extractMetaContent(
-  html: string,
-  keys: readonly string[],
-): string | null {
-  const keySet = new Set(keys.map((k) => k.toLowerCase()));
-  const metaRe = /<meta\s+([^>]*?)>/gi;
-  for (const match of html.matchAll(metaRe)) {
-    const attrs = match[1] ?? "";
-    const nameMatch = attrs.match(
-      /\b(?:property|name)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i,
-    );
-    const key = (nameMatch?.[1] ?? nameMatch?.[2] ?? nameMatch?.[3] ?? "")
-      .trim()
-      .toLowerCase();
-    if (!keySet.has(key)) continue;
-    const contentMatch = attrs.match(
-      /\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i,
-    );
-    const raw = (
-      contentMatch?.[1] ??
-      contentMatch?.[2] ??
-      contentMatch?.[3] ??
-      ""
-    ).trim();
-    if (raw) {
-      return decodeHtmlEntities(raw).replace(/\s+/g, " ").trim();
-    }
-  }
-  return null;
-}
-
-function extractCanonicalUrl(html: string, baseUrl: string): string | null {
-  const linkRe = /<link\s+([^>]*?)>/gi;
-  for (const match of html.matchAll(linkRe)) {
-    const attrs = match[1] ?? "";
-    if (!/\brel\s*=\s*(?:"canonical"|'canonical'|canonical\b)/i.test(attrs)) {
-      continue;
-    }
-    const hrefMatch = attrs.match(
-      /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i,
-    );
-    const href = (
-      hrefMatch?.[1] ??
-      hrefMatch?.[2] ??
-      hrefMatch?.[3] ??
-      ""
-    ).trim();
-    if (!href) continue;
-    try {
-      const resolved = new URL(decodeHtmlEntities(href), baseUrl).toString();
-      return validateSafeHttpUrl(resolved);
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
 const STRIP_BLOCK_TAGS = new Set([
   "script",
   "style",
@@ -177,6 +118,24 @@ const STRIP_BLOCK_TAGS = new Set([
   "svg",
   "iframe",
   "object",
+]);
+
+const NEWLINE_CLOSE_TAGS = new Set([
+  "p",
+  "div",
+  "section",
+  "article",
+  "main",
+  "li",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "tr",
+  "blockquote",
+  "pre",
 ]);
 
 function asciiLower(input: string): string {
@@ -203,163 +162,266 @@ function isHtmlTagBoundary(ch: string): boolean {
   );
 }
 
-/** Linear-time replacement for `<[^>]+>` to prevent CWE-1333 ReDoS on repeated `<`. */
-function stripHtmlTags(input: string): string {
-  const out: string[] = [];
-  let i = 0;
-  while (i < input.length) {
-    const lt = input.indexOf("<", i);
-    if (lt === -1) {
-      out.push(input.slice(i));
-      break;
-    }
-    if (lt > i) out.push(input.slice(i, lt));
-    const gt = input.indexOf(">", lt + 1);
-    if (gt === -1) {
-      // Unclosed `<` — emit literally so we don't rescan remaining suffix.
-      out.push("<");
-      i = lt + 1;
-      continue;
-    }
-    out.push(" ");
-    i = gt + 1;
-  }
-  return out.join("");
+function isHtmlWhitespace(ch: string): boolean {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f";
 }
 
-/** Linear-time `<title>...</title>` extractor to avoid ReDoS on unclosed `<title>`. */
-function extractTitleTag(html: string): string | null {
-  const lower = asciiLower(html);
-  let pos = 0;
-  while (pos < lower.length) {
-    const lt = lower.indexOf("<title", pos);
-    if (lt === -1) return null;
-    const after = lower[lt + 6] ?? "";
-    if (!isHtmlTagBoundary(after)) {
-      pos = lt + 6;
+function parseTagAttributes(rawAttrs: string): Map<string, string> {
+  const attrs = new Map<string, string>();
+  let i = 0;
+  const len = rawAttrs.length;
+  while (i < len) {
+    while (
+      i < len &&
+      (isHtmlWhitespace(rawAttrs[i] ?? "") || rawAttrs[i] === "/")
+    ) {
+      i += 1;
+    }
+    if (i >= len) break;
+    const nameStart = i;
+    while (i < len) {
+      const ch = rawAttrs[i] ?? "";
+      if (ch === "=" || ch === "/" || isHtmlWhitespace(ch)) break;
+      i += 1;
+    }
+    if (i === nameStart) {
+      i += 1;
       continue;
     }
-    const openEnd = lower.indexOf(">", lt + 6);
-    if (openEnd === -1) return null;
-    const closeIdx = lower.indexOf("</title", openEnd + 1);
-    if (closeIdx === -1) return null;
-    const closeAfter = lower[closeIdx + 7] ?? "";
-    if (closeAfter && !isHtmlTagBoundary(closeAfter)) {
-      pos = closeIdx + 7;
+    const name = asciiLower(rawAttrs.slice(nameStart, i));
+    while (i < len && isHtmlWhitespace(rawAttrs[i] ?? "")) i += 1;
+    if (rawAttrs[i] !== "=") {
+      if (!attrs.has(name)) attrs.set(name, "");
       continue;
     }
-    const raw = html.slice(openEnd + 1, closeIdx);
-    const cleaned = decodeHtmlEntities(stripHtmlTags(raw))
-      .replace(/\s+/g, " ")
-      .trim();
-    return cleaned || null;
+    i += 1; // skip '='
+    while (i < len && isHtmlWhitespace(rawAttrs[i] ?? "")) i += 1;
+    let value = "";
+    const quote = rawAttrs[i];
+    if (quote === '"' || quote === "'") {
+      i += 1;
+      const valStart = i;
+      const endQuote = rawAttrs.indexOf(quote, valStart);
+      if (endQuote === -1) {
+        value = rawAttrs.slice(valStart);
+        i = len;
+      } else {
+        value = rawAttrs.slice(valStart, endQuote);
+        i = endQuote + 1;
+      }
+    } else {
+      const valStart = i;
+      while (i < len && !isHtmlWhitespace(rawAttrs[i] ?? "")) i += 1;
+      value = rawAttrs.slice(valStart, i);
+    }
+    if (!attrs.has(name)) attrs.set(name, value);
   }
-  return null;
+  return attrs;
+}
+
+function findClosingTagEnd(
+  lower: string,
+  tag: string,
+  fromIndex: number,
+): number {
+  const closeNeedle = `</${tag}`;
+  let searchFrom = fromIndex;
+  while (searchFrom < lower.length) {
+    const candidate = lower.indexOf(closeNeedle, searchFrom);
+    if (candidate === -1) return -1;
+    const after = lower[candidate + closeNeedle.length] ?? "";
+    if (!after || isHtmlTagBoundary(after)) {
+      const closeEnd = lower.indexOf(">", candidate + closeNeedle.length);
+      return closeEnd === -1 ? lower.length : closeEnd + 1;
+    }
+    searchFrom = candidate + closeNeedle.length;
+  }
+  return -1;
 }
 
 /**
- * Linear-time strip for HTML comments and non-content block elements.
- * Avoids quadratic regex backtracking on unclosed `<script>` or `<!--`.
+ * Single-pass linear-time HTML metadata extractor and markdown-ish text stripper.
+ * Avoids CWE-1333 quadratic backtracking on unclosed `<`, `<meta`, `<link`, `<title`, `<h1>`, `<li>`, `<!--`, `<script>`.
  */
-function stripHtmlCommentsAndBlocks(html: string): string {
+export function extractHtmlDocument(
+  html: string,
+  finalUrl: string,
+): Omit<FetchedPage, "ok" | "finalUrl" | "contentType"> {
   const lower = asciiLower(html);
-  const out: string[] = [];
-  let i = 0;
+  const metaValues = new Map<string, string>();
+  let titleTag: string | null = null;
+  let titleScanExhausted = false;
+  let canonicalUrl: string | null = null;
+  const textChunks: string[] = [];
 
-  while (i < html.length) {
+  let i = 0;
+  const len = html.length;
+  while (i < len) {
     const lt = lower.indexOf("<", i);
     if (lt === -1) {
-      out.push(html.slice(i));
+      textChunks.push(html.slice(i));
       break;
     }
     if (lt > i) {
-      out.push(html.slice(i, lt));
+      textChunks.push(html.slice(i, lt));
     }
 
     if (lower.startsWith("<!--", lt)) {
       const endComment = lower.indexOf("-->", lt + 4);
-      out.push(" ");
+      textChunks.push(" ");
       if (endComment === -1) break;
       i = endComment + 3;
       continue;
     }
 
-    let nameEnd = lt + 1;
-    while (nameEnd < lower.length && isTagNameChar(lower[nameEnd] ?? "")) {
+    let nameStart = lt + 1;
+    const isClosing = lower[nameStart] === "/";
+    if (isClosing) nameStart += 1;
+    let nameEnd = nameStart;
+    while (nameEnd < len && isTagNameChar(lower[nameEnd] ?? "")) {
       nameEnd += 1;
     }
-    const tag = lower.slice(lt + 1, nameEnd);
     const nextChar = lower[nameEnd] ?? "";
-    const isBoundary =
-      nameEnd > lt + 1 &&
-      (nextChar === ">" ||
-        nextChar === "/" ||
-        nextChar === " " ||
-        nextChar === "\t" ||
-        nextChar === "\n" ||
-        nextChar === "\r" ||
-        nextChar === "\f");
+    if (nameEnd === nameStart || (nextChar && !isHtmlTagBoundary(nextChar))) {
+      textChunks.push("<");
+      i = lt + 1;
+      continue;
+    }
 
-    if (isBoundary && STRIP_BLOCK_TAGS.has(tag)) {
-      const openEnd = lower.indexOf(">", nameEnd);
-      if (openEnd === -1) break;
-      if (lower[openEnd - 1] === "/") {
-        out.push(" ");
-        i = openEnd + 1;
+    const gt = lower.indexOf(">", nameEnd);
+    if (gt === -1) {
+      // No closing `>` exists anywhere in the remaining document; flush and stop.
+      textChunks.push(html.slice(lt));
+      break;
+    }
+
+    const tag = lower.slice(nameStart, nameEnd);
+    const selfClosing = lower[gt - 1] === "/";
+
+    if (!isClosing && STRIP_BLOCK_TAGS.has(tag)) {
+      textChunks.push(" ");
+      if (selfClosing) {
+        i = gt + 1;
         continue;
       }
-      const closeNeedle = `</${tag}`;
-      let searchFrom = openEnd + 1;
-      let closedAt = -1;
-      while (searchFrom < lower.length) {
-        const candidate = lower.indexOf(closeNeedle, searchFrom);
-        if (candidate === -1) break;
-        const after = lower[candidate + closeNeedle.length] ?? "";
-        if (
-          after === ">" ||
-          after === " " ||
-          after === "\t" ||
-          after === "\n" ||
-          after === "\r" ||
-          after === "\f"
-        ) {
-          const closeEnd = lower.indexOf(">", candidate + closeNeedle.length);
-          closedAt = closeEnd === -1 ? html.length : closeEnd + 1;
-          break;
-        }
-        searchFrom = candidate + closeNeedle.length;
-      }
-      out.push(" ");
+      const closedAt = findClosingTagEnd(lower, tag, gt + 1);
       if (closedAt === -1) break;
       i = closedAt;
       continue;
     }
 
-    out.push("<");
-    i = lt + 1;
+    if (
+      !isClosing &&
+      tag === "title" &&
+      titleTag === null &&
+      !titleScanExhausted
+    ) {
+      textChunks.push(" ");
+      if (selfClosing) {
+        i = gt + 1;
+        continue;
+      }
+      let closeSearch = gt + 1;
+      let closeStart = -1;
+      let closeEnd = -1;
+      while (closeSearch < len) {
+        const candidate = lower.indexOf("</title", closeSearch);
+        if (candidate === -1) break;
+        const after = lower[candidate + 7] ?? "";
+        if (!after || isHtmlTagBoundary(after)) {
+          const endGt = lower.indexOf(">", candidate + 7);
+          closeStart = candidate;
+          closeEnd = endGt === -1 ? len : endGt + 1;
+          break;
+        }
+        closeSearch = candidate + 7;
+      }
+      if (closeStart === -1) {
+        titleScanExhausted = true;
+        i = gt + 1;
+        continue;
+      }
+      const inner = html.slice(gt + 1, closeStart);
+      const cleanedTitle = decodeHtmlEntities(stripInnerTags(inner))
+        .replace(/\s+/g, " ")
+        .trim();
+      if (cleanedTitle) titleTag = cleanedTitle;
+      i = closeEnd;
+      continue;
+    }
+
+    if (!isClosing && tag === "meta") {
+      const attrs = parseTagAttributes(html.slice(nameEnd, gt));
+      const key = (attrs.get("property") ?? attrs.get("name") ?? "")
+        .trim()
+        .toLowerCase();
+      const rawContent = (attrs.get("content") ?? "").trim();
+      if (key && rawContent && !metaValues.has(key)) {
+        const cleaned = decodeHtmlEntities(rawContent)
+          .replace(/\s+/g, " ")
+          .trim();
+        if (cleaned) metaValues.set(key, cleaned);
+      }
+      textChunks.push(" ");
+      i = gt + 1;
+      continue;
+    }
+
+    if (!isClosing && tag === "link" && canonicalUrl === null) {
+      const attrs = parseTagAttributes(html.slice(nameEnd, gt));
+      const rel = (attrs.get("rel") ?? "").toLowerCase();
+      const href = (attrs.get("href") ?? "").trim();
+      if (href && rel.split(/\s+/).includes("canonical")) {
+        try {
+          const resolved = new URL(
+            decodeHtmlEntities(href),
+            finalUrl,
+          ).toString();
+          canonicalUrl = validateSafeHttpUrl(resolved);
+        } catch {
+          canonicalUrl = null;
+        }
+      }
+      textChunks.push(" ");
+      i = gt + 1;
+      continue;
+    }
+
+    if (tag === "br" || tag === "hr") {
+      textChunks.push("\n");
+    } else if (isClosing && NEWLINE_CLOSE_TAGS.has(tag)) {
+      textChunks.push("\n");
+    } else if (
+      !isClosing &&
+      tag.length === 2 &&
+      tag[0] === "h" &&
+      (tag[1] ?? "") >= "1" &&
+      (tag[1] ?? "") <= "6"
+    ) {
+      textChunks.push(`\n${"#".repeat(Number(tag[1]))} `);
+    } else if (!isClosing && tag === "li") {
+      textChunks.push("\n- ");
+    } else {
+      textChunks.push(" ");
+    }
+    i = gt + 1;
   }
 
-  return out.join("");
-}
-
-export function extractHtmlDocument(
-  html: string,
-  finalUrl: string,
-): Omit<FetchedPage, "ok" | "finalUrl" | "contentType"> {
-  const titleTag = extractTitleTag(html);
-
   const title =
-    extractMetaContent(html, ["og:title", "twitter:title"]) || titleTag || null;
-  const description = extractMetaContent(html, [
-    "og:description",
-    "description",
-    "twitter:description",
-  ]);
+    metaValues.get("og:title") ??
+    metaValues.get("twitter:title") ??
+    titleTag ??
+    null;
+  const description =
+    metaValues.get("og:description") ??
+    metaValues.get("description") ??
+    metaValues.get("twitter:description") ??
+    null;
   const siteName =
-    extractMetaContent(html, ["og:site_name"]) ||
+    metaValues.get("og:site_name") ??
     new URL(finalUrl).hostname.replace(/^www\./, "");
-  const canonicalUrl = extractCanonicalUrl(html, finalUrl);
-  const rawImage = extractMetaContent(html, ["og:image", "twitter:image"]);
+  const rawImage =
+    metaValues.get("og:image") ?? metaValues.get("twitter:image") ?? null;
   let previewImageUrl: string | null = null;
   if (rawImage) {
     try {
@@ -371,23 +433,8 @@ export function extractHtmlDocument(
     }
   }
 
-  // Strip non-content blocks before converting HTML to readable plain text/markdown.
-  const stripped = stripHtmlTags(
-    stripHtmlCommentsAndBlocks(html)
-      .replace(/<(br|hr)\s*\/?>/gi, "\n")
-      .replace(
-        /<\/(p|div|section|article|main|li|h[1-6]|tr|blockquote|pre)>/gi,
-        "\n",
-      )
-      .replace(
-        /<h([1-6])\b[^>]*>/gi,
-        (_m, lvl: string) => `\n${"#".repeat(Number(lvl))} `,
-      )
-      .replace(/<li\b[^>]*>/gi, "\n- "),
-  );
-
   const markdown = clipText(
-    decodeHtmlEntities(stripped)
+    decodeHtmlEntities(textChunks.join(""))
       .replace(/[ \t\f\v]+/g, " ")
       .replace(/ *\n */g, "\n")
       .replace(/\n{3,}/g, "\n\n")
@@ -403,6 +450,27 @@ export function extractHtmlDocument(
     previewImageUrl,
     markdown,
   };
+}
+
+function stripInnerTags(input: string): string {
+  const out: string[] = [];
+  let i = 0;
+  while (i < input.length) {
+    const lt = input.indexOf("<", i);
+    if (lt === -1) {
+      out.push(input.slice(i));
+      break;
+    }
+    if (lt > i) out.push(input.slice(i, lt));
+    const gt = input.indexOf(">", lt + 1);
+    if (gt === -1) {
+      out.push(input.slice(lt));
+      break;
+    }
+    out.push(" ");
+    i = gt + 1;
+  }
+  return out.join("");
 }
 
 async function readBodyBounded(
@@ -649,7 +717,7 @@ export async function fetchSafePage(
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
     const dnsRemainingMs = deadline - Date.now();
     if (dnsRemainingMs <= 0) {
-      return { ok: false, error: "fetch_timeout", terminal: false };
+      return { ok: false, error: "fetch_timeout" };
     }
     let dnsTimer: ReturnType<typeof setTimeout> | undefined;
     const check = await Promise.race([
@@ -660,23 +728,22 @@ export async function fetchSafePage(
     ]);
     if (dnsTimer) clearTimeout(dnsTimer);
     if (check === "timeout") {
-      return { ok: false, error: "fetch_timeout", terminal: false };
+      return { ok: false, error: "fetch_timeout" };
     }
     if (!check.ok) {
       return {
         ok: false,
         error: check.error,
-        terminal: check.error !== "dns_lookup_failed",
       };
     }
     if (visited.has(check.url)) {
-      return { ok: false, error: "url_redirect_loop", terminal: true };
+      return { ok: false, error: "url_redirect_loop" };
     }
     visited.add(check.url);
 
     const remainingMs = deadline - Date.now();
     if (remainingMs <= 0) {
-      return { ok: false, error: "fetch_timeout", terminal: false };
+      return { ok: false, error: "fetch_timeout" };
     }
 
     let hopRes: HopResponse;
@@ -707,34 +774,31 @@ export async function fetchSafePage(
         hopRes = await pinnedHttpGet(check.url, check.addresses, remainingMs);
       }
     } catch {
-      return { ok: false, error: "fetch_failed", terminal: false };
+      return { ok: false, error: "fetch_failed" };
     }
 
     if (REDIRECT_STATUS_CODES.has(hopRes.status)) {
       const location = hopRes.location;
       await hopRes.cancel();
       if (!location || !location.trim()) {
-        return { ok: false, error: "url_invalid_redirect", terminal: true };
+        return { ok: false, error: "url_invalid_redirect" };
       }
       if (hop >= maxRedirects) {
-        return { ok: false, error: "url_too_many_redirects", terminal: true };
+        return { ok: false, error: "url_too_many_redirects" };
       }
       try {
         currentUrl = new URL(location.trim(), check.url).toString();
       } catch {
-        return { ok: false, error: "url_invalid_redirect", terminal: true };
+        return { ok: false, error: "url_invalid_redirect" };
       }
       continue;
     }
 
     if (hopRes.status < 200 || hopRes.status >= 300) {
       await hopRes.cancel();
-      const terminal =
-        hopRes.status >= 400 && hopRes.status < 500 && hopRes.status !== 429;
       return {
         ok: false,
         error: `fetch_http_${hopRes.status}`,
-        terminal,
       };
     }
 
@@ -744,7 +808,6 @@ export async function fetchSafePage(
       return {
         ok: false,
         error: "unsupported_content_type",
-        terminal: true,
       };
     }
 
@@ -753,19 +816,18 @@ export async function fetchSafePage(
       return {
         ok: false,
         error: "unsupported_content_encoding",
-        terminal: true,
       };
     }
 
     const bodyRes = await hopRes.readBounded(maxBytes);
     if (!bodyRes.ok) {
-      return { ok: false, error: bodyRes.error, terminal: true };
+      return { ok: false, error: bodyRes.error };
     }
     let decoder: TextDecoder;
     try {
       decoder = new TextDecoder(hopRes.charset || "utf-8", { fatal: false });
     } catch {
-      return { ok: false, error: "unsupported_charset", terminal: true };
+      return { ok: false, error: "unsupported_charset" };
     }
     const text = decoder.decode(bodyRes.bytes);
 
@@ -795,5 +857,5 @@ export async function fetchSafePage(
     };
   }
 
-  return { ok: false, error: "url_too_many_redirects", terminal: true };
+  return { ok: false, error: "url_too_many_redirects" };
 }

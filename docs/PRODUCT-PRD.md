@@ -92,7 +92,7 @@ Migrations `0001`–`0006` in [`supabase/migrations/`](../supabase/migrations/) 
 
 ### Processing layer (Next.js API routes, `src/lib/ai/`)
 
-- The former `processor/` Blood/Python worker and rotating `.github/workflows/steal-processor.yml` workflow were removed and replaced by `src/lib/ai/` using Vercel AI SDK (`@ai-sdk/openai-compatible`), `sharp`, and `zod`, scheduled from link, asset, and retry routes via Next.js `after()`.
+- The former `processor/` Blood/Python worker and rotating `.github/workflows/steal-processor.yml` workflow were removed and replaced by `src/lib/ai/` using Vercel AI SDK (`@ai-sdk/openai-compatible`), `sharp`, and `zod`, scheduled from link, asset, retry, and MCP routes via Next.js `after()`.
 
 ### CI and verification (`.github/workflows/`, `tests/`)
 

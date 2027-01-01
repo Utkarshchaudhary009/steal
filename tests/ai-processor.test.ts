@@ -199,6 +199,10 @@ function makeFakeSupabase(options: {
           eq[col] = val;
           return builder;
         },
+        is(col: string, val: unknown) {
+          eq[col] = val;
+          return builder;
+        },
         in(col: string, vals: unknown[]) {
           inFilters[col] = vals;
           return builder;
@@ -477,7 +481,6 @@ describe("SSRF-safe URL fetch and HTML extraction", () => {
     });
     assert.equal(redirectRes.ok, false);
     if (!redirectRes.ok) {
-      assert.equal(redirectRes.terminal, true);
       assert.equal(redirectRes.error, "url_blocked_or_invalid");
     }
 
@@ -1017,14 +1020,18 @@ describe("processReferenceJob end-to-end orchestration", () => {
     assert.equal(fake.refState.status, "partial");
   });
 
-  it("wires Next.js after() into references, assets, and retry routes", () => {
+  it("wires Next.js after() into references, assets, retry, and MCP routes", () => {
     for (const file of [
       "src/app/api/references/route.ts",
       "src/app/api/references/[id]/assets/route.ts",
       "src/app/api/references/[id]/retry/route.ts",
+      "src/app/api/mcp/route.ts",
     ]) {
       const src = readFileSync(file, "utf8");
-      assert.match(src, /import \{ after, NextResponse \} from "next\/server"/);
+      assert.match(
+        src,
+        /import \{ after(?:, NextResponse)? \} from "next\/server"/,
+      );
       assert.match(src, /runScheduledProcessing/);
       assert.match(src, /export const maxDuration = 60/);
     }
@@ -1262,19 +1269,75 @@ describe("processReferenceJob end-to-end orchestration", () => {
     );
     assert.equal(embedExtracted.markdown, "Before\nAfter");
 
-    // Repeated unclosed `<` and `<title>` must complete in linear time (CWE-1333).
-    const ltStart = performance.now();
-    extractHtmlDocument("<".repeat(50_000), "https://example.com");
-    const ltElapsed = performance.now() - ltStart;
-    assert.ok(ltElapsed < 500, `expected linear < strip, took ${ltElapsed}ms`);
+    // Repeated unclosed `<`, `<title>`, `<meta `, `<link `, `<h1`, `<li` must complete in linear time (CWE-1333).
+    const adversarialCases: Array<[string, string]> = [
+      ["<", "<".repeat(200_000)],
+      ["<title>", "<title>".repeat(50_000)],
+      ["<meta ", "<meta ".repeat(50_000)],
+      ["<link ", "<link ".repeat(50_000)],
+      ["<h1", "<h1".repeat(50_000)],
+      ["<li", "<li".repeat(50_000)],
+    ];
+    for (const [label, payload] of adversarialCases) {
+      const t0 = performance.now();
+      extractHtmlDocument(payload, "https://example.com");
+      const dt = performance.now() - t0;
+      assert.ok(dt < 250, `expected linear ${label} scan, took ${dt}ms`);
+    }
 
-    const titleStart = performance.now();
-    extractHtmlDocument("<title>".repeat(50_000), "https://example.com");
-    const titleElapsed = performance.now() - titleStart;
-    assert.ok(
-      titleElapsed < 500,
-      `expected linear <title> scan, took ${titleElapsed}ms`,
+    // Valid title recovery after a non-boundary `</titlex>` token.
+    const trickyTitle = extractHtmlDocument(
+      "<title>Hello</titlex> World</title><p>Body</p>",
+      "https://example.com",
     );
+    assert.equal(trickyTitle.title, "Hello World");
+    assert.equal(trickyTitle.markdown, "Body");
+  });
+
+  it("supersedes stale running job on retryReference", async () => {
+    // Stale running job recovery via retryReference (after() crash/kill).
+    const staleFake = makeFakeSupabase({
+      job: {
+        id: JOB_ID,
+        reference_id: REF_ID,
+        user_id: USER_ID,
+        job_type: "process_link",
+        status: "running",
+        attempts: 1,
+        max_attempts: 3,
+        locked_at: new Date(Date.now() - 20 * 60 * 1000).toISOString(),
+        locked_by: "crashed-worker",
+      },
+      ref: {
+        id: REF_ID,
+        user_id: USER_ID,
+        source_type: "link",
+        source_url: "https://example.com/stale",
+        original_url: "https://example.com/stale",
+        title: "",
+        description: "",
+        site_name: "",
+        canonical_url: null,
+        preview_image_url: null,
+        user_note: "",
+        why: "",
+        source_quote: "",
+        original_source_quote: null,
+        status: "processing",
+        last_error: null,
+        created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-01-01T00:00:00Z",
+      },
+    });
+    const staleRetry = await retryReference(
+      staleFake.supabase,
+      USER_ID,
+      REF_ID,
+      "11111111-1111-4111-8111-111111111111",
+      { skipSignedUrls: true, skipHydration: true },
+    );
+    assert.equal(staleRetry.ok, true);
+    assert.equal(staleFake.jobState.status, "pending");
   });
 
   it("bounds DNS lookup by fetch timeout and decodes declared charset", async () => {

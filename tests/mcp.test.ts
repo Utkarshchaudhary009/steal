@@ -1150,6 +1150,7 @@ describe("MCP provenance separation and tool execution", () => {
       1,
     );
 
+    const addQueued: Array<{ referenceId: string; userId: string }> = [];
     const add = await handleMcpPayload(
       {
         jsonrpc: "2.0",
@@ -1165,7 +1166,7 @@ describe("MCP provenance separation and tool execution", () => {
           },
         },
       },
-      auth,
+      { ...auth, onJobQueued: (j) => addQueued.push(j) },
     );
     assert.equal(add.status, 200);
     assert.ok(add.body && "result" in add.body);
@@ -1173,6 +1174,8 @@ describe("MCP provenance separation and tool execution", () => {
     assert.equal(insertedJobs.length, 1);
     assert.equal(insertedRefs[0].source_type, "link");
     assert.equal(insertedJobs[0].job_type, "process_link");
+    assert.equal(addQueued.length, 1);
+    assert.equal(addQueued[0]?.referenceId, insertedRefs[0].id);
     const addedItem = (
       add.body.result.structuredContent as {
         item: { kind: string; rawStatus: string };

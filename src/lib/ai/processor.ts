@@ -9,6 +9,7 @@ import {
   type UserContent,
 } from "ai";
 import sharp from "sharp";
+import { STALE_JOB_LOCK_MS } from "../db/repository.ts";
 import { createSupabaseServiceRoleClient } from "../supabase/server.ts";
 import {
   isSafeUserAssetPath,
@@ -86,7 +87,6 @@ const IMAGE_KIND_PRIORITY: Record<string, number> = {
   attachment: 3,
 };
 
-const STALE_LOCK_MS = 15 * 60 * 1000;
 const SAFE_ERROR_CODE_RE = /^[a-z0-9_.:-]{1,64}$/;
 const MAX_INFERENCE_IMAGE_DIMENSION = 1200;
 const INFERENCE_IMAGE_QUALITY = 85;
@@ -269,25 +269,22 @@ async function downloadAssetBytes(
   supabase: SupabaseClient,
   asset: AssetDbRow,
   maxBytes: number,
-): Promise<
-  | { ok: true; bytes: Uint8Array }
-  | { ok: false; error: string; terminal: boolean }
-> {
+): Promise<{ ok: true; bytes: Uint8Array } | { ok: false; error: string }> {
   if (Number(asset.size_bytes) > maxBytes) {
-    return { ok: false, error: "asset_too_large", terminal: true };
+    return { ok: false, error: "asset_too_large" };
   }
   const { data, error } = await supabase.storage
     .from(asset.bucket)
     .download(asset.storage_path);
   if (error || !data) {
-    return { ok: false, error: "storage_download_failed", terminal: false };
+    return { ok: false, error: "storage_download_failed" };
   }
   const bytes = new Uint8Array(await data.arrayBuffer());
   if (bytes.byteLength === 0) {
-    return { ok: false, error: "asset_empty", terminal: true };
+    return { ok: false, error: "asset_empty" };
   }
   if (bytes.byteLength > maxBytes) {
-    return { ok: false, error: "asset_too_large", terminal: true };
+    return { ok: false, error: "asset_too_large" };
   }
   return { ok: true, bytes };
 }
@@ -325,12 +322,18 @@ async function applyUserFirstMetadataBackfill(
     if (field === "source_quote" && patch.original_source_quote) {
       payload.original_source_quote = patch.original_source_quote;
     }
-    await supabase
+    const { error: updateErr } = await supabase
       .from("references")
       .update(payload)
       .eq("id", referenceId)
       .eq("user_id", userId)
       .or(`${field}.is.null,${field}.eq.""`);
+    if (updateErr) {
+      console.warn("[steal] Metadata backfill update failed", {
+        referenceId,
+        field,
+      });
+    }
   }
 }
 
@@ -389,7 +392,7 @@ async function claimJob(
   const isStaleRunning =
     job.status === "running" &&
     job.locked_at !== null &&
-    Date.now() - Date.parse(job.locked_at) > STALE_LOCK_MS;
+    Date.now() - Date.parse(job.locked_at) > STALE_JOB_LOCK_MS;
 
   if (job.status !== "pending" && !isStaleRunning) {
     return null;
@@ -429,7 +432,7 @@ async function finishJob(
   supabase: SupabaseClient,
   job: ProcessingJobRow,
   workerId: string,
-  status: "completed" | "partial" | "failed" | "pending",
+  status: "completed" | "partial" | "failed",
   lastError: string | null,
 ): Promise<boolean> {
   const { data, error } = await supabase
@@ -474,12 +477,11 @@ async function runLinkJob(params: {
 }): Promise<{
   status: "completed" | "partial" | "failed";
   error: string | null;
-  terminal?: boolean;
 }> {
   const targetUrl =
     params.ref.source_url?.trim() || params.ref.original_url?.trim() || "";
   if (!targetUrl) {
-    return { status: "failed", error: "missing_url", terminal: true };
+    return { status: "failed", error: "missing_url" };
   }
 
   const page = await fetchSafePage(targetUrl, {
@@ -490,7 +492,6 @@ async function runLinkJob(params: {
     return {
       status: "failed",
       error: sanitizeErrorCode(page.error, "fetch_failed"),
-      terminal: page.terminal,
     };
   }
 
@@ -524,7 +525,7 @@ async function runLinkJob(params: {
       params.ref.user_id,
       baseMeta,
     );
-    return { status: "partial", error: "empty_page_text", terminal: true };
+    return { status: "partial", error: "empty_page_text" };
   }
 
   try {
@@ -595,7 +596,6 @@ async function runImageJob(params: {
 }): Promise<{
   status: "completed" | "partial" | "failed";
   error: string | null;
-  terminal?: boolean;
 }> {
   const asset = selectImageAsset(
     params.assets,
@@ -610,12 +610,11 @@ async function runImageJob(params: {
     return {
       status: "failed",
       error: "unsupported_image_mime",
-      terminal: true,
     };
   }
   const dl = await downloadAssetBytes(params.supabase, asset, MAX_IMAGE_BYTES);
   if (!dl.ok) {
-    return { status: "failed", error: dl.error, terminal: dl.terminal };
+    return { status: "failed", error: dl.error };
   }
 
   const preparedImage = await prepareImageForInference(dl.bytes, mime);
@@ -703,7 +702,6 @@ async function runAudioJob(params: {
 }): Promise<{
   status: "completed" | "partial" | "failed";
   error: string | null;
-  terminal?: boolean;
 }> {
   const asset = selectAudioAsset(
     params.assets,
@@ -718,12 +716,11 @@ async function runAudioJob(params: {
     return {
       status: "failed",
       error: "unsupported_media_mime",
-      terminal: true,
     };
   }
   const dl = await downloadAssetBytes(params.supabase, asset, MAX_MEDIA_BYTES);
   if (!dl.ok) {
-    return { status: "failed", error: dl.error, terminal: dl.terminal };
+    return { status: "failed", error: dl.error };
   }
 
   const content: UserContent = [
@@ -753,7 +750,7 @@ async function runAudioJob(params: {
 
     const transcriptText = normalizeNullableModelText(output.transcript.text);
     if (!transcriptText) {
-      return { status: "failed", error: "no_speech_detected", terminal: true };
+      return { status: "failed", error: "no_speech_detected" };
     }
 
     // Never invent timestamps: LFM3-Omni-2B returns plain text, so segments stay [].
@@ -900,7 +897,6 @@ export async function processReferenceJob(
   let result: {
     status: "completed" | "partial" | "failed";
     error: string | null;
-    terminal?: boolean;
   };
 
   if (job.job_type === "process_link") {
@@ -942,7 +938,6 @@ export async function processReferenceJob(
       result = {
         status: "failed",
         error: "unsupported_job_type",
-        terminal: true,
       };
     }
   }

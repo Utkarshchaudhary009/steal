@@ -159,9 +159,10 @@ function isPublicIpv6Hextets(h: number[]): boolean {
   if (h0 === 0x2001 && (h1 === 0 || h1 === 0x0db8)) return false;
   // 6to4 (2002::/16) — can embed arbitrary private/loopback IPv4
   if (h0 === 0x2002) return false;
-  // ULA (fc00::/7), link-local (fe80::/10), multicast (ff00::/8)
+  // ULA (fc00::/7), link-local (fe80::/10), deprecated site-local (fec0::/10), multicast (ff00::/8)
   if ((h0 & 0xfe00) === 0xfc00) return false;
   if ((h0 & 0xffc0) === 0xfe80) return false;
+  if ((h0 & 0xffc0) === 0xfec0) return false;
   if ((h0 & 0xff00) === 0xff00) return false;
   return true;
 }
@@ -186,7 +187,10 @@ export function isPublicIpAddress(rawIp: string): boolean {
 }
 
 function isPrivateOrDisallowedHost(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const host = hostname
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
   if (
     host === "localhost" ||
     host === "0.0.0.0" ||

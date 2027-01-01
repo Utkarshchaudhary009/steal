@@ -196,7 +196,7 @@ export async function handleMcpHttpRequest(
     userId: auth.userId,
     authMethod: auth.authMethod,
     scopes: auth.scopes,
-    onJobQueued: options?.onJobQueued ?? auth.onJobQueued,
+    onJobQueued: options?.onJobQueued,
   });
 
   if (outcome.status === 202) {

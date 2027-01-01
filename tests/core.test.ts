@@ -219,6 +219,12 @@ describe("validation & SSRF URL guard", () => {
     assert.equal(validateSafeHttpUrl("http://[2001::1]/"), null);
     assert.equal(validateSafeHttpUrl("http://192.0.2.1/"), null);
     assert.equal(validateSafeHttpUrl("http://198.18.0.1/"), null);
+    assert.equal(validateSafeHttpUrl("http://localhost./"), null);
+    assert.equal(
+      validateSafeHttpUrl("http://metadata.google.internal./"),
+      null,
+    );
+    assert.equal(validateSafeHttpUrl("http://[fec0::1]/"), null);
   });
 
   it("validates UUIDs, hex colors, collections, references, and preferences", () => {
