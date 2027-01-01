@@ -106,7 +106,8 @@ Migrations `0001`–`0006` in [`supabase/migrations/`](../supabase/migrations/) 
 
 ## 5. Operational and pending follow-ups
 
-- **Apply migration `0008` to live Supabase:** run [`0008_index_image_tags.sql`](../supabase/migrations/0008_index_image_tags.sql) (`supabase db push` or SQL Editor) so `extracted_content.search_tsv` indexes `image_tags`.
+- **Configure inference service in Next.js:** set `OLLAMA_BASE_URL` (HTTPS or loopback HTTP only, no embedded credentials) and optional `OLLAMA_MODEL`, `OLLAMA_API_KEY`, `OLLAMA_SUPPORTS_STRUCTURED_OUTPUTS` (see `.env.example`). Any jobs queued while `OLLAMA_BASE_URL` was unset fail as `ollama_not_configured` (or if already pending from before this change, mark them `failed` before retrying).
+- **Apply pending migrations to live Supabase:** run `supabase db push` (or if using the SQL Editor, verify and apply all pending migrations in order — especially [`0006_processing_jobs_active_unique.sql`](../supabase/migrations/0006_processing_jobs_active_unique.sql) and [`0008_index_image_tags.sql`](../supabase/migrations/0008_index_image_tags.sql) so `processing_jobs_active_ref_type_uidx` and `image_tags` FTS are both present).
 - **Audio format support for recorded voice memos:** browser `MediaRecorder` outputs `audio/webm` / `audio/mp4`, while OpenAI-compatible audio processing currently accepts WAV/MP3.
 
 ## 6. Planned / next

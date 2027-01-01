@@ -177,12 +177,84 @@ const STRIP_BLOCK_TAGS = new Set([
   "svg",
   "iframe",
   "object",
-  "embed",
 ]);
+
+function asciiLower(input: string): string {
+  // ASCII-only lowercase keeps UTF-16 offsets 1:1 with `input` (e.g. `İ` expands under `.toLowerCase()`).
+  return input.replace(/[A-Z]/g, (c) =>
+    String.fromCharCode(c.charCodeAt(0) + 32),
+  );
+}
 
 function isTagNameChar(ch: string): boolean {
   const code = ch.charCodeAt(0);
   return (code >= 97 && code <= 122) || (code >= 48 && code <= 57);
+}
+
+function isHtmlTagBoundary(ch: string): boolean {
+  return (
+    ch === ">" ||
+    ch === "/" ||
+    ch === " " ||
+    ch === "\t" ||
+    ch === "\n" ||
+    ch === "\r" ||
+    ch === "\f"
+  );
+}
+
+/** Linear-time replacement for `<[^>]+>` to prevent CWE-1333 ReDoS on repeated `<`. */
+function stripHtmlTags(input: string): string {
+  const out: string[] = [];
+  let i = 0;
+  while (i < input.length) {
+    const lt = input.indexOf("<", i);
+    if (lt === -1) {
+      out.push(input.slice(i));
+      break;
+    }
+    if (lt > i) out.push(input.slice(i, lt));
+    const gt = input.indexOf(">", lt + 1);
+    if (gt === -1) {
+      // Unclosed `<` — emit literally so we don't rescan remaining suffix.
+      out.push("<");
+      i = lt + 1;
+      continue;
+    }
+    out.push(" ");
+    i = gt + 1;
+  }
+  return out.join("");
+}
+
+/** Linear-time `<title>...</title>` extractor to avoid ReDoS on unclosed `<title>`. */
+function extractTitleTag(html: string): string | null {
+  const lower = asciiLower(html);
+  let pos = 0;
+  while (pos < lower.length) {
+    const lt = lower.indexOf("<title", pos);
+    if (lt === -1) return null;
+    const after = lower[lt + 6] ?? "";
+    if (!isHtmlTagBoundary(after)) {
+      pos = lt + 6;
+      continue;
+    }
+    const openEnd = lower.indexOf(">", lt + 6);
+    if (openEnd === -1) return null;
+    const closeIdx = lower.indexOf("</title", openEnd + 1);
+    if (closeIdx === -1) return null;
+    const closeAfter = lower[closeIdx + 7] ?? "";
+    if (closeAfter && !isHtmlTagBoundary(closeAfter)) {
+      pos = closeIdx + 7;
+      continue;
+    }
+    const raw = html.slice(openEnd + 1, closeIdx);
+    const cleaned = decodeHtmlEntities(stripHtmlTags(raw))
+      .replace(/\s+/g, " ")
+      .trim();
+    return cleaned || null;
+  }
+  return null;
 }
 
 /**
@@ -190,10 +262,7 @@ function isTagNameChar(ch: string): boolean {
  * Avoids quadratic regex backtracking on unclosed `<script>` or `<!--`.
  */
 function stripHtmlCommentsAndBlocks(html: string): string {
-  // ASCII-only lowercase keeps UTF-16 offsets 1:1 with `html` (e.g. `İ` expands under `.toLowerCase()`).
-  const lower = html.replace(/[A-Z]/g, (c) =>
-    String.fromCharCode(c.charCodeAt(0) + 32),
-  );
+  const lower = asciiLower(html);
   const out: string[] = [];
   let i = 0;
 
@@ -277,12 +346,7 @@ export function extractHtmlDocument(
   html: string,
   finalUrl: string,
 ): Omit<FetchedPage, "ok" | "finalUrl" | "contentType"> {
-  const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-  const titleTag = titleMatch?.[1]
-    ? decodeHtmlEntities(titleMatch[1].replace(/<[^>]+>/g, " "))
-        .replace(/\s+/g, " ")
-        .trim()
-    : null;
+  const titleTag = extractTitleTag(html);
 
   const title =
     extractMetaContent(html, ["og:title", "twitter:title"]) || titleTag || null;
@@ -308,18 +372,19 @@ export function extractHtmlDocument(
   }
 
   // Strip non-content blocks before converting HTML to readable plain text/markdown.
-  const stripped = stripHtmlCommentsAndBlocks(html)
-    .replace(/<(br|hr)\s*\/?>/gi, "\n")
-    .replace(
-      /<\/(p|div|section|article|main|li|h[1-6]|tr|blockquote|pre)>/gi,
-      "\n",
-    )
-    .replace(
-      /<h([1-6])\b[^>]*>/gi,
-      (_m, lvl: string) => `\n${"#".repeat(Number(lvl))} `,
-    )
-    .replace(/<li\b[^>]*>/gi, "\n- ")
-    .replace(/<[^>]+>/g, " ");
+  const stripped = stripHtmlTags(
+    stripHtmlCommentsAndBlocks(html)
+      .replace(/<(br|hr)\s*\/?>/gi, "\n")
+      .replace(
+        /<\/(p|div|section|article|main|li|h[1-6]|tr|blockquote|pre)>/gi,
+        "\n",
+      )
+      .replace(
+        /<h([1-6])\b[^>]*>/gi,
+        (_m, lvl: string) => `\n${"#".repeat(Number(lvl))} `,
+      )
+      .replace(/<li\b[^>]*>/gi, "\n- "),
+  );
 
   const markdown = clipText(
     decodeHtmlEntities(stripped)
@@ -389,10 +454,28 @@ const DEFAULT_REQUEST_HEADERS = {
   "Accept-Encoding": "identity",
 };
 
+function parseContentTypeHeader(header: string): {
+  contentType: string;
+  charset: string | null;
+} {
+  const parts = header.split(";");
+  const contentType = parts[0]?.trim().toLowerCase() ?? "";
+  let charset: string | null = null;
+  for (let i = 1; i < parts.length; i += 1) {
+    const match = parts[i]?.trim().match(/^charset\s*=\s*"?([^";\s]+)"?$/i);
+    if (match?.[1]) {
+      charset = match[1].trim().toLowerCase();
+      break;
+    }
+  }
+  return { contentType, charset };
+}
+
 type HopResponse = {
   status: number;
   location: string | null;
   contentType: string;
+  charset: string | null;
   contentEncoding: string;
   readBounded: (
     maxBytes: number,
@@ -456,8 +539,8 @@ function pinnedHttpGet(
         const contentTypeHeader = Array.isArray(rawContentType)
           ? (rawContentType[0] ?? "")
           : (rawContentType ?? "");
-        const contentType =
-          contentTypeHeader.split(";")[0]?.trim().toLowerCase() ?? "";
+        const { contentType, charset } =
+          parseContentTypeHeader(contentTypeHeader);
         const rawEncoding = res.headers["content-encoding"];
         const encodingHeader = Array.isArray(rawEncoding)
           ? (rawEncoding[0] ?? "")
@@ -468,6 +551,7 @@ function pinnedHttpGet(
           status,
           location,
           contentType,
+          charset,
           contentEncoding,
           cancel: async () => {
             res.destroy();
@@ -563,7 +647,21 @@ export async function fetchSafePage(
   const deadline = Date.now() + timeoutMs;
 
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
-    const check = await validatePublicUrlWithDns(currentUrl, lookupFn);
+    const dnsRemainingMs = deadline - Date.now();
+    if (dnsRemainingMs <= 0) {
+      return { ok: false, error: "fetch_timeout", terminal: false };
+    }
+    let dnsTimer: ReturnType<typeof setTimeout> | undefined;
+    const check = await Promise.race([
+      validatePublicUrlWithDns(currentUrl, lookupFn),
+      new Promise<"timeout">((resolve) => {
+        dnsTimer = setTimeout(() => resolve("timeout"), dnsRemainingMs);
+      }),
+    ]);
+    if (dnsTimer) clearTimeout(dnsTimer);
+    if (check === "timeout") {
+      return { ok: false, error: "fetch_timeout", terminal: false };
+    }
     if (!check.ok) {
       return {
         ok: false,
@@ -590,16 +688,16 @@ export async function fetchSafePage(
           signal: AbortSignal.timeout(remainingMs),
           headers: DEFAULT_REQUEST_HEADERS,
         });
+        const parsedCt = parseContentTypeHeader(
+          response.headers.get("content-type") ?? "",
+        );
         hopRes = {
           status: response.status,
           location: response.headers.get("location"),
-          contentType: (response.headers.get("content-type") ?? "")
-            .split(";")[0]
-            ?.trim()
-            .toLowerCase(),
-          contentEncoding: (response.headers.get("content-encoding") ?? "")
-            .trim()
-            .toLowerCase(),
+          contentType: parsedCt.contentType,
+          charset: parsedCt.charset,
+          // Standard fetch() transparently decompresses while preserving content-encoding.
+          contentEncoding: "",
           readBounded: (limit) => readBodyBounded(response, limit),
           cancel: async () => {
             await response.body?.cancel().catch(() => {});
@@ -663,9 +761,13 @@ export async function fetchSafePage(
     if (!bodyRes.ok) {
       return { ok: false, error: bodyRes.error, terminal: true };
     }
-    const text = new TextDecoder("utf-8", { fatal: false }).decode(
-      bodyRes.bytes,
-    );
+    let decoder: TextDecoder;
+    try {
+      decoder = new TextDecoder(hopRes.charset || "utf-8", { fatal: false });
+    } catch {
+      return { ok: false, error: "unsupported_charset", terminal: true };
+    }
+    const text = decoder.decode(bodyRes.bytes);
 
     if (
       contentType === "text/html" ||

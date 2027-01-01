@@ -115,6 +115,21 @@ export type ProcessJobDeps = {
   workerId?: string;
 };
 
+const INFERENCE_TIMEOUT_MS = 35_000;
+
+function classifyInferenceError(err: unknown): string {
+  if (NoObjectGeneratedError.isInstance(err)) {
+    return "structured_output_invalid";
+  }
+  if (
+    err instanceof Error &&
+    (err.name === "TimeoutError" || err.name === "AbortError")
+  ) {
+    return "inference_timeout";
+  }
+  return "inference_failed";
+}
+
 function normalizeNullableModelText(value: string | null): string {
   const trimmed = (value ?? "").trim();
   if (!trimmed || /^(null|none)$/i.test(trimmed)) return "";
@@ -440,12 +455,13 @@ async function updateReferenceStatus(
   userId: string,
   status: "processing" | "completed" | "partial" | "failed",
   lastError: string | null,
-): Promise<void> {
-  await supabase
+): Promise<boolean> {
+  const { error } = await supabase
     .from("references")
     .update({ status, last_error: lastError })
     .eq("id", referenceId)
     .eq("user_id", userId);
+  return !error;
 }
 
 async function runLinkJob(params: {
@@ -518,6 +534,8 @@ async function runLinkJob(params: {
       output: Output.object({ schema: LinkProcessingSchema }),
       temperature: 0,
       maxOutputTokens: 768,
+      maxRetries: 0,
+      abortSignal: AbortSignal.timeout(INFERENCE_TIMEOUT_MS),
       messages: [
         {
           role: "user",
@@ -563,9 +581,7 @@ async function runLinkJob(params: {
       params.ref.user_id,
       baseMeta,
     );
-    const code = NoObjectGeneratedError.isInstance(err)
-      ? "structured_output_invalid"
-      : "inference_failed";
+    const code = classifyInferenceError(err);
     return { status: "partial", error: code };
   }
 }
@@ -623,6 +639,8 @@ async function runImageJob(params: {
       output: Output.object({ schema: ImageProcessingSchema }),
       temperature: 0,
       maxOutputTokens: 512,
+      maxRetries: 0,
+      abortSignal: AbortSignal.timeout(INFERENCE_TIMEOUT_MS),
       messages: [{ role: "user", content }],
     });
 
@@ -671,9 +689,7 @@ async function runImageJob(params: {
       ? { status: "completed", error: null }
       : { status: "partial", error: "lenses_upsert_failed" };
   } catch (err) {
-    const code = NoObjectGeneratedError.isInstance(err)
-      ? "structured_output_invalid"
-      : "inference_failed";
+    const code = classifyInferenceError(err);
     return { status: "failed", error: code };
   }
 }
@@ -730,6 +746,8 @@ async function runAudioJob(params: {
       output: Output.object({ schema: AudioProcessingSchema }),
       temperature: 0,
       maxOutputTokens: 768,
+      maxRetries: 0,
+      abortSignal: AbortSignal.timeout(INFERENCE_TIMEOUT_MS),
       messages: [{ role: "user", content }],
     });
 
@@ -777,9 +795,7 @@ async function runAudioJob(params: {
       ? { status: "completed", error: null }
       : { status: "partial", error: "lenses_upsert_failed" };
   } catch (err) {
-    const code = NoObjectGeneratedError.isInstance(err)
-      ? "structured_output_invalid"
-      : "inference_failed";
+    const code = classifyInferenceError(err);
     return { status: "failed", error: code };
   }
 }
@@ -800,11 +816,37 @@ export async function processReferenceJob(
   const configured = deps.model
     ? { model: deps.model, modelId: deps.modelId ?? "lfm3-omni-2b" }
     : createProcessingModel();
+  const workerId = deps.workerId ?? `nextjs-api-${randomUUID().slice(0, 12)}`;
   if (!configured) {
+    // Claim and fail the job so it does not stay stuck pending and block retry with 409.
+    const unconfiguredJob = await claimJob(
+      supabase,
+      params.referenceId,
+      params.userId,
+      workerId,
+      params.jobId,
+    );
+    if (unconfiguredJob) {
+      const finished = await finishJob(
+        supabase,
+        unconfiguredJob,
+        workerId,
+        "failed",
+        "ollama_not_configured",
+      );
+      if (finished) {
+        await updateReferenceStatus(
+          supabase,
+          params.referenceId,
+          params.userId,
+          "failed",
+          "ollama_not_configured",
+        );
+      }
+    }
     return { outcome: "unconfigured", error: "ollama_not_configured" };
   }
 
-  const workerId = deps.workerId ?? `nextjs-api-${randomUUID().slice(0, 12)}`;
   const job = await claimJob(
     supabase,
     params.referenceId,
@@ -834,14 +876,24 @@ export async function processReferenceJob(
     .maybeSingle();
 
   if (refErr || !refData) {
-    await finishJob(
+    const errCode = refErr ? "reference_fetch_failed" : "reference_not_found";
+    const finished = await finishJob(
       supabase,
       job,
       workerId,
       "failed",
-      refErr ? "reference_fetch_failed" : "reference_not_found",
+      errCode,
     );
-    return { outcome: "failed", error: "reference_not_found" };
+    if (finished && refErr) {
+      await updateReferenceStatus(
+        supabase,
+        params.referenceId,
+        params.userId,
+        "failed",
+        errCode,
+      );
+    }
+    return { outcome: "failed", error: errCode };
   }
   const ref = refData as ReferenceDbRow;
 
@@ -909,13 +961,16 @@ export async function processReferenceJob(
   if (!finished) {
     return { outcome: "skipped" };
   }
-  await updateReferenceStatus(
+  const refUpdated = await updateReferenceStatus(
     supabase,
     ref.id,
     ref.user_id,
     result.status,
     result.error,
   );
+  if (!refUpdated) {
+    return { outcome: "partial", error: "reference_status_update_failed" };
+  }
   return {
     outcome: result.status,
     ...(result.error ? { error: result.error } : {}),

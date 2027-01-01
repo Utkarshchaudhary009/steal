@@ -1421,6 +1421,11 @@ describe("MCP provenance separation and tool execution", () => {
     );
 
     // Retry twice on failed link returns JOB_ALREADY_ACTIVE on the second call.
+    const queued: Array<{
+      referenceId: string;
+      userId: string;
+      jobId?: string;
+    }> = [];
     const firstRetry = await handleMcpPayload(
       {
         jsonrpc: "2.0",
@@ -1428,10 +1433,13 @@ describe("MCP provenance separation and tool execution", () => {
         method: "tools/call",
         params: { name: "retry_reference", arguments: { id: REF_A_ID } },
       },
-      auth,
+      { ...auth, onJobQueued: (j) => queued.push(j) },
     );
     assert.ok(firstRetry.body && "result" in firstRetry.body);
     assert.equal(firstRetry.body.result.isError, undefined);
+    assert.equal(queued.length, 1);
+    assert.equal(queued[0]?.referenceId, REF_A_ID);
+    assert.ok(queued[0]?.jobId);
 
     const secondRetry = await handleMcpPayload(
       {

@@ -1254,5 +1254,118 @@ describe("processReferenceJob end-to-end orchestration", () => {
       "https://example.com",
     );
     assert.equal(unicodeExtracted.markdown, `${"İ".repeat(20)}\nVisible`);
+
+    // Void <embed> must not swallow following content.
+    const embedExtracted = extractHtmlDocument(
+      '<p>Before</p><embed src="a.swf"><p>After</p>',
+      "https://example.com",
+    );
+    assert.equal(embedExtracted.markdown, "Before\nAfter");
+
+    // Repeated unclosed `<` and `<title>` must complete in linear time (CWE-1333).
+    const ltStart = performance.now();
+    extractHtmlDocument("<".repeat(50_000), "https://example.com");
+    const ltElapsed = performance.now() - ltStart;
+    assert.ok(ltElapsed < 500, `expected linear < strip, took ${ltElapsed}ms`);
+
+    const titleStart = performance.now();
+    extractHtmlDocument("<title>".repeat(50_000), "https://example.com");
+    const titleElapsed = performance.now() - titleStart;
+    assert.ok(
+      titleElapsed < 500,
+      `expected linear <title> scan, took ${titleElapsed}ms`,
+    );
+  });
+
+  it("bounds DNS lookup by fetch timeout and decodes declared charset", async () => {
+    const start = performance.now();
+    const timedOut = await fetchSafePage("https://slow-dns.example/", {
+      timeoutMs: 30,
+      lookupFn: (async () => {
+        await new Promise((r) => setTimeout(r, 150));
+        return [{ address: "93.184.216.34", family: 4 }];
+      }) as unknown as typeof import("node:dns/promises").lookup,
+      fetchImpl: async () => new Response("ok", { status: 200 }),
+    });
+    const elapsed = performance.now() - start;
+    assert.equal(timedOut.ok, false);
+    if (!timedOut.ok) assert.equal(timedOut.error, "fetch_timeout");
+    assert.ok(elapsed < 120, `expected DNS timeout <120ms, took ${elapsed}ms`);
+
+    // Windows-1252 "café" = [0x63, 0x61, 0x66, 0xe9]
+    const win1252 = await fetchSafePage("https://latin.example/", {
+      lookupFn: (async () => [
+        { address: "93.184.216.34", family: 4 },
+      ]) as unknown as typeof import("node:dns/promises").lookup,
+      fetchImpl: async () =>
+        new Response(new Uint8Array([0x63, 0x61, 0x66, 0xe9]), {
+          status: 200,
+          headers: { "content-type": "text/plain; charset=windows-1252" },
+        }),
+    });
+    assert.equal(win1252.ok, true);
+    if (win1252.ok) assert.equal(win1252.markdown, "café");
+
+    const badCharset = await fetchSafePage("https://bad-cs.example/", {
+      lookupFn: (async () => [
+        { address: "93.184.216.34", family: 4 },
+      ]) as unknown as typeof import("node:dns/promises").lookup,
+      fetchImpl: async () =>
+        new Response("hi", {
+          status: 200,
+          headers: { "content-type": "text/plain; charset=not-a-real-charset" },
+        }),
+    });
+    assert.equal(badCharset.ok, false);
+    if (!badCharset.ok) assert.equal(badCharset.error, "unsupported_charset");
+  });
+
+  it("fails pending job when Ollama is unconfigured so retry stays unblocked", async () => {
+    const prev = process.env.OLLAMA_BASE_URL;
+    delete process.env.OLLAMA_BASE_URL;
+    try {
+      const fake = makeFakeSupabase({
+        job: {
+          id: JOB_ID,
+          reference_id: REF_ID,
+          user_id: USER_ID,
+          job_type: "process_link",
+          status: "pending",
+          attempts: 0,
+          max_attempts: 3,
+          locked_at: null,
+          locked_by: null,
+        },
+        ref: {
+          id: REF_ID,
+          user_id: USER_ID,
+          source_type: "link",
+          source_url: "https://example.com/unconfigured",
+          original_url: "https://example.com/unconfigured",
+          title: "",
+          description: "",
+          site_name: "",
+          canonical_url: null,
+          preview_image_url: null,
+          user_note: "",
+          why: "",
+          source_quote: "",
+          original_source_quote: null,
+          status: "pending",
+          last_error: null,
+        },
+      });
+      const out = await processReferenceJob(
+        { referenceId: REF_ID, userId: USER_ID },
+        { supabase: fake.supabase },
+      );
+      assert.equal(out.outcome, "unconfigured");
+      assert.equal(out.error, "ollama_not_configured");
+      assert.equal(fake.jobState.status, "failed");
+      assert.equal(fake.refState.status, "failed");
+      assert.equal(fake.refState.last_error, "ollama_not_configured");
+    } finally {
+      if (prev !== undefined) process.env.OLLAMA_BASE_URL = prev;
+    }
   });
 });
