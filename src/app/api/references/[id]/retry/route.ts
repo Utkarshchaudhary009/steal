@@ -1,7 +1,10 @@
-import { NextResponse } from "next/server";
+import { after, NextResponse } from "next/server";
+import { runScheduledProcessing } from "@/lib/ai/processor";
 import { ensureUnsortedCollection, retryReference } from "@/lib/db/repository";
 import { requireAuthenticatedSupabase } from "@/lib/supabase/api-auth";
 import { isUuid } from "@/lib/validation";
+
+export const maxDuration = 60;
 
 export async function POST(
   _request: Request,
@@ -51,6 +54,14 @@ export async function POST(
         { status: 409 },
       );
     }
+
+    after(() =>
+      runScheduledProcessing({
+        referenceId: id,
+        userId: auth.userId,
+        jobId: result.job.id,
+      }),
+    );
 
     return NextResponse.json(
       {

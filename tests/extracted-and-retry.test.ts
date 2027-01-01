@@ -14,10 +14,7 @@ import {
   listReferences,
   retryReference,
 } from "../src/lib/db/repository.ts";
-import {
-  hasVisibleExtractedContent,
-  isRetryableItemKind,
-} from "../src/lib/items.ts";
+import { isRetryableItemKind } from "../src/lib/items.ts";
 import { VALID_ITEM_KINDS } from "../src/lib/validation.ts";
 
 type FakeCall = {
@@ -185,20 +182,6 @@ describe("extracted_content mapping & loading", () => {
       imageTags: ["ui", "dashboard"],
       extractedAt: "2026-12-30T01:00:00.000Z",
     });
-
-    assert.equal(hasVisibleExtractedContent(undefined), false);
-    assert.equal(
-      hasVisibleExtractedContent({
-        extractor: "firecrawl",
-        markdown: "   ",
-        ocrText: "",
-        imageDescription: "\n",
-        imageTags: ["", "   "],
-        extractedAt: "",
-      }),
-      false,
-    );
-    assert.equal(hasVisibleExtractedContent(mapped), true);
 
     const ref = mapReferenceRow(makeRefRow(), {
       unsortedCollectionId: UNSORTED_ID,
@@ -840,13 +823,14 @@ describe("0006_processing_jobs_active_unique.sql and route/UI safety contracts",
     assert.equal(route.includes("err.message"), false);
   });
 
-  it("item-detail-view renders extracted content safely without dangerouslySetInnerHTML and respects reduced motion", () => {
+  it("item-detail-view hides extracted content while keeping derived transcript, retry controls, and safe rendering", () => {
     const view = readFileSync(
       "src/components/steal/item-detail-view.tsx",
       "utf8",
     );
     assert.equal(view.includes("dangerouslySetInnerHTML"), false);
-    assert.match(view, /Extracted content/);
+    assert.equal(view.includes("Extracted content"), false);
+    assert.equal(view.includes("Loading extracted content"), false);
     assert.match(view, /Derived/);
     assert.match(view, /Retry processing/);
     assert.match(view, /Retry if stuck/);

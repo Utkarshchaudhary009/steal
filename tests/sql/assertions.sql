@@ -158,9 +158,9 @@ insert into public.references (
      'https://secret.example/doc', 'https://secret.example/doc',
      'The Secret Plan', 'Private', 'secret.example', 'Top secret', '', 'For the eyes only', null, 'completed', '2026-01-11T10:00:00Z');
 
-insert into public.extracted_content (reference_id, user_id, extractor, markdown, ocr_text, image_description) values
-    ('10000000-0000-4000-8000-000000000010', 'user_a', 'test', 'Kerning heuristics @@@', 'OCRBANNER ###', 'Minimalist brutalist poster %%%'),
-    ('20000000-0000-4000-8000-000000000001', 'user_b', 'test', 'userb_only_extracted', '', '');
+insert into public.extracted_content (reference_id, user_id, extractor, markdown, ocr_text, image_description, image_tags) values
+    ('10000000-0000-4000-8000-000000000010', 'user_a', 'test', 'Kerning heuristics @@@', 'OCRBANNER ###', 'Minimalist brutalist poster %%%', array['tagcobalt', 'bauhaus']),
+    ('20000000-0000-4000-8000-000000000001', 'user_b', 'test', 'userb_only_extracted', '', '', array['userb_only_tag']);
 
 insert into public.transcripts (reference_id, user_id, provider, model, text) values
     ('10000000-0000-4000-8000-000000000010', 'user_a', 'test', 'whisper', 'Always prototype typography on real hardware ^^^'),
@@ -421,7 +421,7 @@ begin
         raise exception 'FAIL: reference_lenses.brief matched punctuation-only query (count=%)', v_cnt;
     end if;
 
-    -- Heavy body FTS: extracted_content (image_description + ocr_text)
+    -- Heavy body FTS: extracted_content (image_description + ocr_text + image_tags)
     select array_agg(reference_id) into v_ids from public.search_references('brutalist');
     select evidence into v_ev from public.search_references('brutalist')
     where reference_id = '10000000-0000-4000-8000-000000000010';
@@ -435,6 +435,17 @@ begin
     if v_ids is distinct from array['10000000-0000-4000-8000-000000000010'::uuid]
        or not coalesce('Extracted' = any(v_ev), false) then
         raise exception 'FAIL: extracted_content ocr_text FTS failed (ids=%, ev=%)', v_ids, v_ev;
+    end if;
+    select array_agg(reference_id) into v_ids from public.search_references('tagcobalt');
+    select evidence into v_ev from public.search_references('tagcobalt')
+    where reference_id = '10000000-0000-4000-8000-000000000010';
+    if v_ids is distinct from array['10000000-0000-4000-8000-000000000010'::uuid]
+       or not coalesce('Extracted' = any(v_ev), false) then
+        raise exception 'FAIL: extracted_content image_tags FTS failed (ids=%, ev=%)', v_ids, v_ev;
+    end if;
+    select count(*) into v_cnt from public.search_references('userb_only_tag');
+    if v_cnt is distinct from 0 then
+        raise exception 'FAIL: leaked user_b extracted_content image_tags row (count=%)', v_cnt;
     end if;
 
     -- Heavy body FTS: transcripts

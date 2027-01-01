@@ -22,5 +22,8 @@ done < <(find "${REPO_ROOT}/supabase/migrations" -maxdepth 1 -type f -name '*.sq
 echo "==> Re-applying 0007_storage_rls_and_search_fallback.sql to verify idempotency"
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "${REPO_ROOT}/supabase/migrations/0007_storage_rls_and_search_fallback.sql"
 
+echo "==> Re-applying 0008_index_image_tags.sql to verify idempotency"
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "${REPO_ROOT}/supabase/migrations/0008_index_image_tags.sql"
+
 echo "==> Running behavioral RLS and search assertions"
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$ASSERTIONS_SQL"

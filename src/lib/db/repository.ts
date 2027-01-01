@@ -1272,7 +1272,9 @@ async function searchReferencesForServiceRole(
         idChunks.map((chunk) =>
           supabase
             .from("extracted_content")
-            .select("reference_id, markdown, ocr_text, image_description")
+            .select(
+              "reference_id, markdown, ocr_text, image_description, image_tags",
+            )
             .eq("user_id", userId)
             .in("reference_id", chunk),
         ),
@@ -1324,6 +1326,7 @@ async function searchReferencesForServiceRole(
       markdown: string | null;
       ocr_text: string | null;
       image_description: string | null;
+      image_tags: string[] | null;
     }
   >();
   for (const res of extractedChunks) {
@@ -1332,6 +1335,7 @@ async function searchReferencesForServiceRole(
       markdown: string | null;
       ocr_text: string | null;
       image_description: string | null;
+      image_tags: string[] | null;
     }[]) {
       extractedByRef.set(e.reference_id, e);
     }
@@ -1417,11 +1421,17 @@ async function searchReferencesForServiceRole(
     if (includesInsensitive(colName, needle)) evidence.push("Collection");
     if (includesInsensitive(r.source_type, needle)) evidence.push("Type");
 
+    const extractedTags = Array.isArray(ec?.image_tags)
+      ? ec.image_tags
+          .filter((t): t is string => typeof t === "string")
+          .join(" ")
+      : "";
     const extractedMatched =
       ec !== undefined &&
       (includesInsensitive(ec.markdown, needle) ||
         includesInsensitive(ec.ocr_text, needle) ||
-        includesInsensitive(ec.image_description, needle));
+        includesInsensitive(ec.image_description, needle) ||
+        includesInsensitive(extractedTags, needle));
     if (extractedMatched) evidence.push("Extracted");
 
     const transcriptMatched = includesInsensitive(transcript, needle);
@@ -1447,7 +1457,14 @@ async function searchReferencesForServiceRole(
         ? ec.image_description
         : includesInsensitive(ec.ocr_text, needle)
           ? ec.ocr_text
-          : ec.markdown || ec.image_description || ec.ocr_text;
+          : includesInsensitive(ec.markdown, needle)
+            ? ec.markdown
+            : includesInsensitive(extractedTags, needle)
+              ? extractedTags
+              : ec.markdown ||
+                ec.image_description ||
+                ec.ocr_text ||
+                extractedTags;
       snippet = source?.slice(0, 220) || undefined;
     } else if (lensMatched && lens?.brief) {
       snippet = lens.brief;

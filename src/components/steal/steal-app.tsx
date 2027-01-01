@@ -512,7 +512,7 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
     })
       .then(async (res) => {
         if (!res.ok) {
-          let errMsg = "Could not load extracted content";
+          let errMsg = "Could not load reference details";
           try {
             const body = (await res.json()) as { error?: string };
             if (body?.error) errMsg = body.error;
@@ -530,6 +530,15 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
         const statusUnchanged =
           (itemStatusVersionRef.current.get(targetId) ?? 0) ===
           startStatusVersion;
+        if (
+          statusUnchanged &&
+          fresh.rawStatus !== "pending" &&
+          fresh.rawStatus !== "processing"
+        ) {
+          setRetryFeedback((cur) =>
+            cur && cur.id === targetId && !cur.error ? null : cur,
+          );
+        }
         setItems((prev) =>
           prev.map((it) => {
             if (it.id !== targetId) return it;
@@ -575,7 +584,7 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
           message:
             err instanceof Error
               ? err.message
-              : "Could not load extracted content",
+              : "Could not load reference details",
         });
       });
 
@@ -2845,11 +2854,27 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
           onFilesSelected={handleFilesSelected}
           onAudioFileSelected={(f) => {
             pendingAudioBlobRef.current = f;
+            const audioUrl = URL.createObjectURL(f);
             setVoiceMemo({
               durationSec: 0,
-              audioUrl: URL.createObjectURL(f),
+              audioUrl,
               transcriptStatus: "pending",
             });
+            const probe = new Audio(audioUrl);
+            probe.preload = "metadata";
+            probe.onloadedmetadata = () => {
+              const durationSec =
+                Number.isFinite(probe.duration) && probe.duration > 0
+                  ? Math.max(1, Math.round(probe.duration))
+                  : 0;
+              if (durationSec > 0) {
+                setVoiceMemo((cur) =>
+                  cur && cur.audioUrl === audioUrl
+                    ? { ...cur, durationSec }
+                    : cur,
+                );
+              }
+            };
             setMicError(null);
           }}
           onSave={handleSave}

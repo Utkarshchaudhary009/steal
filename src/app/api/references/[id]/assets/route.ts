@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { NextResponse } from "next/server";
+import { after, NextResponse } from "next/server";
+import { runScheduledProcessing } from "@/lib/ai/processor";
 import { createSignedAssetUrl } from "@/lib/db/repository";
 import { requireAuthenticatedSupabase } from "@/lib/supabase/api-auth";
 import {
@@ -15,6 +16,8 @@ import {
   sanitizeAssetFilename,
 } from "@/lib/uploads";
 import { isUuid } from "@/lib/validation";
+
+export const maxDuration = 60;
 
 type InsertedAsset = {
   id: string;
@@ -131,6 +134,15 @@ async function recordAssetAndRespond(
     return NextResponse.json(
       { error: insertErr?.message || "Failed to record asset" },
       { status: 500 },
+    );
+  }
+
+  if (normalized.isImage || normalized.isAudio) {
+    after(() =>
+      runScheduledProcessing({
+        referenceId: params.referenceId,
+        userId: params.userId,
+      }),
     );
   }
 
