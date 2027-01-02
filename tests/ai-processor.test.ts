@@ -7,6 +7,13 @@ import { generateText, Output } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
 import sharp from "sharp";
 import {
+  DEFAULT_FCB_TIMEOUT_MS,
+  getFcbConfig,
+  scrapeWithFcb,
+} from "../src/lib/ai/fcb.ts";
+import {
+  INFERENCE_TIMEOUT_MS,
+  isLikelyPromptEcho,
   prepareImageForInference,
   processReferenceJob,
 } from "../src/lib/ai/processor.ts";
@@ -18,12 +25,8 @@ import {
   LinkProcessingSchema,
   wrapUntrustedSource,
 } from "../src/lib/ai/schemas.ts";
-import {
-  extractHtmlDocument,
-  fetchSafePage,
-  isPublicIpAddress,
-} from "../src/lib/ai/url-fetch.ts";
 import { retryReference } from "../src/lib/db/repository.ts";
+import { isPublicIpAddress } from "../src/lib/validation.ts";
 
 const USER_ID = "user_ai_owner";
 const REF_ID = "22222222-2222-4222-8222-222222222222";
@@ -358,15 +361,20 @@ describe("AI schemas and user-first metadata merge", () => {
     });
   });
 
-  it("drops unsafe URLs in metadata candidates", () => {
+  it("drops unsafe URLs in metadata candidates and trims trailing slashes on site_name", () => {
     const patch = buildUserFirstMetadataPatch(
-      { canonical_url: null, preview_image_url: null },
+      { canonical_url: null, preview_image_url: null, site_name: null },
       {
         canonical_url: "javascript:alert(1)",
         preview_image_url: "http://127.0.0.1/secret.png",
+        site_name: "example.com/",
       },
     );
-    assert.deepEqual(patch, {});
+    assert.deepEqual(patch, { site_name: "example.com" });
+    assert.deepEqual(
+      buildUserFirstMetadataPatch({ site_name: null }, { site_name: "/// " }),
+      {},
+    );
   });
 
   it("XML-escapes untrusted source content and validates nullable schemas", () => {
@@ -431,7 +439,151 @@ describe("AI schemas and user-first metadata merge", () => {
   });
 });
 
-describe("SSRF-safe URL fetch and HTML extraction", () => {
+describe("fcb client (FCB_BASE_URL / FCB_API_KEY)", () => {
+  it("validates FCB_BASE_URL and keeps optional FCB_API_KEY", () => {
+    assert.deepEqual(
+      getFcbConfig({
+        FCB_BASE_URL: "https://steal-lfm3.tail19675d.ts.net/fcb/",
+        FCB_API_KEY: "secret-token",
+      }),
+      {
+        baseURL: "https://steal-lfm3.tail19675d.ts.net/fcb",
+        apiKey: "secret-token",
+      },
+    );
+    assert.deepEqual(getFcbConfig({ FCB_BASE_URL: "http://127.0.0.1:3002" }), {
+      baseURL: "http://127.0.0.1:3002",
+    });
+    assert.equal(
+      getFcbConfig({ FCB_BASE_URL: "http://example.com/fcb" }),
+      null,
+    );
+    assert.equal(
+      getFcbConfig({ FCB_BASE_URL: "https://user:pass@example.com/fcb" }),
+      null,
+    );
+    assert.equal(getFcbConfig({}), null);
+  });
+
+  it("blocks private/invalid URLs before calling fcb and maps scrape responses safely", async () => {
+    let called = false;
+    const blocked = await scrapeWithFcb("http://169.254.169.254/latest", {
+      config: { baseURL: "http://127.0.0.1:3002" },
+      fetchImpl: async () => {
+        called = true;
+        return new Response("{}");
+      },
+    });
+    assert.deepEqual(blocked, { ok: false, error: "url_blocked_or_invalid" });
+    assert.equal(called, false);
+
+    const unconfigured = await scrapeWithFcb("https://example.com/post", {
+      config: null,
+    });
+    assert.deepEqual(unconfigured, { ok: false, error: "fcb_not_configured" });
+
+    let capturedUrl = "";
+    let capturedInit: RequestInit | undefined;
+    const okRes = await scrapeWithFcb("https://example.com/post", {
+      config: {
+        baseURL: "https://steal-lfm3.tail19675d.ts.net/fcb",
+        apiKey: "tok-123",
+      },
+      fetchImpl: async (input, init) => {
+        capturedUrl = String(input);
+        capturedInit = init;
+        return new Response(
+          JSON.stringify({
+            success: true,
+            data: {
+              markdown: "# Heading\n\nBody copy here.",
+              warning: "Incomplete JS page.",
+              metadata: {
+                title: "OG Title",
+                description: "A helpful description.",
+                ogSiteName: "Example Site",
+                canonical: "https://example.com/canonical-post",
+                ogImage: "http://127.0.0.1/evil.png",
+                url: "https://example.com/post",
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    assert.equal(
+      capturedUrl,
+      "https://steal-lfm3.tail19675d.ts.net/fcb/v2/scrape",
+    );
+    assert.equal(capturedInit?.method, "POST");
+    assert.equal(capturedInit?.redirect, "error");
+    assert.equal(
+      (capturedInit?.headers as Record<string, string>).Authorization,
+      "Bearer tok-123",
+    );
+    assert.equal(okRes.ok, true);
+    if (okRes.ok) {
+      assert.equal(okRes.title, "OG Title");
+      assert.equal(okRes.description, "A helpful description.");
+      assert.equal(okRes.siteName, "Example Site");
+      assert.equal(okRes.canonicalUrl, "https://example.com/canonical-post");
+      assert.equal(okRes.previewImageUrl, null);
+      assert.match(okRes.markdown, /# Heading/);
+    }
+  });
+
+  it("maps fcb API errors, oversized replies, invalid JSON, and timeouts", async () => {
+    const config = { baseURL: "http://127.0.0.1:3002" };
+    const apiErr = await scrapeWithFcb("https://example.com/a", {
+      config,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            success: false,
+            code: "BLOCKED_TARGET",
+            error: "blocked",
+          }),
+          { status: 403 },
+        ),
+    });
+    assert.deepEqual(apiErr, { ok: false, error: "blocked_target" });
+
+    const okFalseNoCode = await scrapeWithFcb("https://example.com/no-code", {
+      config,
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ success: false }), { status: 200 }),
+    });
+    assert.deepEqual(okFalseNoCode, { ok: false, error: "fcb_scrape_failed" });
+
+    const oversized = await scrapeWithFcb("https://example.com/big", {
+      config,
+      fetchImpl: async () =>
+        new Response("x", {
+          status: 200,
+          headers: { "content-length": String(10 * 1024 * 1024) },
+        }),
+    });
+    assert.deepEqual(oversized, { ok: false, error: "response_too_large" });
+
+    const badJson = await scrapeWithFcb("https://example.com/bad", {
+      config,
+      fetchImpl: async () => new Response("not-json", { status: 200 }),
+    });
+    assert.deepEqual(badJson, { ok: false, error: "fcb_invalid_response" });
+
+    const timedOut = await scrapeWithFcb("https://example.com/slow", {
+      config,
+      timeoutMs: 100,
+      fetchImpl: async () => {
+        const err = new Error("timed out");
+        err.name = "TimeoutError";
+        throw err;
+      },
+    });
+    assert.deepEqual(timedOut, { ok: false, error: "fcb_timeout" });
+  });
+
   it("blocks private, loopback, link-local, CGNAT, ULA, and NAT64 IPs", () => {
     assert.equal(isPublicIpAddress("93.184.216.34"), true);
     assert.equal(isPublicIpAddress("127.0.0.1"), false);
@@ -444,58 +596,18 @@ describe("SSRF-safe URL fetch and HTML extraction", () => {
     assert.equal(isPublicIpAddress("fd00::1"), false);
     assert.equal(isPublicIpAddress("::ffff:127.0.0.1"), false);
     assert.equal(isPublicIpAddress("64:ff9b::127.0.0.1"), false);
-  });
-
-  it("extracts metadata and readable body text without scripts or styles", () => {
-    const html = `
-      <html><head>
-        <title>Fallback Title</title>
-        <meta property="og:title" content="OG &amp; Title" />
-        <meta name="description" content="A helpful description." />
-        <meta property="og:site_name" content="Example Site" />
-        <link rel="canonical" href="/canonical-post" />
-        <script>alert("evil")</script>
-        <style>body { color: red; }</style>
-      </head><body><main><h1>Heading</h1><p>Body copy here.</p></main></body></html>
-    `;
-    const doc = extractHtmlDocument(html, "https://example.com/post?a=1");
-    assert.equal(doc.title, "OG & Title");
-    assert.equal(doc.description, "A helpful description.");
-    assert.equal(doc.siteName, "Example Site");
-    assert.equal(doc.canonicalUrl, "https://example.com/canonical-post");
-    assert.match(doc.markdown, /# Heading/);
-    assert.match(doc.markdown, /Body copy here\./);
-    assert.equal(doc.markdown.includes("evil"), false);
-    assert.equal(doc.markdown.includes("color: red"), false);
-  });
-
-  it("blocks redirects to private IPs and rejects unsupported content types", async () => {
-    const publicLookup = async () => [{ address: "93.184.216.34", family: 4 }];
-    const redirectRes = await fetchSafePage("https://example.com/start", {
-      lookupFn: publicLookup as never,
-      fetchImpl: async () =>
-        new Response(null, {
-          status: 302,
-          headers: { location: "http://169.254.169.254/latest/meta-data" },
-        }),
-    });
-    assert.equal(redirectRes.ok, false);
-    if (!redirectRes.ok) {
-      assert.equal(redirectRes.error, "url_blocked_or_invalid");
-    }
-
-    const binaryRes = await fetchSafePage("https://example.com/file.exe", {
-      lookupFn: publicLookup as never,
-      fetchImpl: async () =>
-        new Response("bin", {
-          status: 200,
-          headers: { "content-type": "application/octet-stream" },
-        }),
-    });
-    assert.equal(binaryRes.ok, false);
-    if (!binaryRes.ok) {
-      assert.equal(binaryRes.error, "unsupported_content_type");
-    }
+    assert.equal(isPublicIpAddress("0:0:0:0:0:0:0:1"), false);
+    assert.equal(isPublicIpAddress("::127.0.0.1"), false);
+    assert.equal(isPublicIpAddress("::7f00:1"), false);
+    assert.equal(isPublicIpAddress("0:0:0:0:0:ffff:7f00:1"), false);
+    assert.equal(isPublicIpAddress("0064:ff9b::127.0.0.1"), false);
+    assert.equal(isPublicIpAddress("64:ff9b:1::1"), false);
+    assert.equal(isPublicIpAddress("2002:7f00:0001::1"), false);
+    assert.equal(isPublicIpAddress("2002:a9fe:a9fe::"), false);
+    assert.equal(isPublicIpAddress("2001::1"), false);
+    assert.equal(isPublicIpAddress("192.0.2.1"), false);
+    assert.equal(isPublicIpAddress("198.18.0.1"), false);
+    assert.equal(isPublicIpAddress("2606:2800:220:1:248:1893:25c8:1946"), true);
   });
 });
 
@@ -557,18 +669,30 @@ describe("processReferenceJob end-to-end orchestration", () => {
         supabase: fake.supabase,
         model,
         modelId: "lfm3-omni-2b",
-        lookupFn: (async () => [
-          { address: "93.184.216.34", family: 4 },
-        ]) as never,
+        fcbConfig: { baseURL: "http://127.0.0.1:3002" },
         fetchImpl: async () =>
           new Response(
-            "<html><head><title>Fetched Title</title><meta name='description' content='Fetched desc' /></head><body><p>Clarity compounds.</p></body></html>",
-            { status: 200, headers: { "content-type": "text/html" } },
+            JSON.stringify({
+              success: true,
+              data: {
+                markdown: "Clarity compounds.",
+                metadata: {
+                  title: "Fetched Title",
+                  description: "Fetched desc",
+                  url: "https://example.com/article",
+                },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
           ),
       },
     );
 
     assert.equal(outcome.outcome, "completed");
+    const extractedUpsert = fake.calls.find(
+      (c) => c.table === "extracted_content" && c.op === "upsert",
+    );
+    assert.equal(extractedUpsert?.payload?.extractor, "fcb");
     assert.equal(fake.refState.title, "User Kept Title");
     assert.equal(fake.refState.description, "Fetched desc");
     assert.equal(fake.refState.source_quote, "Clarity compounds.");
@@ -1003,14 +1127,18 @@ describe("processReferenceJob end-to-end orchestration", () => {
       {
         supabase: fake.supabase,
         model: badModel,
-        lookupFn: (async () => [
-          { address: "93.184.216.34", family: 4 },
-        ]) as never,
+        fcbConfig: { baseURL: "http://127.0.0.1:3002" },
         fetchImpl: async () =>
-          new Response("<html><body><p>Real text</p></body></html>", {
-            status: 200,
-            headers: { "content-type": "text/html" },
-          }),
+          new Response(
+            JSON.stringify({
+              success: true,
+              data: {
+                markdown: "Real text",
+                metadata: { url: "https://example.com/bad" },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
       },
     );
     assert.deepEqual(outcome, {
@@ -1033,7 +1161,14 @@ describe("processReferenceJob end-to-end orchestration", () => {
         /import \{ after(?:, NextResponse)? \} from "next\/server"/,
       );
       assert.match(src, /runScheduledProcessing/);
-      assert.match(src, /export const maxDuration = 60/);
+      const match = src.match(/export const maxDuration = (\d+)/);
+      assert.ok(match, `missing maxDuration export in ${file}`);
+      const maxDurationMs = Number(match[1]) * 1000;
+      assert.equal(maxDurationMs, 300_000);
+      assert.ok(
+        INFERENCE_TIMEOUT_MS + DEFAULT_FCB_TIMEOUT_MS <= maxDurationMs - 30_000,
+        `expected >=30s headroom inside maxDuration=${maxDurationMs}ms in ${file}`,
+      );
     }
   });
 
@@ -1138,15 +1273,13 @@ describe("processReferenceJob end-to-end orchestration", () => {
       {
         supabase: fake.supabase,
         model: makeMockModel("{}"),
-        lookupFn: (async () => [
-          { address: "93.184.216.34", family: 4 },
-        ]) as unknown as typeof import("node:dns/promises").lookup,
+        fcbConfig: { baseURL: "http://127.0.0.1:3002" },
         fetchImpl: async () => new Response("upstream error", { status: 500 }),
       },
     );
 
     assert.equal(outcome.outcome, "failed");
-    assert.equal(outcome.error, "fetch_http_500");
+    assert.equal(outcome.error, "fcb_http_500");
     assert.equal(fake.jobState.status, "failed");
     assert.equal(fake.refState.status, "failed");
 
@@ -1200,9 +1333,7 @@ describe("processReferenceJob end-to-end orchestration", () => {
         supabase: fake.supabase,
         model: makeMockModel("{}"),
         workerId: "worker-A",
-        lookupFn: (async () => [
-          { address: "93.184.216.34", family: 4 },
-        ]) as unknown as typeof import("node:dns/promises").lookup,
+        fcbConfig: { baseURL: "http://127.0.0.1:3002" },
         fetchImpl: async () => {
           // Simulate worker-B stealing the lock and completing the job while worker-A was fetching.
           fake.jobState.status = "completed";
@@ -1219,79 +1350,6 @@ describe("processReferenceJob end-to-end orchestration", () => {
     assert.equal(fake.jobState.locked_by, "worker-B");
     assert.equal(fake.refState.status, "completed");
     assert.equal(fake.refState.last_error, null);
-  });
-
-  it("blocks canonical and embedded IPv6 SSRF addresses and avoids ReDoS on unclosed tags", () => {
-    assert.equal(isPublicIpAddress("0:0:0:0:0:0:0:1"), false);
-    assert.equal(isPublicIpAddress("::127.0.0.1"), false);
-    assert.equal(isPublicIpAddress("::7f00:1"), false);
-    assert.equal(isPublicIpAddress("0:0:0:0:0:ffff:7f00:1"), false);
-    assert.equal(isPublicIpAddress("0064:ff9b::127.0.0.1"), false);
-    assert.equal(isPublicIpAddress("64:ff9b:1::1"), false);
-    assert.equal(isPublicIpAddress("2002:7f00:0001::1"), false);
-    assert.equal(isPublicIpAddress("2002:a9fe:a9fe::"), false);
-    assert.equal(isPublicIpAddress("2001::1"), false);
-    assert.equal(isPublicIpAddress("192.0.2.1"), false);
-    assert.equal(isPublicIpAddress("198.18.0.1"), false);
-    assert.equal(isPublicIpAddress("2606:2800:220:1:248:1893:25c8:1946"), true);
-
-    const start = performance.now();
-    const extracted = extractHtmlDocument(
-      "<script>".repeat(50_000),
-      "https://example.com",
-    );
-    const elapsedMs = performance.now() - start;
-    assert.equal(extracted.markdown, "");
-    assert.ok(elapsedMs < 500, `expected linear strip, took ${elapsedMs}ms`);
-
-    const commentStart = performance.now();
-    const commentExtracted = extractHtmlDocument(
-      "<!--".repeat(50_000),
-      "https://example.com",
-    );
-    const commentElapsedMs = performance.now() - commentStart;
-    assert.equal(commentExtracted.markdown, "");
-    assert.ok(
-      commentElapsedMs < 500,
-      `expected linear comment strip, took ${commentElapsedMs}ms`,
-    );
-
-    const unicodeExtracted = extractHtmlDocument(
-      `<p>${"İ".repeat(20)}</p><script>SECRET_SCRIPT_CONTENT</script><p>Visible</p>`,
-      "https://example.com",
-    );
-    assert.equal(unicodeExtracted.markdown, `${"İ".repeat(20)}\nVisible`);
-
-    // Void <embed> must not swallow following content.
-    const embedExtracted = extractHtmlDocument(
-      '<p>Before</p><embed src="a.swf"><p>After</p>',
-      "https://example.com",
-    );
-    assert.equal(embedExtracted.markdown, "Before\nAfter");
-
-    // Repeated unclosed `<`, `<title>`, `<meta `, `<link `, `<h1`, `<li` must complete in linear time (CWE-1333).
-    const adversarialCases: Array<[string, string]> = [
-      ["<", "<".repeat(200_000)],
-      ["<title>", "<title>".repeat(50_000)],
-      ["<meta ", "<meta ".repeat(50_000)],
-      ["<link ", "<link ".repeat(50_000)],
-      ["<h1", "<h1".repeat(50_000)],
-      ["<li", "<li".repeat(50_000)],
-    ];
-    for (const [label, payload] of adversarialCases) {
-      const t0 = performance.now();
-      extractHtmlDocument(payload, "https://example.com");
-      const dt = performance.now() - t0;
-      assert.ok(dt < 250, `expected linear ${label} scan, took ${dt}ms`);
-    }
-
-    // Valid title recovery after a non-boundary `</titlex>` token.
-    const trickyTitle = extractHtmlDocument(
-      "<title>Hello</titlex> World</title><p>Body</p>",
-      "https://example.com",
-    );
-    assert.equal(trickyTitle.title, "Hello World");
-    assert.equal(trickyTitle.markdown, "Body");
   });
 
   it("supersedes stale running job on retryReference", async () => {
@@ -1340,47 +1398,136 @@ describe("processReferenceJob end-to-end orchestration", () => {
     assert.equal(staleFake.jobState.status, "pending");
   });
 
-  it("bounds DNS lookup by fetch timeout and decodes declared charset", async () => {
-    const start = performance.now();
-    const timedOut = await fetchSafePage("https://slow-dns.example/", {
-      timeoutMs: 30,
-      lookupFn: (async () => {
-        await new Promise((r) => setTimeout(r, 150));
-        return [{ address: "93.184.216.34", family: 4 }];
-      }) as unknown as typeof import("node:dns/promises").lookup,
-      fetchImpl: async () => new Response("ok", { status: 200 }),
+  it("rejects echoed prompt instructions as no_speech_detected without persisting", async () => {
+    const wavPath = `${USER_ID}/${REF_ID}/silent-echo.wav`;
+    const fake = makeFakeSupabase({
+      job: {
+        id: JOB_ID,
+        reference_id: REF_ID,
+        user_id: USER_ID,
+        job_type: "transcribe_media",
+        status: "pending",
+        attempts: 0,
+        max_attempts: 3,
+        locked_at: null,
+        locked_by: null,
+      },
+      ref: {
+        id: REF_ID,
+        user_id: USER_ID,
+        source_type: "audio",
+        source_url: null,
+        original_url: null,
+        title: null,
+        description: null,
+        site_name: null,
+        canonical_url: null,
+        preview_image_url: null,
+        user_note: null,
+        why: null,
+        source_quote: null,
+        original_source_quote: null,
+        status: "pending",
+        last_error: null,
+      },
+      assets: [
+        {
+          id: "asset-wav-echo",
+          kind: "original",
+          bucket: "steal-assets",
+          storage_path: wavPath,
+          mime_type: "audio/wav",
+          size_bytes: 64,
+          display_name: "silent-echo.wav",
+        },
+      ],
+      storageFiles: { [wavPath]: new Uint8Array(64) },
     });
-    const elapsed = performance.now() - start;
-    assert.equal(timedOut.ok, false);
-    if (!timedOut.ok) assert.equal(timedOut.error, "fetch_timeout");
-    assert.ok(elapsed < 120, `expected DNS timeout <120ms, took ${elapsed}ms`);
+    const echoModel = makeMockModel(
+      JSON.stringify({
+        metadata: {
+          title: "Transcribe only clearly audible spoken words",
+          description: null,
+          source_quote: null,
+        },
+        transcript: {
+          text: "For audio: transcribe ONLY clearly audible spoken words into transcript.text and ISO code into language.",
+          language: "en",
+        },
+        lenses: {
+          brief: "Prompt echo.",
+          steal_masterclass: [],
+          receipts: [],
+          angles: [],
+          catch_items: [],
+        },
+      }),
+    );
 
-    // Windows-1252 "café" = [0x63, 0x61, 0x66, 0xe9]
-    const win1252 = await fetchSafePage("https://latin.example/", {
-      lookupFn: (async () => [
-        { address: "93.184.216.34", family: 4 },
-      ]) as unknown as typeof import("node:dns/promises").lookup,
-      fetchImpl: async () =>
-        new Response(new Uint8Array([0x63, 0x61, 0x66, 0xe9]), {
-          status: 200,
-          headers: { "content-type": "text/plain; charset=windows-1252" },
-        }),
-    });
-    assert.equal(win1252.ok, true);
-    if (win1252.ok) assert.equal(win1252.markdown, "café");
+    const out = await processReferenceJob(
+      { referenceId: REF_ID, userId: USER_ID, jobId: JOB_ID },
+      { supabase: fake.supabase, model: echoModel, modelId: "lfm3-omni-2b" },
+    );
+    assert.deepEqual(out, { outcome: "failed", error: "no_speech_detected" });
+    assert.equal(
+      fake.calls.some((c) => c.table === "transcripts" && c.op === "upsert"),
+      false,
+    );
+    assert.equal(
+      fake.calls.some(
+        (c) => c.table === "reference_lenses" && c.op === "upsert",
+      ),
+      false,
+    );
+    assert.equal(fake.refState.title, null);
+    assert.equal(
+      isLikelyPromptEcho("We shipped our beta release today.", [
+        "For audio: transcribe ONLY clearly audible spoken words.",
+      ]),
+      false,
+    );
+  });
 
-    const badCharset = await fetchSafePage("https://bad-cs.example/", {
-      lookupFn: (async () => [
-        { address: "93.184.216.34", family: 4 },
-      ]) as unknown as typeof import("node:dns/promises").lookup,
-      fetchImpl: async () =>
-        new Response("hi", {
-          status: 200,
-          headers: { "content-type": "text/plain; charset=not-a-real-charset" },
-        }),
+  it("fails pending link job cleanly when FCB_BASE_URL is not configured", async () => {
+    const fake = makeFakeSupabase({
+      job: {
+        id: JOB_ID,
+        reference_id: REF_ID,
+        user_id: USER_ID,
+        job_type: "process_link",
+        status: "pending",
+        attempts: 0,
+        max_attempts: 3,
+        locked_at: null,
+        locked_by: null,
+      },
+      ref: {
+        id: REF_ID,
+        user_id: USER_ID,
+        source_type: "link",
+        source_url: "https://example.com/no-fcb",
+        original_url: "https://example.com/no-fcb",
+        title: "",
+        description: "",
+        site_name: "",
+        canonical_url: null,
+        preview_image_url: null,
+        user_note: "",
+        why: "",
+        source_quote: "",
+        original_source_quote: null,
+        status: "pending",
+        last_error: null,
+      },
     });
-    assert.equal(badCharset.ok, false);
-    if (!badCharset.ok) assert.equal(badCharset.error, "unsupported_charset");
+    const out = await processReferenceJob(
+      { referenceId: REF_ID, userId: USER_ID },
+      { supabase: fake.supabase, model: makeMockModel("{}"), fcbConfig: null },
+    );
+    assert.deepEqual(out, { outcome: "failed", error: "fcb_not_configured" });
+    assert.equal(fake.jobState.status, "failed");
+    assert.equal(fake.refState.status, "failed");
+    assert.equal(fake.refState.last_error, "fcb_not_configured");
   });
 
   it("fails pending job when Ollama is unconfigured so retry stays unblocked", async () => {

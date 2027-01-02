@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import type { lookup } from "node:dns/promises";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
   generateText,
@@ -16,6 +15,7 @@ import {
   STEAL_ASSETS_BUCKET,
   stripMimeParameters,
 } from "../uploads.ts";
+import { type FcbConfig, sanitizeErrorCode, scrapeWithFcb } from "./fcb.ts";
 import { createProcessingModel } from "./provider.ts";
 import {
   AudioProcessingSchema,
@@ -31,7 +31,6 @@ import {
   normalizeLensesForDb,
   wrapUntrustedSource,
 } from "./schemas.ts";
-import { fetchSafePage } from "./url-fetch.ts";
 
 type SupportedJobType =
   | "process_link"
@@ -87,7 +86,6 @@ const IMAGE_KIND_PRIORITY: Record<string, number> = {
   attachment: 3,
 };
 
-const SAFE_ERROR_CODE_RE = /^[a-z0-9_.:-]{1,64}$/;
 const MAX_INFERENCE_IMAGE_DIMENSION = 1200;
 const INFERENCE_IMAGE_QUALITY = 85;
 
@@ -101,6 +99,64 @@ const SYSTEM_PROMPT = [
   "Lenses: brief (summary), steal_masterclass (craft takeaways), receipts (verbatim quotes/details), angles (reuse ideas), catch_items (risks/gaps).",
 ].join(" ");
 
+const AUDIO_SYSTEM_PROMPT = [
+  SYSTEM_PROMPT,
+  "For audio: transcribe ONLY clearly audible spoken words into transcript.text and ISO code into language.",
+  "If the audio is silent, noise-only, or contains no intelligible speech, set transcript.text=null, language=null, metadata fields=null, brief='', and all lens arrays to [].",
+  "Fill metadata strictly from spoken words or user context (<= 20 words each, null if absent). Never repeat these rules.",
+].join(" ");
+
+function normalizeForEchoCheck(input: string): string {
+  return input
+    .toLowerCase()
+    .replaceAll(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+export function isLikelyPromptEcho(
+  candidate: string,
+  prompts: readonly string[],
+): boolean {
+  const normalized = normalizeForEchoCheck(candidate);
+  if (!normalized) return false;
+  const words = normalized.split(" ").filter(Boolean);
+  if (words.length < 5) return false;
+
+  const phraseSet = new Set<string>();
+  const tokenSet = new Set<string>();
+  for (const prompt of prompts) {
+    const normPrompt = normalizeForEchoCheck(prompt);
+    if (!normPrompt) continue;
+    if (normPrompt.includes(normalized)) return true;
+    const promptWords = normPrompt.split(" ").filter(Boolean);
+    for (const w of promptWords) {
+      if (w.length >= 4) tokenSet.add(w);
+    }
+    for (let i = 0; i + 5 <= promptWords.length; i += 1) {
+      phraseSet.add(promptWords.slice(i, i + 5).join(" "));
+    }
+  }
+
+  for (let i = 0; i + 5 <= words.length; i += 1) {
+    if (phraseSet.has(words.slice(i, i + 5).join(" "))) {
+      return true;
+    }
+  }
+
+  const contentWords = words.filter((w) => w.length >= 4);
+  if (contentWords.length >= 6) {
+    let overlap = 0;
+    for (const w of contentWords) {
+      if (tokenSet.has(w)) overlap += 1;
+    }
+    if (overlap / contentWords.length >= 0.8) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 export type ProcessJobOutcome = {
   outcome: "completed" | "partial" | "failed" | "skipped" | "unconfigured";
   error?: string;
@@ -110,12 +166,12 @@ export type ProcessJobDeps = {
   supabase?: SupabaseClient | null;
   model?: LanguageModel | null;
   modelId?: string;
+  fcbConfig?: FcbConfig | null;
   fetchImpl?: typeof fetch;
-  lookupFn?: typeof lookup;
   workerId?: string;
 };
 
-const INFERENCE_TIMEOUT_MS = 35_000;
+export const INFERENCE_TIMEOUT_MS = 240_000;
 
 function classifyInferenceError(err: unknown): string {
   if (NoObjectGeneratedError.isInstance(err)) {
@@ -134,14 +190,6 @@ function normalizeNullableModelText(value: string | null): string {
   const trimmed = (value ?? "").trim();
   if (!trimmed || /^(null|none)$/i.test(trimmed)) return "";
   return trimmed;
-}
-
-function sanitizeErrorCode(
-  raw: string,
-  fallback = "processing_failed",
-): string {
-  const cleaned = raw.trim().toLowerCase().replaceAll(" ", "_");
-  return SAFE_ERROR_CODE_RE.test(cleaned) ? cleaned : fallback;
 }
 
 function normalizeAudioMimeForOpenAICompatible(rawMime: string): string | null {
@@ -472,8 +520,8 @@ async function runLinkJob(params: {
   model: LanguageModel;
   modelId: string;
   ref: ReferenceDbRow;
+  fcbConfig?: FcbConfig | null;
   fetchImpl?: typeof fetch;
-  lookupFn?: ProcessJobDeps["lookupFn"];
 }): Promise<{
   status: "completed" | "partial" | "failed";
   error: string | null;
@@ -484,14 +532,14 @@ async function runLinkJob(params: {
     return { status: "failed", error: "missing_url" };
   }
 
-  const page = await fetchSafePage(targetUrl, {
+  const page = await scrapeWithFcb(targetUrl, {
+    config: params.fcbConfig,
     fetchImpl: params.fetchImpl,
-    lookupFn: params.lookupFn,
   });
   if (!page.ok) {
     return {
       status: "failed",
-      error: sanitizeErrorCode(page.error, "fetch_failed"),
+      error: sanitizeErrorCode(page.error, "fcb_scrape_failed"),
     };
   }
 
@@ -501,7 +549,7 @@ async function runLinkJob(params: {
       {
         reference_id: params.ref.id,
         user_id: params.ref.user_id,
-        extractor: "nextjs-fetch",
+        extractor: "fcb",
         markdown: page.markdown,
       },
       { onConflict: "reference_id" },
@@ -726,7 +774,7 @@ async function runAudioJob(params: {
   const content: UserContent = [
     {
       type: "text",
-      text: `Transcribe the attached audio using only what is said and keep JSON compact. If speech is clearly audible, write only the spoken words in transcript.text and ISO code in language; otherwise set transcript.text=null, language=null, metadata fields=null, and empty lens arrays. Fill metadata only from the spoken words or user context (<= 20 words each, null if absent); never copy the user note or these instructions. Keep lenses brief with at most 2 short items per array.${buildUserContextNote(params.ref)}`,
+      text: `Audio clip.${buildUserContextNote(params.ref)}`,
     },
     {
       type: "file",
@@ -739,7 +787,7 @@ async function runAudioJob(params: {
   try {
     const { output } = await generateText({
       model: params.model,
-      system: SYSTEM_PROMPT,
+      system: AUDIO_SYSTEM_PROMPT,
       output: Output.object({ schema: AudioProcessingSchema }),
       temperature: 0,
       maxOutputTokens: 768,
@@ -749,7 +797,10 @@ async function runAudioJob(params: {
     });
 
     const transcriptText = normalizeNullableModelText(output.transcript.text);
-    if (!transcriptText) {
+    if (
+      !transcriptText ||
+      isLikelyPromptEcho(transcriptText, [AUDIO_SYSTEM_PROMPT])
+    ) {
       return { status: "failed", error: "no_speech_detected" };
     }
 
@@ -905,8 +956,8 @@ export async function processReferenceJob(
       model: configured.model,
       modelId: configured.modelId,
       ref,
+      fcbConfig: deps.fcbConfig,
       fetchImpl: deps.fetchImpl,
-      lookupFn: deps.lookupFn,
     });
   } else {
     const { data: assetData } = await supabase

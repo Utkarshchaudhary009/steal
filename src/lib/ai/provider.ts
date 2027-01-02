@@ -10,7 +10,7 @@ export type OllamaConfig = {
   supportsStructuredOutputs: boolean;
 };
 
-function isAllowedInferenceBaseUrl(raw: string): string | null {
+export function isAllowedServiceBaseUrl(raw: string): string | null {
   const trimmed = raw.trim().replace(/\/+$/, "");
   if (!trimmed || trimmed.length > 2048) return null;
   let parsed: URL;
@@ -36,7 +36,7 @@ export function getOllamaConfig(
   env: Record<string, string | undefined> = process.env,
 ): OllamaConfig | null {
   const rawBaseUrl = env.OLLAMA_BASE_URL ?? "";
-  const baseURL = isAllowedInferenceBaseUrl(rawBaseUrl);
+  const baseURL = isAllowedServiceBaseUrl(rawBaseUrl);
   if (!baseURL) return null;
 
   const model = (env.OLLAMA_MODEL ?? "").trim() || DEFAULT_OLLAMA_MODEL;
