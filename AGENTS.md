@@ -66,14 +66,6 @@ Before implementing a UI, define the information hierarchy, primary action, and 
 5. When a separate read-only reviewer/subagent is available, use it to inspect the diff for bugs. Independently verify findings; fix real issues and record why a finding is not applicable. If no reviewer is available, perform and report a self-review.
 6. Never report success for checks that were not run. State blockers and unverified areas plainly.
 
-## Git and pull requests
-
-- Work on a focused feature branch; do not commit directly to `main` unless the user explicitly requests it.
-- Keep one task per branch/PR and keep the diff as small as possible.
-- Before opening a PR, sync with the current base branch and run the verification gates.
-- A PR description should state the problem, the change and a `Verification` section with the exact checks performed.
-- Do not merge or push unverified work.
-
 ## Secrets and generated files
 
 - Never commit `.env` files, tokens, service-role keys, credentials or real user data.
