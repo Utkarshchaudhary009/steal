@@ -17,7 +17,7 @@ import {
 } from "@/lib/uploads";
 import { isUuid } from "@/lib/validation";
 
-export const maxDuration = 60;
+export const maxDuration = 300;
 
 type InsertedAsset = {
   id: string;

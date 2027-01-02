@@ -10,7 +10,7 @@ export type OllamaConfig = {
   supportsStructuredOutputs: boolean;
 };
 
-function isAllowedInferenceBaseUrl(raw: string): string | null {
+export function isAllowedServiceBaseUrl(raw: string): string | null {
   const trimmed = raw.trim().replace(/\/+$/, "");
   if (!trimmed || trimmed.length > 2048) return null;
   let parsed: URL;
@@ -19,7 +19,9 @@ function isAllowedInferenceBaseUrl(raw: string): string | null {
   } catch {
     return null;
   }
-  if (parsed.username || parsed.password) return null;
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    return null;
+  }
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
   const isLoopback =
     host === "127.0.0.1" || host === "localhost" || host === "::1";
@@ -36,7 +38,7 @@ export function getOllamaConfig(
   env: Record<string, string | undefined> = process.env,
 ): OllamaConfig | null {
   const rawBaseUrl = env.OLLAMA_BASE_URL ?? "";
-  const baseURL = isAllowedInferenceBaseUrl(rawBaseUrl);
+  const baseURL = isAllowedServiceBaseUrl(rawBaseUrl);
   if (!baseURL) return null;
 
   const model = (env.OLLAMA_MODEL ?? "").trim() || DEFAULT_OLLAMA_MODEL;

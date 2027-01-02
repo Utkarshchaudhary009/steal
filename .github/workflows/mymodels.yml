@@ -44,6 +44,10 @@ env:
   LFM3_MMPROJ: mmproj-LFM3-Omni-2B-Q8_0.gguf
   LFM3_MMPROJ_SHA256: 8a25f9d1931244429de404fccacfb7fb933970a36aa5688d2f5069f29c6b27b1
   LLAMA_PORT: "8080"
+  FCB_VERSION: v0.7.0
+  FCB_BIN: fcb-linux-x86_64
+  FCB_SHA256: 6bdd0c19a912983710eba7a53ac52c9c0868808ccd066cca0695a6636f4462ae
+  FCB_PORT: "3002"
   TS_HOSTNAME: ${{ inputs.hostname || 'steal-lfm3' }}
   TS_TAG: ${{ inputs.tag || 'tag:steal-ai' }}
   ENABLE_FUNNEL: ${{ (inputs.enable_funnel == true || inputs.enable_funnel == 'true') && 'true' || 'false' }}
@@ -63,6 +67,7 @@ jobs:
           TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
           TS_CERT_CACHE_KEY: ${{ secrets.TS_CERT_CACHE_KEY }}
           LLAMA_API_KEY: ${{ secrets.LLAMA_API_KEY }}
+          FCB_API_KEY: ${{ secrets.FCB_API_KEY }}
         run: |
           set -euo pipefail
           if ! [[ "$TS_HOSTNAME" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,46}[a-zA-Z0-9])?$ ]]; then
@@ -115,6 +120,25 @@ jobs:
           else
             echo "::warning::LLAMA_API_KEY is not set; endpoint will rely strictly on private Tailscale tailnet ACLs."
             echo "has_api_key=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ -n "${FCB_API_KEY:-}" ]; then
+            FCB_KEY_CHECK=$(python3 - <<'PY'
+          import os
+          k = os.environ["FCB_API_KEY"]
+          if not k.strip() or any(ch.isspace() for ch in k) or k.startswith("#"):
+              raise SystemExit(1)
+          PY
+            ) || {
+              echo "::error::FCB_API_KEY must be a single non-empty token without whitespace or a leading '#'."
+              exit 1
+            }
+            unset FCB_KEY_CHECK
+            echo "has_fcb_token=true" >> "$GITHUB_OUTPUT"
+          elif [ -n "${LLAMA_API_KEY:-}" ]; then
+            echo "has_fcb_token=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_fcb_token=false" >> "$GITHUB_OUTPUT"
           fi
 
           if [ -n "${TS_CERT_CACHE_KEY:-}" ]; then
@@ -237,6 +261,19 @@ jobs:
 
           LD_LIBRARY_PATH="$BDIR" "$BDIR/llama-server" --version 2>&1 | head -n 3
 
+      - name: Download and SHA-256 verify fcb
+        run: |
+          set -euo pipefail
+          FDIR="${RUNNER_TEMP}/fcb-bin"
+          mkdir -p "$FDIR"
+          TARGET="${FDIR}/fcb"
+          curl -fL --retry 3 --proto '=https' --proto-redir '=https' \
+            -o "$TARGET" \
+            "https://github.com/firecrawl/firecrawl-blood/releases/download/${FCB_VERSION}/${FCB_BIN}"
+          echo "${FCB_SHA256}  ${TARGET}" | sha256sum -c -
+          chmod +x "$TARGET"
+          "$TARGET" --help | head -n 1
+
       - name: Start OpenAI-compatible llama-server on loopback
         env:
           LLAMA_API_KEY: ${{ secrets.LLAMA_API_KEY }}
@@ -289,26 +326,85 @@ jobs:
         id: tunnel
         env:
           HOLD_MIN: ${{ steps.validate.outputs.hold_minutes }}
+          LLAMA_API_KEY: ${{ secrets.LLAMA_API_KEY }}
+          FCB_API_KEY: ${{ secrets.FCB_API_KEY }}
+          HAS_FCB_TOKEN: ${{ steps.validate.outputs.has_fcb_token }}
         run: |
           set -euo pipefail
           TS_STATEDIR="${RUNNER_TEMP}/tailscale-state"
-          if [ "$ENABLE_FUNNEL" = "true" ]; then
-            MODE="funnel"
-            sudo tailscale funnel --bg --https=443 "http://127.0.0.1:${LLAMA_PORT}"
-          else
-            MODE="serve"
-            sudo tailscale serve --bg --https=443 "http://127.0.0.1:${LLAMA_PORT}"
-          fi
           DNS_NAME=$(sudo tailscale status --json | python3 -c "import json,sys; print((json.load(sys.stdin).get('Self',{}).get('DNSName','') or '').rstrip('.'))")
           if [ -z "$DNS_NAME" ]; then
             echo "::error::Could not determine Tailscale MagicDNS name (ensure MagicDNS and HTTPS certs are enabled in your tailnet)."
             exit 1
           fi
+
+          # Start fcb serve on loopback (local-only, SSRF-safe: no --allow-private, FIRECRAWL_CLOUD=off).
+          FCB_BIN_PATH="${RUNNER_TEMP}/fcb-bin/fcb"
+          EFFECTIVE_FCB_TOKEN="${FCB_API_KEY:-${LLAMA_API_KEY:-}}"
+          CURL_AUTH_ARGS=()
+          if [ "$HAS_FCB_TOKEN" = "true" ]; then
+            umask 077
+            printf 'Authorization: Bearer %s\n' "$EFFECTIVE_FCB_TOKEN" > "${RUNNER_TEMP}/fcb-auth-header"
+            chmod 600 "${RUNNER_TEMP}/fcb-auth-header"
+            CURL_AUTH_ARGS=(-H @"${RUNNER_TEMP}/fcb-auth-header")
+            env -u LLAMA_API_KEY -u FCB_API_KEY \
+              FIRECRAWL_CLOUD=off \
+              FIRECRAWL_LOCAL_TOKEN="$EFFECTIVE_FCB_TOKEN" \
+              nohup "$FCB_BIN_PATH" serve \
+                --host 127.0.0.1 \
+                --port "$FCB_PORT" \
+                --allowed-host "$DNS_NAME" \
+                > "${RUNNER_TEMP}/fcb-server.log" 2>&1 &
+          else
+            env -u LLAMA_API_KEY -u FCB_API_KEY \
+              FIRECRAWL_CLOUD=off \
+              nohup "$FCB_BIN_PATH" serve \
+                --host 127.0.0.1 \
+                --port "$FCB_PORT" \
+                --allowed-host "$DNS_NAME" \
+                > "${RUNNER_TEMP}/fcb-server.log" 2>&1 &
+          fi
+          FPID=$!
+          echo "$FPID" > "${RUNNER_TEMP}/fcb-server.pid"
+          unset EFFECTIVE_FCB_TOKEN LLAMA_API_KEY FCB_API_KEY
+
+          FCB_READY=false
+          for i in $(seq 1 30); do
+            if ! kill -0 "$FPID" 2>/dev/null; then
+              echo "::error::fcb serve exited during startup."
+              tail -n 40 "${RUNNER_TEMP}/fcb-server.log" || true
+              exit 1
+            fi
+            if curl -sf "${CURL_AUTH_ARGS[@]}" "http://127.0.0.1:${FCB_PORT}/health" >/dev/null; then
+              FCB_READY=true
+              echo "fcb serve ready on 127.0.0.1:${FCB_PORT}"
+              break
+            fi
+            sleep 1
+          done
+          if [ "$FCB_READY" != "true" ]; then
+            echo "::error::fcb serve failed to become healthy."
+            tail -n 40 "${RUNNER_TEMP}/fcb-server.log" || true
+            exit 1
+          fi
+
+          if [ "$ENABLE_FUNNEL" = "true" ]; then
+            MODE="funnel"
+            sudo tailscale funnel --bg --https=443 "http://127.0.0.1:${LLAMA_PORT}"
+            sudo tailscale funnel --bg --https=443 --set-path=/fcb "http://127.0.0.1:${FCB_PORT}"
+          else
+            MODE="serve"
+            sudo tailscale serve --bg --https=443 "http://127.0.0.1:${LLAMA_PORT}"
+            sudo tailscale serve --bg --https=443 --set-path=/fcb "http://127.0.0.1:${FCB_PORT}"
+          fi
+
           BASE_URL="https://${DNS_NAME}/v1"
+          FCB_URL="https://${DNS_NAME}/fcb"
           echo "base_url=${BASE_URL}" >> "$GITHUB_OUTPUT"
+          echo "fcb_url=${FCB_URL}" >> "$GITHUB_OUTPUT"
           echo "dns_name=${DNS_NAME}" >> "$GITHUB_OUTPUT"
           echo "mode=${MODE}" >> "$GITHUB_OUTPUT"
-          echo "Tailscale ${MODE} active: ${BASE_URL}"
+          echo "Tailscale ${MODE} active: ${BASE_URL} (fcb: ${FCB_URL})"
 
           # Ensure tailscaled has materialized and cached the TLS cert inside TS_STATEDIR/certs
           # before the encrypted cache step runs (serve provisions lazily on first TLS handshake).
@@ -328,12 +424,14 @@ jobs:
           sudo rm -f "$TMP_CRT" "$TMP_KEY"
 
           {
-            echo "### LFM3-Omni-2B OpenAI-Compatible Endpoint"
+            echo "### LFM3-Omni-2B & fcb Endpoints"
             echo ""
-            echo "- **Base URL:** \`${BASE_URL}\`"
+            echo "- **LLM Base URL:** \`${BASE_URL}\`"
             echo "- **Model:** \`lfm3-omni-2b\`"
-            echo "- **Exposure:** Tailscale \`${MODE}\` (\`https://443 -> http://127.0.0.1:${LLAMA_PORT}\`)"
-            echo "- **Auth:** $( [ "$ENABLE_FUNNEL" = "true" ] || [ -f "${RUNNER_TEMP}/llama-api-key" ] && echo 'Bearer `LLAMA_API_KEY` required' || echo 'Private tailnet ACL only (no API key set)' )"
+            echo "- **fcb Base URL:** \`${FCB_URL}\` (Firecrawl v2 HTTP API; \`FIRECRAWL_CLOUD=off\`, private targets blocked)"
+            echo "- **Exposure:** Tailscale \`${MODE}\` (\`https://443/ -> 127.0.0.1:${LLAMA_PORT}\`, \`https://443/fcb -> 127.0.0.1:${FCB_PORT}\`)"
+            echo "- **LLM Auth:** $( [ -f "${RUNNER_TEMP}/llama-api-key" ] && echo 'Bearer `LLAMA_API_KEY` required' || echo 'Private tailnet ACL only (no API key set)' )"
+            echo "- **fcb Auth:** $( [ "$HAS_FCB_TOKEN" = "true" ] && echo 'Bearer `FCB_API_KEY` (or `LLAMA_API_KEY` fallback) required' || echo 'Private tailnet ACL only (no API key set)' )"
             echo "- **Duration:** ${HOLD_MIN} minute(s)"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -397,7 +495,12 @@ jobs:
           set -euo pipefail
           ELAPSED=0
           FAILS=0
+          FCB_FAILS=0
           LIMIT=$((HOLD_MIN * 60))
+          FCB_AUTH_ARGS=()
+          if [ -f "${RUNNER_TEMP}/fcb-auth-header" ]; then
+            FCB_AUTH_ARGS=(-H @"${RUNNER_TEMP}/fcb-auth-header")
+          fi
           while [ "$ELAPSED" -lt "$LIMIT" ]; do
             STEP=$((LIMIT - ELAPSED))
             if [ "$STEP" -gt 60 ]; then STEP=60; fi
@@ -422,6 +525,25 @@ jobs:
             else
               FAILS=0
             fi
+            if [ -f "${RUNNER_TEMP}/fcb-server.pid" ]; then
+              FPID=$(cat "${RUNNER_TEMP}/fcb-server.pid")
+              if ! kill -0 "$FPID" 2>/dev/null; then
+                echo "::error::fcb serve exited unexpectedly."
+                tail -n 40 "${RUNNER_TEMP}/fcb-server.log" || true
+                exit 1
+              fi
+            fi
+            if ! curl -sf --max-time 10 "${FCB_AUTH_ARGS[@]}" "http://127.0.0.1:${FCB_PORT}/health" >/dev/null; then
+              FCB_FAILS=$((FCB_FAILS + 1))
+              echo "::warning::fcb serve /health check failed (${FCB_FAILS}/3)."
+              if [ "$FCB_FAILS" -ge 3 ]; then
+                echo "::error::fcb serve /health check failed 3 consecutive times."
+                tail -n 40 "${RUNNER_TEMP}/fcb-server.log" || true
+                exit 1
+              fi
+            else
+              FCB_FAILS=0
+            fi
           done
           echo "Completed ${HOLD_MIN}-minute hold window cleanly; dispatching the next mymodels run."
           gh workflow run mymodels.yml \
@@ -441,16 +563,18 @@ jobs:
           TS_STATEDIR="${RUNNER_TEMP}/tailscale-state"
           TS_CERT_CACHE_DIR="${RUNNER_TEMP}/ts-certs-enc"
           sudo tailscale serve reset >/dev/null 2>&1 || true
-          if [ -f "${RUNNER_TEMP}/llama-server.pid" ]; then
-            LPID=$(cat "${RUNNER_TEMP}/llama-server.pid" || true)
-            if [ -n "$LPID" ] && kill -0 "$LPID" 2>/dev/null; then
-              kill "$LPID" 2>/dev/null || true
-              for i in $(seq 1 10); do
-                kill -0 "$LPID" 2>/dev/null || break
-                sleep 1
-              done
-              kill -9 "$LPID" 2>/dev/null || true
+          for pidfile in "${RUNNER_TEMP}/llama-server.pid" "${RUNNER_TEMP}/fcb-server.pid"; do
+            if [ -f "$pidfile" ]; then
+              PID=$(cat "$pidfile" || true)
+              if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
+                kill "$PID" 2>/dev/null || true
+                for i in $(seq 1 10); do
+                  kill -0 "$PID" 2>/dev/null || break
+                  sleep 1
+                done
+                kill -9 "$PID" 2>/dev/null || true
+              fi
             fi
-          fi
-          rm -f "${RUNNER_TEMP}/llama-api-key" "${RUNNER_TEMP}/llama-server.pid" "${RUNNER_TEMP}/ts-cert-warm.crt" "${RUNNER_TEMP}/ts-cert-warm.key"
+          done
+          rm -f "${RUNNER_TEMP}/llama-api-key" "${RUNNER_TEMP}/fcb-auth-header" "${RUNNER_TEMP}/llama-server.pid" "${RUNNER_TEMP}/fcb-server.pid" "${RUNNER_TEMP}/ts-cert-warm.crt" "${RUNNER_TEMP}/ts-cert-warm.key"
           sudo rm -rf "${TS_STATEDIR}/certs" "${TS_CERT_CACHE_DIR}"

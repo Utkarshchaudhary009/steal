@@ -137,6 +137,13 @@ export function buildUserFirstMetadataPatch(
       continue;
     }
 
+    if (key === "site_name") {
+      const normalized = raw.replace(/\/+$/, "").trim();
+      if (!normalized) continue;
+      patch[key] = normalized;
+      continue;
+    }
+
     patch[key] = raw;
   }
 

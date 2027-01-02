@@ -4,7 +4,7 @@ import { ensureUnsortedCollection, retryReference } from "@/lib/db/repository";
 import { requireAuthenticatedSupabase } from "@/lib/supabase/api-auth";
 import { isUuid } from "@/lib/validation";
 
-export const maxDuration = 60;
+export const maxDuration = 300;
 
 export async function POST(
   _request: Request,
