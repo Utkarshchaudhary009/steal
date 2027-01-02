@@ -100,6 +100,7 @@ export type SavedItem = {
   note: string;
   why?: string;
   url?: string;
+  extraUrls?: string[];
   originalUrl?: string;
   domain?: string;
   createdAt: string;

@@ -16,6 +16,7 @@ import {
   getReferenceDetailById,
   listCollections,
   listReferences,
+  moveReferences,
   retryReference,
   searchReferences,
   updateCollection,
@@ -840,6 +841,7 @@ describe("service-role user_id scoping guardrails", () => {
       { sourceQuote: "Updated quote", collectionId: COL_ID },
       UNSORTED_ID,
     );
+    await moveReferences(recorder.supabase, USER_ID, [REF_ID], COL_ID);
     await deleteReferences(recorder.supabase, USER_ID, [REF_ID]);
     await getPreferences(recorder.supabase, USER_ID);
     await updatePreferences(recorder.supabase, USER_ID, {

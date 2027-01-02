@@ -29,9 +29,70 @@ export function winkfoldUrl(
   )}&variant=${pack}&size=${size}&motion=auto`;
 }
 
+const URL_TOKEN_RE = /https?:\/\/[^\s,<>"]+/gi;
+const URL_TRAILING_PUNCT_RE = /[),.;!?'"\]}]+$/;
+
+function splitUrlToken(raw: string): { cleaned: string; trailing: string } {
+  const cleaned = raw.replace(URL_TRAILING_PUNCT_RE, "");
+  return { cleaned, trailing: raw.slice(cleaned.length) };
+}
+
+export function extractAllUrls(text: string): string[] {
+  const matches = text.match(URL_TOKEN_RE);
+  if (!matches) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of matches) {
+    const { cleaned } = splitUrlToken(raw);
+    if (!/^https?:\/\/[^/\s]+/i.test(cleaned)) continue;
+    try {
+      const parsed = new URL(cleaned);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
+      if (!seen.has(cleaned)) {
+        seen.add(cleaned);
+        out.push(cleaned);
+      }
+    } catch {
+      // Skip malformed URL-like tokens.
+    }
+  }
+  return out;
+}
+
 export function extractFirstUrl(text: string): string | undefined {
-  const match = text.match(/https?:\/\/[^\s]+/i);
-  return match ? match[0].replace(/[),.;]+$/, "") : undefined;
+  return extractAllUrls(text)[0];
+}
+
+export function replaceUrlToken(
+  text: string,
+  targetUrl: string,
+  replacement: string,
+): string {
+  if (!targetUrl) return text;
+  return text.replace(URL_TOKEN_RE, (raw) => {
+    const { cleaned, trailing } = splitUrlToken(raw);
+    return cleaned === targetUrl ? `${replacement}${trailing}` : raw;
+  });
+}
+
+export function stripUrls(text: string, urls: readonly string[]): string {
+  if (urls.length === 0) return text.trim();
+  const removeSet = new Set(urls);
+  const out = text.replace(URL_TOKEN_RE, (raw) => {
+    const { cleaned, trailing } = splitUrlToken(raw);
+    return removeSet.has(cleaned) ? trailing : raw;
+  });
+  return out
+    .split("\n")
+    .map((line) =>
+      line
+        .replace(/[ \t]*,[ \t]*(?:,[ \t]*)+/g, ", ")
+        .replace(/^[ \t,]+|[ \t,]+$/g, "")
+        .replace(/[ \t]{2,}/g, " "),
+    )
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 }
 
 export function stripFirstUrl(text: string, url?: string): string {
@@ -40,6 +101,26 @@ export function stripFirstUrl(text: string, url?: string): string {
     .replace(url, "")
     .replace(/\s{2,}/g, " ")
     .trim();
+}
+
+export function getAllItemUrls(item: {
+  url?: string;
+  extraUrls?: string[];
+  note?: string;
+}): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const fromNote = item.url && item.note ? extractAllUrls(item.note) : [];
+  for (const candidate of [item.url, ...(item.extraUrls ?? []), ...fromNote]) {
+    if (!candidate) continue;
+    const trimmed = candidate.trim();
+    if (!/^https?:\/\//i.test(trimmed)) continue;
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
 }
 
 export function getDomain(url: string): string {

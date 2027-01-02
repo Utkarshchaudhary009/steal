@@ -117,6 +117,15 @@ body {
   animation: steal-pop-in 190ms cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 
+@media (min-width: 768px) {
+  .steal-card:hover .steal-card-select {
+    opacity: 1;
+  }
+  .steal-card:hover .steal-card-chevron {
+    opacity: 0;
+  }
+}
+
 .steal-sheet {
   animation: steal-sheet-up 230ms cubic-bezier(0.22, 1, 0.36, 1);
 }

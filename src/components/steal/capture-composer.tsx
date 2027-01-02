@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 import type React from "react";
 import { resolveCollectionColor } from "@/lib/colors";
-import { formatBytes, formatTimer, getDomain } from "@/lib/items";
+import { formatBytes, formatTimer } from "@/lib/items";
 import type {
   Attachment,
   Collection,
@@ -24,6 +24,7 @@ import type {
 } from "@/lib/types";
 import { CreateCollectionForm } from "./create-collection-sheet";
 import { KindGlyph } from "./icons";
+import { LinkPreviewCard } from "./link-preview-card";
 import { TACTILE_LIGHT, TACTILE_ROSE } from "./tactile";
 
 export function CaptureComposer({
@@ -46,7 +47,7 @@ export function CaptureComposer({
   onCreateCollection,
   draft,
   setDraft,
-  detectedUrl,
+  detectedUrls = [],
   onDismissUrl,
   primaryKind,
   canSave,
@@ -90,7 +91,7 @@ export function CaptureComposer({
   onCreateCollection: (e: React.FormEvent) => void;
   draft: string;
   setDraft: (v: string) => void;
-  detectedUrl?: string;
+  detectedUrls?: string[];
   onDismissUrl: (url: string) => void;
   primaryKind: ItemKind | null;
   canSave: boolean;
@@ -342,20 +343,24 @@ export function CaptureComposer({
             className="w-full flex-1 resize-none bg-transparent text-[20px] leading-relaxed text-[#181614] placeholder:text-[#736c61] focus:outline-none sm:text-[24px]"
           />
 
-          {detectedUrl && (
-            <div className="steal-pop mt-3 inline-flex w-fit max-w-full items-center gap-2 rounded-2xl border border-[#ece6d9] bg-[#faf7f1] py-1.5 pr-1.5 pl-3 text-xs text-[#4a443b]">
-              <Link2 className="h-3.5 w-3.5 shrink-0 text-[#b7941a]" />
-              <span className="truncate font-semibold text-[#181614]">
-                {getDomain(detectedUrl)}
-              </span>
-              <button
-                type="button"
-                onClick={() => onDismissUrl(detectedUrl)}
-                aria-label="Keep URL as plain text"
-                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[#6a6359] hover:bg-[#e8e2d7] hover:text-[#181614]"
-              >
-                <X className="h-3 w-3" />
-              </button>
+          {detectedUrls.length > 0 && (
+            <div className="steal-pop mt-3 space-y-2">
+              {detectedUrls.length > 1 && (
+                <p className="flex items-center gap-1.5 text-[11px] font-bold text-[#5e574c]">
+                  <Link2 className="h-3 w-3 text-[#b7941a]" />
+                  {detectedUrls.length} links detected
+                </p>
+              )}
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {detectedUrls.map((u) => (
+                  <LinkPreviewCard
+                    key={u}
+                    url={u}
+                    compact
+                    onRemove={() => onDismissUrl(u)}
+                  />
+                ))}
+              </div>
             </div>
           )}
 
