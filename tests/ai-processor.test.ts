@@ -462,6 +462,35 @@ describe("fcb client (FCB_BASE_URL / FCB_API_KEY)", () => {
       getFcbConfig({ FCB_BASE_URL: "https://user:pass@example.com/fcb" }),
       null,
     );
+    assert.equal(
+      getFcbConfig({ FCB_BASE_URL: "https://example.com/fcb?x=1" }),
+      null,
+    );
+    assert.equal(
+      getFcbConfig({ FCB_BASE_URL: "https://example.com/fcb#frag" }),
+      null,
+    );
+    assert.deepEqual(
+      getFcbConfig({
+        FCB_BASE_URL: "https://steal-lfm3.tail19675d.ts.net/fcb",
+        OLLAMA_BASE_URL: "https://steal-lfm3.tail19675d.ts.net/v1",
+        OLLAMA_API_KEY: "shared-key",
+      }),
+      {
+        baseURL: "https://steal-lfm3.tail19675d.ts.net/fcb",
+        apiKey: "shared-key",
+      },
+    );
+    assert.deepEqual(
+      getFcbConfig({
+        FCB_BASE_URL: "https://other-host.example/fcb",
+        OLLAMA_BASE_URL: "https://steal-lfm3.tail19675d.ts.net/v1",
+        OLLAMA_API_KEY: "shared-key",
+      }),
+      {
+        baseURL: "https://other-host.example/fcb",
+      },
+    );
     assert.equal(getFcbConfig({}), null);
   });
 
@@ -556,6 +585,39 @@ describe("fcb client (FCB_BASE_URL / FCB_API_KEY)", () => {
     });
     assert.deepEqual(okFalseNoCode, { ok: false, error: "fcb_scrape_failed" });
 
+    const targetNotFound = await scrapeWithFcb("https://example.com/404", {
+      config,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            success: true,
+            data: {
+              markdown: "Not Found",
+              metadata: { statusCode: 404 },
+            },
+          }),
+          { status: 200 },
+        ),
+    });
+    assert.deepEqual(targetNotFound, { ok: false, error: "target_http_404" });
+
+    const targetBlocked = await scrapeWithFcb("https://example.com/blocked", {
+      config,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            success: true,
+            data: {
+              blocked: true,
+              markdown: "Access Denied",
+              metadata: { statusCode: 200 },
+            },
+          }),
+          { status: 200 },
+        ),
+    });
+    assert.deepEqual(targetBlocked, { ok: false, error: "blocked_target" });
+
     const oversized = await scrapeWithFcb("https://example.com/big", {
       config,
       fetchImpl: async () =>
@@ -566,6 +628,32 @@ describe("fcb client (FCB_BASE_URL / FCB_API_KEY)", () => {
     });
     assert.deepEqual(oversized, { ok: false, error: "response_too_large" });
 
+    const streamedOversized = await scrapeWithFcb(
+      "https://example.com/stream-big",
+      {
+        config,
+        fetchImpl: async () => {
+          const chunk = new Uint8Array(1024 * 1024);
+          let sent = 0;
+          const stream = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              if (sent >= 5) {
+                controller.close();
+                return;
+              }
+              sent += 1;
+              controller.enqueue(chunk);
+            },
+          });
+          return new Response(stream, { status: 200 });
+        },
+      },
+    );
+    assert.deepEqual(streamedOversized, {
+      ok: false,
+      error: "response_too_large",
+    });
+
     const badJson = await scrapeWithFcb("https://example.com/bad", {
       config,
       fetchImpl: async () => new Response("not-json", { status: 200 }),
@@ -575,11 +663,21 @@ describe("fcb client (FCB_BASE_URL / FCB_API_KEY)", () => {
     const timedOut = await scrapeWithFcb("https://example.com/slow", {
       config,
       timeoutMs: 100,
-      fetchImpl: async () => {
-        const err = new Error("timed out");
-        err.name = "TimeoutError";
-        throw err;
-      },
+      fetchImpl: async (_input, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal;
+          if (!signal) {
+            reject(new Error("missing abort signal"));
+            return;
+          }
+          if (signal.aborted) {
+            reject(signal.reason);
+            return;
+          }
+          signal.addEventListener("abort", () => reject(signal.reason), {
+            once: true,
+          });
+        }),
     });
     assert.deepEqual(timedOut, { ok: false, error: "fcb_timeout" });
   });
@@ -1485,6 +1583,18 @@ describe("processReferenceJob end-to-end orchestration", () => {
         "For audio: transcribe ONLY clearly audible spoken words.",
       ]),
       false,
+    );
+    assert.equal(
+      isLikelyPromptEcho("Keep the audio short and return only spoken words.", [
+        "Keep the JSON response short. Return null for absent fields. For audio: transcribe ONLY clearly audible spoken words into transcript.text.",
+      ]),
+      false,
+    );
+    assert.equal(
+      isLikelyPromptEcho("This is my very important saved voice note context", [
+        "User note (context only, do not copy): This is my very important saved voice note context",
+      ]),
+      true,
     );
   });
 

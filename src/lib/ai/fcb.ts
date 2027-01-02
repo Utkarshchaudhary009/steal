@@ -35,7 +35,18 @@ export function getFcbConfig(
   const baseURL = isAllowedServiceBaseUrl(rawBaseUrl);
   if (!baseURL) return null;
 
-  const apiKey = (env.FCB_API_KEY ?? "").trim() || undefined;
+  let apiKey = (env.FCB_API_KEY ?? "").trim() || undefined;
+  if (!apiKey) {
+    const ollamaKey = (env.OLLAMA_API_KEY ?? "").trim();
+    const ollamaBaseUrl = isAllowedServiceBaseUrl(env.OLLAMA_BASE_URL ?? "");
+    if (
+      ollamaKey &&
+      ollamaBaseUrl &&
+      new URL(baseURL).origin === new URL(ollamaBaseUrl).origin
+    ) {
+      apiKey = ollamaKey;
+    }
+  }
   return {
     baseURL,
     ...(apiKey ? { apiKey } : {}),
@@ -236,6 +247,20 @@ export async function scrapeWithFcb(
     !Array.isArray(data.metadata)
       ? (data.metadata as Record<string, unknown>)
       : {};
+
+  if (data.blocked === true) {
+    return { ok: false, error: "blocked_target" };
+  }
+  if (
+    typeof metadata.statusCode === "number" &&
+    Number.isFinite(metadata.statusCode) &&
+    (metadata.statusCode < 200 || metadata.statusCode >= 300)
+  ) {
+    return {
+      ok: false,
+      error: `target_http_${Math.trunc(metadata.statusCode)}`,
+    };
+  }
 
   const markdownRaw = typeof data.markdown === "string" ? data.markdown : "";
 

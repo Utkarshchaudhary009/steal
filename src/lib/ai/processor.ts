@@ -123,15 +123,11 @@ export function isLikelyPromptEcho(
   if (words.length < 5) return false;
 
   const phraseSet = new Set<string>();
-  const tokenSet = new Set<string>();
   for (const prompt of prompts) {
     const normPrompt = normalizeForEchoCheck(prompt);
     if (!normPrompt) continue;
     if (normPrompt.includes(normalized)) return true;
     const promptWords = normPrompt.split(" ").filter(Boolean);
-    for (const w of promptWords) {
-      if (w.length >= 4) tokenSet.add(w);
-    }
     for (let i = 0; i + 5 <= promptWords.length; i += 1) {
       phraseSet.add(promptWords.slice(i, i + 5).join(" "));
     }
@@ -139,17 +135,6 @@ export function isLikelyPromptEcho(
 
   for (let i = 0; i + 5 <= words.length; i += 1) {
     if (phraseSet.has(words.slice(i, i + 5).join(" "))) {
-      return true;
-    }
-  }
-
-  const contentWords = words.filter((w) => w.length >= 4);
-  if (contentWords.length >= 6) {
-    let overlap = 0;
-    for (const w of contentWords) {
-      if (tokenSet.has(w)) overlap += 1;
-    }
-    if (overlap / contentWords.length >= 0.8) {
       return true;
     }
   }
@@ -771,10 +756,11 @@ async function runAudioJob(params: {
     return { status: "failed", error: dl.error };
   }
 
+  const userContextNote = buildUserContextNote(params.ref);
   const content: UserContent = [
     {
       type: "text",
-      text: `Audio clip.${buildUserContextNote(params.ref)}`,
+      text: `Audio clip.${userContextNote}`,
     },
     {
       type: "file",
@@ -797,10 +783,10 @@ async function runAudioJob(params: {
     });
 
     const transcriptText = normalizeNullableModelText(output.transcript.text);
-    if (
-      !transcriptText ||
-      isLikelyPromptEcho(transcriptText, [AUDIO_SYSTEM_PROMPT])
-    ) {
+    const echoPrompts = userContextNote
+      ? [AUDIO_SYSTEM_PROMPT, userContextNote]
+      : [AUDIO_SYSTEM_PROMPT];
+    if (!transcriptText || isLikelyPromptEcho(transcriptText, echoPrompts)) {
       return { status: "failed", error: "no_speech_detected" };
     }
 

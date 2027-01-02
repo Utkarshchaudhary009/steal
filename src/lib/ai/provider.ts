@@ -19,7 +19,9 @@ export function isAllowedServiceBaseUrl(raw: string): string | null {
   } catch {
     return null;
   }
-  if (parsed.username || parsed.password) return null;
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    return null;
+  }
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
   const isLoopback =
     host === "127.0.0.1" || host === "localhost" || host === "::1";
