@@ -16,15 +16,18 @@ import {
 import {
   buildAgentCopy,
   deriveTitle,
+  extractAllUrls,
   extractFirstUrl,
   formatBytes,
   formatTimer,
   generateSparks,
+  getAllItemUrls,
   getDomain,
   hasWhyChip,
   pluralize,
   searchItemsLocal,
   stripFirstUrl,
+  stripUrls,
   toggleWhyChip,
 } from "../src/lib/items.ts";
 import { SEED_COLLECTIONS, SEED_ITEMS } from "../src/lib/seed-data.ts";
@@ -113,6 +116,32 @@ describe("item helpers & search evidence", () => {
     assert.equal(url, "https://www.diabrowser.com/pricing");
     assert.equal(getDomain(url), "diabrowser.com");
     assert.equal(stripFirstUrl(raw, url), "Check this hero , super calm.");
+  });
+
+  it("extracts multiple URLs separated by spaces, commas, or newlines and deduplicates them", () => {
+    const raw =
+      "Check https://www.diabrowser.com, https://www.craft.do https://www.diabrowser.com/\nhttps://60fps.design/apps.";
+    const urls = extractAllUrls(raw);
+    assert.deepEqual(urls, [
+      "https://www.diabrowser.com",
+      "https://www.craft.do",
+      "https://www.diabrowser.com/",
+      "https://60fps.design/apps",
+    ]);
+    assert.equal(
+      stripUrls("Check https://a.com, https://b.com", [
+        "https://a.com",
+        "https://b.com",
+      ]),
+      "Check",
+    );
+    assert.deepEqual(
+      getAllItemUrls({
+        url: "https://a.com",
+        extraUrls: ["https://b.com", "https://a.com", "not-a-url"],
+      }),
+      ["https://a.com", "https://b.com"],
+    );
   });
 
   it("toggles Why chips with word boundaries", () => {

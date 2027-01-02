@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   Check,
   ChevronRight,
+  FolderInput,
   FolderPlus,
   RotateCcw,
   Search,
@@ -16,16 +17,16 @@ import {
 } from "lucide-react";
 import type React from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { PICKABLE_COLORS } from "@/lib/colors";
+import { PICKABLE_COLORS, resolveCollectionColor } from "@/lib/colors";
 import {
   buildAgentCopy,
   deriveTitle,
-  extractFirstUrl,
+  extractAllUrls,
   getDomain,
   isRetryableItemKind,
   pluralize,
   searchItemsLocal,
-  stripFirstUrl,
+  stripUrls,
   winkfoldUrl,
 } from "@/lib/items";
 import { SEED_COLLECTIONS, SEED_ITEMS } from "@/lib/seed-data";
@@ -50,12 +51,18 @@ import { CollectionView } from "./collection-view";
 import { CreateCollectionForm } from "./create-collection-sheet";
 import { playSound, triggerHaptic } from "./feedback";
 import { FolderCard } from "./folder-card";
+import { FolderGlyph } from "./icons";
 import { ItemCard } from "./item-card";
 import { ItemDetailView } from "./item-detail-view";
 import { type MascotMood, StealMascot } from "./mascot";
 import { IDLE_PITCH_BARS, samplePitchLevel } from "./pitch";
 import { SearchStudio } from "./search-studio";
-import { TACTILE_LIGHT, TACTILE_ROSE, TACTILE_STONE } from "./tactile";
+import {
+  TACTILE_DARK,
+  TACTILE_LIGHT,
+  TACTILE_ROSE,
+  TACTILE_STONE,
+} from "./tactile";
 
 const LOCAL_STORAGE_KEY = "steal.library.v1";
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
@@ -239,8 +246,10 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
   );
   const [collectionPickerOpen, setCollectionPickerOpen] = useState(false);
   const [customizingCol, setCustomizingCol] = useState(false);
-  const [dismissedUrl, setDismissedUrl] = useState<string | null>(null);
+  const [dismissedUrls, setDismissedUrls] = useState<string[]>([]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [movePickerOpen, setMovePickerOpen] = useState(false);
 
   const [creatingCollection, setCreatingCollection] = useState(false);
   const [newColName, setNewColName] = useState("");
@@ -1085,6 +1094,7 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
         return;
       }
       if (e.key === "Escape") {
+        if (e.defaultPrevented) return;
         if (composerCreatingCol) {
           setComposerCreatingCol(false);
           return;
@@ -1104,8 +1114,14 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
           setNewColCustomHex(undefined);
           return;
         }
-        if (selectedIds.length > 0) {
+        if (movePickerOpen) {
+          setMovePickerOpen(false);
+          return;
+        }
+        if (selectionMode || selectedIds.length > 0) {
           setSelectedIds([]);
+          setSelectionMode(false);
+          setMovePickerOpen(false);
           return;
         }
         if (selectedId) {
@@ -1114,6 +1130,9 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
           return;
         }
         if (activeCollectionId) {
+          setSelectedIds([]);
+          setSelectionMode(false);
+          setMovePickerOpen(false);
           setActiveCollectionId(null);
           setCustomizingCol(false);
           return;
@@ -1141,6 +1160,8 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
     composerCreatingCol,
     composerColPickerOpen,
     creatingCollection,
+    movePickerOpen,
+    selectionMode,
     selectedIds.length,
     searchOpen,
     query,
@@ -1452,11 +1473,14 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
     playSound(soundOn, "tick");
   };
 
-  const detectedUrl = useMemo(() => {
-    const found = extractFirstUrl(draft);
-    if (!found || found === dismissedUrl) return undefined;
-    return found;
-  }, [draft, dismissedUrl]);
+  const detectedUrls = useMemo(() => {
+    const found = extractAllUrls(draft);
+    if (dismissedUrls.length === 0) return found;
+    const blocked = new Set(dismissedUrls);
+    return found.filter((u) => !blocked.has(u));
+  }, [draft, dismissedUrls]);
+
+  const detectedUrl = detectedUrls[0];
 
   const primaryKind = useMemo<ItemKind | null>(() => {
     if (detectedUrl) return "link";
@@ -1478,8 +1502,10 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
     if (recording) stopRecording(false);
 
     const trimmed = draft.trim();
-    const url = detectedUrl;
-    const rawBody = stripFirstUrl(trimmed, url);
+    const url = detectedUrls[0];
+    const extraUrls =
+      detectedUrls.length > 1 ? detectedUrls.slice(1) : undefined;
+    const rawBody = stripUrls(trimmed, detectedUrls);
     const kind: ItemKind = url
       ? "link"
       : attachments.some((a) => a.kind === "image")
@@ -1521,6 +1547,7 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
       title: derivedTitle,
       note: noteText,
       url,
+      extraUrls,
       originalUrl: url,
       domain: url ? getDomain(url) : undefined,
       createdAt: "Just now",
@@ -1533,7 +1560,7 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
     // Save-before-processing: item appears immediately.
     setItems((prev) => [saved, ...prev]);
     setDraft("");
-    setDismissedUrl(null);
+    setDismissedUrls([]);
     setAttachments([]);
     setVoiceMemo(null);
     setRecordSeconds(0);
@@ -1770,6 +1797,9 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
       ),
     );
     setCollections((prev) => prev.filter((c) => c.id !== col.id));
+    setSelectedIds([]);
+    setSelectionMode(false);
+    setMovePickerOpen(false);
     setActiveCollectionId(null);
     setCustomizingCol(false);
     setSelectedIds([]);
@@ -1879,7 +1909,65 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
     );
     setItems((prev) => prev.filter((it) => !toRemove.has(it.id)));
     setSelectedIds([]);
+    setSelectionMode(false);
+    setMovePickerOpen(false);
     playSound(soundOn, "tick");
+    triggerHaptic(12);
+  };
+
+  const clearSelection = () => {
+    setSelectedIds([]);
+    setSelectionMode(false);
+    setMovePickerOpen(false);
+  };
+
+  const handleMoveSelected = (targetCollectionId: string) => {
+    if (selectedIds.length === 0) return;
+    const targetCol = collectionMap[targetCollectionId];
+    const targetName = targetCol?.name ?? "Unsorted";
+    const toMove = new Set(selectedIds);
+    const actuallyMoved = items.filter(
+      (it) => toMove.has(it.id) && it.collectionId !== targetCollectionId,
+    );
+    if (actuallyMoved.length === 0) {
+      setMovePickerOpen(false);
+      showToast(`Already in ${targetName}`);
+      return;
+    }
+    const moveIds = actuallyMoved.map((it) => it.id).filter((id) => isUuid(id));
+    const count = actuallyMoved.length;
+    queueUndo(
+      `Moved ${count} ${count === 1 ? "item" : "items"} to ${targetName}`,
+      items,
+      collections,
+      isRemoteSynced && moveIds.length > 0 && isUuid(targetCollectionId)
+        ? () => {
+            for (let i = 0; i < moveIds.length; i += 100) {
+              const chunk = moveIds.slice(i, i + 100);
+              void fetch("/api/references/batch", {
+                method: "PATCH",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  action: "move",
+                  ids: chunk,
+                  collectionId: targetCollectionId,
+                }),
+              })
+                .then((res) => {
+                  if (!res.ok) showToast("Failed to move items", true);
+                })
+                .catch(() => showToast("Failed to move items", true));
+            }
+          }
+        : undefined,
+    );
+    setItems((prev) =>
+      prev.map((it) =>
+        toMove.has(it.id) ? { ...it, collectionId: targetCollectionId } : it,
+      ),
+    );
+    clearSelection();
+    playSound(soundOn, "save");
     triggerHaptic(12);
   };
 
@@ -1901,7 +1989,7 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
 
   const startLongPress = (id: string, e: React.PointerEvent) => {
     if (e.pointerType === "mouse" && e.button !== 0) return;
-    if (selectedIds.length > 0) return;
+    if (selectionMode || selectedIds.length > 0) return;
     cancelLongPress();
     longPressOriginRef.current = { x: e.clientX, y: e.clientY };
     longPressTimerRef.current = window.setTimeout(() => {
@@ -1911,6 +1999,7 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
         if (suppressClickIdRef.current === id)
           suppressClickIdRef.current = null;
       }, 400);
+      setSelectionMode(true);
       setSelectedIds([id]);
       playSound(soundOn, "open");
       triggerHaptic(16);
@@ -1986,8 +2075,10 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
     setItems([]);
     setCollections(SEED_COLLECTIONS.slice(0, 1));
     setSelectedId(null);
-    setActiveCollectionId(null);
     setSelectedIds([]);
+    setSelectionMode(false);
+    setMovePickerOpen(false);
+    setActiveCollectionId(null);
     setRemoteSearchResults(null);
     setQuery("");
     setSearchKind("all");
@@ -2033,8 +2124,8 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
         ? "queued"
         : "idle";
 
-  const renderCard = (item: SavedItem, layout: "rail" | "list") => {
-    const selecting = selectedIds.length > 0;
+  const renderCard = (item: SavedItem, layout: "rail" | "list" | "grid") => {
+    const selecting = selectionMode || selectedIds.length > 0;
     return (
       <ItemCard
         key={item.id}
@@ -2047,6 +2138,20 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
         isFlash={flashId === item.id}
         selecting={selecting}
         selectedIndex={selectedIds.indexOf(item.id)}
+        onToggleSelect={
+          layout === "list" || layout === "grid"
+            ? () => {
+                setSelectionMode(true);
+                setSelectedIds((prev) =>
+                  prev.includes(item.id)
+                    ? prev.filter((x) => x !== item.id)
+                    : [...prev, item.id],
+                );
+                playSound(soundOn, "tick");
+                triggerHaptic(8);
+              }
+            : undefined
+        }
         onPointerDown={(e) => startLongPress(item.id, e)}
         onPointerMove={moveLongPress}
         onPointerUpOrCancel={cancelLongPress}
@@ -2476,62 +2581,164 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
         </div>
       )}
 
-      {selectedIds.length > 0 && !composerOpen && !selectedItem && (
-        <div
-          role="toolbar"
-          aria-label="Selection actions"
-          className="steal-pop fixed bottom-6 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-full border border-white/85 bg-[#f0e8da]/96 px-2.5 py-2 shadow-[0_3px_0_0_#d7ccba,0_18px_42px_-14px_rgba(24,20,14,0.34)] backdrop-blur-md"
-        >
-          <button
-            type="button"
-            onClick={() => setSelectedIds([])}
-            aria-label="Cancel selection"
-            className={`flex h-10 w-10 items-center justify-center rounded-full text-[#181614] ${TACTILE_LIGHT}`}
-          >
-            <X className="h-4 w-4" />
-          </button>
-
-          <span className="whitespace-nowrap px-1.5 text-xs font-semibold text-[#181614] tabular-nums">
-            {selectedIds.length} selected
-          </span>
-
-          {activeCollection && (
-            <button
-              type="button"
-              onClick={() => {
-                const colIds = (
-                  itemsByCollection[activeCollection.id] ?? []
-                ).map((it) => it.id);
-                const allSelected =
-                  colIds.length > 0 &&
-                  colIds.every((id) => selectedIds.includes(id));
-                setSelectedIds(allSelected ? [] : colIds);
-                playSound(soundOn, "tick");
-              }}
-              className={`min-h-[36px] rounded-full px-3 text-xs font-semibold text-[#4a443b] ${TACTILE_LIGHT}`}
+      {(selectionMode || selectedIds.length > 0) &&
+        !composerOpen &&
+        !selectedItem && (
+          <>
+            {movePickerOpen && (
+              <div
+                aria-hidden="true"
+                onClick={() => setMovePickerOpen(false)}
+                className="fixed inset-0 z-40"
+              />
+            )}
+            <div
+              role="toolbar"
+              aria-label="Selection actions"
+              className="steal-pop fixed bottom-5 left-1/2 z-50 flex max-w-[calc(100vw-1.5rem)] -translate-x-1/2 items-center gap-1.5 rounded-full border border-white/85 bg-[#f0e8da]/96 px-2 py-2 shadow-[0_3px_0_0_#d7ccba,0_18px_42px_-14px_rgba(24,20,14,0.34)] backdrop-blur-md sm:bottom-6 sm:gap-2 sm:px-2.5"
             >
-              {(itemsByCollection[activeCollection.id] ?? []).every((it) =>
-                selectedIds.includes(it.id),
-              )
-                ? "Clear"
-                : "All"}
-            </button>
-          )}
+              {movePickerOpen && (
+                <div
+                  role="dialog"
+                  aria-label="Move selected items to collection"
+                  className="steal-pop absolute bottom-full left-1/2 z-50 mb-3 w-[min(calc(100vw-2rem),310px)] -translate-x-1/2 overflow-hidden rounded-[22px] border border-[#dfd5c3] bg-[#fbf8f2] shadow-[0_22px_50px_-16px_rgba(24,20,14,0.38)]"
+                >
+                  <div className="flex items-center justify-between border-b border-[#ece5d7] px-4 py-2.5">
+                    <p className="text-xs font-semibold text-[#181614] tabular-nums">
+                      Move {selectedIds.length}{" "}
+                      {selectedIds.length === 1 ? "item" : "items"} to…
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setMovePickerOpen(false)}
+                      aria-label="Close move picker"
+                      className="flex h-7 w-7 items-center justify-center rounded-full text-[#6a6359] transition-colors hover:bg-[#efe8da] hover:text-[#181614]"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <div className="max-h-[340px] space-y-0.5 overflow-y-auto p-1.5">
+                    {collections.map((c) => {
+                      const colTheme = resolveCollectionColor(c);
+                      const count = (itemsByCollection[c.id] ?? []).length;
+                      const isCurrent =
+                        selectedIds.length > 0 &&
+                        items
+                          .filter((it) => selectedIds.includes(it.id))
+                          .every((it) => it.collectionId === c.id);
+                      return (
+                        <button
+                          key={c.id}
+                          type="button"
+                          disabled={isCurrent}
+                          onClick={() => handleMoveSelected(c.id)}
+                          className={`flex min-h-[42px] w-full items-center gap-2.5 rounded-[14px] px-2.5 py-1.5 text-left transition-colors ${
+                            isCurrent
+                              ? "cursor-default bg-[#f1ebdf]/75 text-[#7a7266]"
+                              : "text-[#181614] hover:bg-[#f1ebdf] active:bg-[#e8e0cf]"
+                          }`}
+                        >
+                          <span
+                            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-black/8 shadow-2xs"
+                            style={{ backgroundColor: colTheme.front }}
+                          >
+                            <FolderGlyph
+                              icon={c.icon}
+                              className="h-3.5 w-3.5"
+                              color={colTheme.textInk}
+                            />
+                          </span>
+                          <span className="min-w-0 flex-1 truncate text-[13px] font-semibold">
+                            {c.name}
+                          </span>
+                          <span className="shrink-0 text-[11px] font-medium text-[#756d61] tabular-nums">
+                            {isCurrent ? "Current" : count}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
-          <button
-            type="button"
-            onClick={handleDeleteSelected}
-            className={`inline-flex min-h-[40px] items-center gap-1.5 whitespace-nowrap rounded-full px-4 text-xs font-semibold ${TACTILE_ROSE}`}
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-            Delete ({selectedIds.length})
-          </button>
-        </div>
-      )}
+              <button
+                type="button"
+                onClick={clearSelection}
+                aria-label="Cancel selection"
+                title="Cancel (Esc)"
+                className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-[#181614] ${TACTILE_LIGHT}`}
+              >
+                <X className="h-4 w-4" />
+              </button>
+
+              {activeCollection && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const colIds = (
+                      itemsByCollection[activeCollection.id] ?? []
+                    ).map((it) => it.id);
+                    const allSelected =
+                      colIds.length > 0 &&
+                      colIds.every((id) => selectedIds.includes(id));
+                    setSelectedIds(allSelected ? [] : colIds);
+                    if (allSelected) setMovePickerOpen(false);
+                    playSound(soundOn, "tick");
+                  }}
+                  className={`min-h-[40px] shrink-0 rounded-full px-3.5 text-xs font-semibold text-[#4a443b] ${TACTILE_LIGHT}`}
+                >
+                  {(itemsByCollection[activeCollection.id] ?? []).length > 0 &&
+                  (itemsByCollection[activeCollection.id] ?? []).every((it) =>
+                    selectedIds.includes(it.id),
+                  )
+                    ? "Clear"
+                    : "All"}
+                </button>
+              )}
+
+              <button
+                type="button"
+                disabled={selectedIds.length === 0}
+                aria-expanded={movePickerOpen}
+                aria-label="Move selected items"
+                onClick={() => {
+                  setMovePickerOpen((v) => !v);
+                  playSound(soundOn, "tick");
+                }}
+                className={`inline-flex h-10 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-full px-3.5 text-xs font-semibold sm:px-4 ${
+                  selectedIds.length === 0
+                    ? "cursor-not-allowed border border-[#dcd2c0] bg-[#ebe4d7] text-[#8f877b]"
+                    : movePickerOpen
+                      ? TACTILE_DARK
+                      : `${TACTILE_LIGHT} text-[#181614]`
+                }`}
+              >
+                <FolderInput className="h-4 w-4 shrink-0 sm:h-3.5 sm:w-3.5" />
+                <span>Move</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={selectedIds.length === 0}
+                aria-label="Delete selected items"
+                onClick={handleDeleteSelected}
+                className={`inline-flex h-10 w-10 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-full p-0 text-xs font-semibold sm:w-auto sm:px-4 ${
+                  selectedIds.length === 0
+                    ? "cursor-not-allowed border border-[#dcd2c0] bg-[#ebe4d7] text-[#8f877b]"
+                    : TACTILE_ROSE
+                }`}
+              >
+                <Trash2 className="h-4 w-4 shrink-0 sm:h-3.5 sm:w-3.5" />
+                <span className="hidden sm:inline">Delete</span>
+              </button>
+            </div>
+          </>
+        )}
 
       {!composerOpen &&
         !selectedItem &&
         !activeCollection &&
+        !selectionMode &&
         selectedIds.length === 0 &&
         !creatingCollection &&
         !searchOpen && (
@@ -2750,11 +2957,20 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
           saveState={saveState}
           customizingCol={customizingCol}
           setCustomizingCol={setCustomizingCol}
+          selecting={selectionMode || selectedIds.length > 0}
+          onToggleSelectMode={() => {
+            if (selectionMode || selectedIds.length > 0) {
+              clearSelection();
+            } else {
+              setSelectionMode(true);
+            }
+          }}
+          onClearSelection={clearSelection}
           mascotBlink={mascotBlink}
           onBack={() => {
+            clearSelection();
             setActiveCollectionId(null);
             setCustomizingCol(false);
-            setSelectedIds([]);
             setSaveState("idle");
             playSound(soundOn, "tick");
           }}
@@ -2765,7 +2981,7 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
           }
           onScroll={flushSaveOnScroll}
           onTick={() => playSound(soundOn, "tick")}
-          renderItemCard={(it) => renderCard(it, "list")}
+          renderItemCard={(it) => renderCard(it, "grid")}
         />
       )}
 
@@ -2793,7 +3009,11 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
                 }
               : null
           }
-          onReloadDetail={() => setDetailReloadNonce((n) => n + 1)}
+          onReloadDetail={
+            isRemoteSynced && isUuid(selectedItem.id)
+              ? () => setDetailReloadNonce((n) => n + 1)
+              : undefined
+          }
           onRetry={
             isRemoteSynced && isUuid(selectedItem.id)
               ? () => void handleRetryItem(selectedItem.id)
@@ -2837,8 +3057,10 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
           onCreateCollection={(e) => handleCreateCollection(e, true)}
           draft={draft}
           setDraft={setDraft}
-          detectedUrl={detectedUrl}
-          onDismissUrl={(u) => setDismissedUrl(u)}
+          detectedUrls={detectedUrls}
+          onDismissUrl={(u) =>
+            setDismissedUrls((prev) => (prev.includes(u) ? prev : [...prev, u]))
+          }
           primaryKind={primaryKind}
           canSave={canSave}
           attachments={attachments}

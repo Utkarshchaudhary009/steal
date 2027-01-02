@@ -1147,6 +1147,22 @@ export async function updateReference(
   return hydrated[0];
 }
 
+export async function moveReferences(
+  supabase: SupabaseClient,
+  userId: string,
+  ids: string[],
+  collectionId: string,
+): Promise<void> {
+  if (ids.length === 0) return;
+  await assertCollectionOwnedByUser(supabase, userId, collectionId);
+  const { error } = await supabase
+    .from("references")
+    .update({ collection_id: collectionId })
+    .eq("user_id", userId)
+    .in("id", ids);
+  if (error) throw new Error(error.message);
+}
+
 export async function deleteReferences(
   supabase: SupabaseClient,
   userId: string,

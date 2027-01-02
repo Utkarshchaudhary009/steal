@@ -29,9 +29,43 @@ export function winkfoldUrl(
   )}&variant=${pack}&size=${size}&motion=auto`;
 }
 
+export function extractAllUrls(text: string): string[] {
+  const matches = text.match(/https?:\/\/[^\s,;<>"]+/gi);
+  if (!matches) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of matches) {
+    const cleaned = raw.replace(/[),.;!?'"\]}]+$/, "");
+    if (!/^https?:\/\/[^/\s]+/i.test(cleaned)) continue;
+    try {
+      const parsed = new URL(cleaned);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
+      if (!seen.has(cleaned)) {
+        seen.add(cleaned);
+        out.push(cleaned);
+      }
+    } catch {
+      // Skip malformed URL-like tokens.
+    }
+  }
+  return out;
+}
+
 export function extractFirstUrl(text: string): string | undefined {
-  const match = text.match(/https?:\/\/[^\s]+/i);
-  return match ? match[0].replace(/[),.;]+$/, "") : undefined;
+  return extractAllUrls(text)[0];
+}
+
+export function stripUrls(text: string, urls: readonly string[]): string {
+  let out = text;
+  for (const u of urls) {
+    out = out.replaceAll(u, " ");
+  }
+  return out
+    .replace(/[\s,;]+$/g, "")
+    .replace(/^[\s,;]+/g, "")
+    .replace(/\s*,\s*(?:,\s*)+/g, ", ")
+    .replace(/\s{2,}/g, " ")
+    .trim();
 }
 
 export function stripFirstUrl(text: string, url?: string): string {
@@ -40,6 +74,24 @@ export function stripFirstUrl(text: string, url?: string): string {
     .replace(url, "")
     .replace(/\s{2,}/g, " ")
     .trim();
+}
+
+export function getAllItemUrls(item: {
+  url?: string;
+  extraUrls?: string[];
+}): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const candidate of [item.url, ...(item.extraUrls ?? [])]) {
+    if (!candidate) continue;
+    const trimmed = candidate.trim();
+    if (!/^https?:\/\//i.test(trimmed)) continue;
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
 }
 
 export function getDomain(url: string): string {

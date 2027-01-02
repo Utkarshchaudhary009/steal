@@ -12,6 +12,7 @@ export function InlineEditableText({
   className = "",
   singleLine = false,
   spellCheck = false,
+  autoFocus = false,
 }: {
   value: string;
   onChange: (next: string) => void;
@@ -21,6 +22,7 @@ export function InlineEditableText({
   className?: string;
   singleLine?: boolean;
   spellCheck?: boolean;
+  autoFocus?: boolean;
 }) {
   const ref = useRef<HTMLTextAreaElement | null>(null);
 
@@ -30,6 +32,15 @@ export function InlineEditableText({
     el.style.height = "auto";
     el.style.height = `${el.scrollHeight}px`;
   }, []);
+
+  useEffect(() => {
+    if (!autoFocus) return;
+    const el = ref.current;
+    if (!el) return;
+    el.focus();
+    const len = el.value.length;
+    el.setSelectionRange(len, len);
+  }, [autoFocus]);
 
   useEffect(() => {
     const el = ref.current;
@@ -47,6 +58,7 @@ export function InlineEditableText({
     <textarea
       ref={ref}
       rows={1}
+      dir="auto"
       value={value}
       aria-label={ariaLabel}
       placeholder={placeholder}
@@ -63,11 +75,12 @@ export function InlineEditableText({
           e.currentTarget.blur();
         }
         if (e.key === "Escape") {
+          e.preventDefault();
           e.stopPropagation();
           e.currentTarget.blur();
         }
       }}
-      className={`-mx-1 -my-0.5 block w-full resize-none overflow-hidden px-1 py-0.5 placeholder:text-[#968d7f] ${INLINE_FIELD_CLASS} ${className}`}
+      className={`-mx-1 -my-0.5 block w-full resize-none overflow-hidden px-1 py-0.5 placeholder:text-[#756d61] ${INLINE_FIELD_CLASS} ${className}`}
     />
   );
 }
