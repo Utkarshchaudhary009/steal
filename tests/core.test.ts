@@ -25,6 +25,7 @@ import {
   getDomain,
   hasWhyChip,
   pluralize,
+  replaceUrlToken,
   searchItemsLocal,
   stripFirstUrl,
   stripUrls,
@@ -626,5 +627,63 @@ describe("database row mappers", () => {
       "Unsorted",
     );
     assert.match(legacyAudioCopy, /^transcript: Fallback memo transcript\.$/m);
+  });
+});
+
+describe("multi-URL parsing, stripping, and note restoration", () => {
+  it("preserves semicolons inside URLs and handles comma/space/newline separators", () => {
+    const urls = extractAllUrls(
+      "https://example.com/app;jsessionid=ABC, https://www.diabrowser.com\nhttps://craft.do",
+    );
+    assert.deepEqual(urls, [
+      "https://example.com/app;jsessionid=ABC",
+      "https://www.diabrowser.com",
+      "https://craft.do",
+    ]);
+  });
+
+  it("removes longer URLs before prefixes and preserves newlines when urls is empty", () => {
+    assert.equal(
+      stripUrls("Title\n\nBody paragraph", []),
+      "Title\n\nBody paragraph",
+    );
+    assert.equal(
+      stripUrls("Check https://a.com https://a.com/path", [
+        "https://a.com",
+        "https://a.com/path",
+      ]),
+      "Check",
+    );
+  });
+
+  it("does not corrupt longer URLs that share a prefix when stripping or replacing", () => {
+    assert.equal(
+      stripUrls("Docs: https://example.com and https://example.com/page", [
+        "https://example.com",
+      ]),
+      "Docs: and https://example.com/page",
+    );
+    assert.equal(
+      replaceUrlToken(
+        "Docs: https://example.com and https://example.com/page",
+        "https://example.com",
+        "https://new.com",
+      ),
+      "Docs: https://new.com and https://example.com/page",
+    );
+  });
+
+  it("restores secondary URLs persisted in note text via getAllItemUrls", () => {
+    assert.deepEqual(
+      getAllItemUrls({
+        url: "https://www.diabrowser.com",
+        note: "Cool links\nhttps://www.craft.do\nhttps://developer.mozilla.org",
+      }),
+      [
+        "https://www.diabrowser.com",
+        "https://www.craft.do",
+        "https://developer.mozilla.org",
+      ],
+    );
   });
 });

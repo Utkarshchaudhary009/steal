@@ -144,7 +144,9 @@ export function extractLinkPreviewMeta(
 export async function resolveAndPinPublicHost(
   urlStr: string,
   lookupFn: LookupFn = defaultLookup,
+  signal?: AbortSignal,
 ): Promise<DnsRecord | null> {
+  if (signal?.aborted) return null;
   const { hostname } = new URL(urlStr);
   const bare = hostname.replace(/^\[|\]$/g, "");
   if (isPublicIpAddress(bare)) {
@@ -154,7 +156,24 @@ export async function resolveAndPinPublicHost(
     return null;
   }
   try {
-    const records = await lookupFn(bare);
+    const records = await new Promise<DnsRecord[]>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(signal.reason ?? new Error("Aborted"));
+        return;
+      }
+      const onAbort = () => reject(signal?.reason ?? new Error("Aborted"));
+      signal?.addEventListener("abort", onAbort, { once: true });
+      lookupFn(bare).then(
+        (res) => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve(res);
+        },
+        (err) => {
+          signal?.removeEventListener("abort", onAbort);
+          reject(err);
+        },
+      );
+    });
     if (!records || records.length === 0) return null;
     if (!records.every((rec) => isPublicIpAddress(rec.address))) return null;
     return records[0];
@@ -200,6 +219,7 @@ function requestPinnedOnce(
           Host: parsed.host,
           "User-Agent": "StealLinkPreview/1.0",
           Accept: "text/html,application/xhtml+xml;q=0.9",
+          "Accept-Encoding": "identity",
         },
         lookup: (_host, opts, cb) => {
           if (opts?.all) {
@@ -272,7 +292,14 @@ export async function fetchPinnedHtml(
   if (!currentUrl) return { kind: "blocked", reason: "Invalid or blocked URL" };
 
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
-    const pinned = await resolveAndPinPublicHost(currentUrl, lookupFn);
+    const pinned = await resolveAndPinPublicHost(
+      currentUrl,
+      lookupFn,
+      options.signal,
+    );
+    if (options.signal.aborted) {
+      return { kind: "unavailable" };
+    }
     if (!pinned) {
       return {
         kind: "blocked",
@@ -314,6 +341,14 @@ export async function fetchPinnedHtml(
       !contentType.includes("text/html") &&
       !contentType.includes("application/xhtml+xml")
     ) {
+      res.destroy();
+      return { kind: "unavailable" };
+    }
+
+    const contentEncoding = String(res.headers["content-encoding"] ?? "")
+      .trim()
+      .toLowerCase();
+    if (contentEncoding && contentEncoding !== "identity") {
       res.destroy();
       return { kind: "unavailable" };
     }

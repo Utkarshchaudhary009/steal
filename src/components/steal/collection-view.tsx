@@ -63,7 +63,10 @@ export function CollectionView({
   renderItemCard: (item: SavedItem) => React.ReactNode;
 }) {
   const colTheme = resolveCollectionColor(collection);
-  const posterGradient = `linear-gradient(125deg, color-mix(in srgb, ${colTheme.front} 28%, #ffffff) 0%, ${colTheme.front} 100%)`;
+  const isLightText = colTheme.textInk.toLowerCase() === "#ffffff";
+  const posterGradient = isLightText
+    ? `linear-gradient(125deg, color-mix(in srgb, ${colTheme.front} 82%, #000000) 0%, ${colTheme.front} 100%)`
+    : `linear-gradient(125deg, color-mix(in srgb, ${colTheme.front} 28%, #ffffff) 0%, ${colTheme.front} 100%)`;
 
   const handleBackgroundClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!selecting || !onClearSelection) return;

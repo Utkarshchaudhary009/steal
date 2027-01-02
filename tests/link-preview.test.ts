@@ -51,6 +51,23 @@ describe("link-preview SSRF and DNS pinning", () => {
     );
     assert.equal(meta.kind, "blocked");
   });
+  it("aborts stalled DNS lookups when the AbortSignal fires", async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 25);
+    try {
+      const start = Date.now();
+      const pinned = await resolveAndPinPublicHost(
+        "https://slow.example",
+        () => new Promise(() => {}),
+        controller.signal,
+      );
+      const elapsed = Date.now() - start;
+      assert.equal(pinned, null);
+      assert.ok(elapsed < 500, `Expected fast abort, got ${elapsed}ms`);
+    } finally {
+      clearTimeout(timer);
+    }
+  });
 });
 
 describe("link-preview metadata extraction and entities", () => {

@@ -46,7 +46,8 @@ export function AudioStrip({ memo }: { memo: VoiceMemo }) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const prevAudioUrlRef = useRef<string | undefined>(memo.audioUrl);
 
-  const hasAudio = Boolean(memo.audioUrl) && !audioError;
+  const hasSource = Boolean(memo.audioUrl);
+  const canPlay = hasSource;
   const speed = SPEEDS[speedIdx];
   const effectiveDuration = duration > 0 ? duration : memo.durationSec || 0;
   const progress =
@@ -84,6 +85,9 @@ export function AudioStrip({ memo }: { memo: VoiceMemo }) {
       setPlaying(false);
       return;
     }
+    if (audioRef.current.error) {
+      audioRef.current.load();
+    }
     audioRef.current.playbackRate = speed;
     audioRef.current.play().then(
       () => setPlaying(true),
@@ -95,7 +99,7 @@ export function AudioStrip({ memo }: { memo: VoiceMemo }) {
   };
 
   const handleSeek = (ratio: number) => {
-    if (!audioRef.current || effectiveDuration <= 0 || !hasAudio) return;
+    if (!audioRef.current || effectiveDuration <= 0 || !canPlay) return;
     const nextTime = Math.max(
       0,
       Math.min(effectiveDuration, ratio * effectiveDuration),
@@ -126,7 +130,7 @@ export function AudioStrip({ memo }: { memo: VoiceMemo }) {
     <div className="space-y-2.5">
       <div
         className={`flex items-center gap-3 rounded-[20px] border p-3 transition-colors ${
-          hasAudio
+          canPlay
             ? playing
               ? "border-[#d6b22d] bg-[#fdfaf0]"
               : "border-[#e6dfd1] bg-[#faf7f1]"
@@ -159,22 +163,24 @@ export function AudioStrip({ memo }: { memo: VoiceMemo }) {
 
         <button
           type="button"
-          disabled={!hasAudio}
+          disabled={!canPlay}
           onClick={toggle}
           aria-label={
-            hasAudio
+            canPlay
               ? playing
                 ? "Pause audio"
-                : "Play audio"
+                : audioError
+                  ? "Retry audio playback"
+                  : "Play audio"
               : "Audio unavailable"
           }
           className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full ${
-            hasAudio
+            canPlay
               ? TACTILE_DARK
               : "cursor-not-allowed border border-[#ddd4c4] bg-[#eae3d5] text-[#6f685d]"
           }`}
         >
-          {!hasAudio ? (
+          {!canPlay ? (
             <VolumeX className="h-4 w-4" />
           ) : playing ? (
             <Pause className="h-4 w-4 fill-current" />
@@ -186,21 +192,21 @@ export function AudioStrip({ memo }: { memo: VoiceMemo }) {
         <div className="min-w-0 flex-1 space-y-1.5">
           <div
             role="slider"
-            tabIndex={hasAudio && effectiveDuration > 0 ? 0 : -1}
+            tabIndex={canPlay && effectiveDuration > 0 ? 0 : -1}
             aria-label="Audio playback progress"
             aria-valuemin={0}
             aria-valuemax={Math.round(effectiveDuration)}
             aria-valuenow={Math.round(currentTime)}
-            aria-disabled={!hasAudio || effectiveDuration <= 0}
+            aria-disabled={!canPlay || effectiveDuration <= 0}
             onClick={(e) => {
-              if (!hasAudio || effectiveDuration <= 0) return;
+              if (!canPlay || effectiveDuration <= 0) return;
               const rect = e.currentTarget.getBoundingClientRect();
               if (rect.width > 0) {
                 handleSeek((e.clientX - rect.left) / rect.width);
               }
             }}
             onKeyDown={(e) => {
-              if (!hasAudio || effectiveDuration <= 0) return;
+              if (!canPlay || effectiveDuration <= 0) return;
               if (e.key === "ArrowRight") {
                 e.preventDefault();
                 handleSeek((currentTime + 5) / effectiveDuration);
@@ -210,7 +216,7 @@ export function AudioStrip({ memo }: { memo: VoiceMemo }) {
               }
             }}
             className={`flex h-8 w-full items-center gap-[3px] rounded-lg px-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#d6b22d] ${
-              hasAudio && effectiveDuration > 0
+              canPlay && effectiveDuration > 0
                 ? "cursor-pointer"
                 : "cursor-default"
             }`}
@@ -222,7 +228,7 @@ export function AudioStrip({ memo }: { memo: VoiceMemo }) {
                 <span
                   key={`${i}-${h}`}
                   className={`h-7 flex-1 rounded-full transition-all duration-150 motion-reduce:transition-none ${
-                    !hasAudio
+                    !canPlay
                       ? "bg-[#d8cfc0]"
                       : filled
                         ? "bg-[#181614]"
@@ -241,7 +247,7 @@ export function AudioStrip({ memo }: { memo: VoiceMemo }) {
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
             <div className="flex items-center gap-2 text-[#575045] tabular-nums">
               <span className="font-semibold text-[#181614]">
-                {hasAudio
+                {canPlay
                   ? `${formatTimer(currentTime)} / ${formatTimer(effectiveDuration)}`
                   : `${formatTimer(effectiveDuration)} · No audio`}
               </span>
@@ -252,7 +258,7 @@ export function AudioStrip({ memo }: { memo: VoiceMemo }) {
               </span>
             </div>
 
-            {hasAudio && (
+            {canPlay && (
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"

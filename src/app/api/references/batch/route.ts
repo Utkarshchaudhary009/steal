@@ -38,8 +38,13 @@ export async function PATCH(request: Request) {
   }
 
   try {
-    await moveReferences(auth.supabase, auth.userId, ids, collectionId);
-    return NextResponse.json({ ok: true, count: ids.length, collectionId });
+    const movedCount = await moveReferences(
+      auth.supabase,
+      auth.userId,
+      ids,
+      collectionId,
+    );
+    return NextResponse.json({ ok: true, count: movedCount, collectionId });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Database error";
     if (message === "INVALID_COLLECTION") {

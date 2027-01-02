@@ -38,6 +38,8 @@ import {
   getAllItemUrls,
   getDomain,
   isRetryableItemKind,
+  replaceUrlToken,
+  stripUrls,
   WHY_CHIPS,
 } from "@/lib/items";
 import type { Attachment, Collection, SavedItem } from "@/lib/types";
@@ -323,7 +325,9 @@ export function ItemDetailView({
   onTick: () => void;
 }) {
   const [editingTitle, setEditingTitle] = useState(false);
-  const [editingUrlIndex, setEditingUrlIndex] = useState<number | null>(null);
+  const [editingOriginalUrl, setEditingOriginalUrl] = useState<string | null>(
+    null,
+  );
   const [editingUrlDraft, setEditingUrlDraft] = useState("");
   const [addingLinks, setAddingLinks] = useState(false);
   const [addLinksDraft, setAddLinksDraft] = useState("");
@@ -343,7 +347,9 @@ export function ItemDetailView({
   const [transcriptExpanded, setTranscriptExpanded] = useState(false);
 
   const [noteFocused, setNoteFocused] = useState(false);
-  const [brokenImgIds, setBrokenImgIds] = useState<Record<string, boolean>>({});
+  const [brokenImgUrls, setBrokenImgUrls] = useState<Record<string, boolean>>(
+    {},
+  );
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [isScrolled, setIsScrolled] = useState(false);
@@ -359,12 +365,20 @@ export function ItemDetailView({
   }, []);
 
   const copyText = (key: string, text: string) => {
-    navigator.clipboard?.writeText(text).catch(() => {});
-    setCopiedKey(key);
-    onTick();
-    if (copyTimerRef.current !== null)
-      window.clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = window.setTimeout(() => setCopiedKey(null), 1600);
+    if (!navigator.clipboard?.writeText) return;
+    void navigator.clipboard
+      .writeText(text)
+      .then(() => {
+        setCopiedKey(key);
+        onTick();
+        if (copyTimerRef.current !== null)
+          window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = window.setTimeout(
+          () => setCopiedKey(null),
+          1600,
+        );
+      })
+      .catch(() => {});
   };
 
   const attachments = item.attachments ?? [];
@@ -373,9 +387,9 @@ export function ItemDetailView({
   const viewableImages = useMemo(
     () =>
       imageAttachments.filter(
-        (a) => Boolean(a.previewUrl) && !brokenImgIds[a.id],
+        (a) => Boolean(a.previewUrl) && !brokenImgUrls[a.previewUrl ?? ""],
       ),
-    [imageAttachments, brokenImgIds],
+    [imageAttachments, brokenImgUrls],
   );
 
   useEffect(() => {
@@ -453,43 +467,52 @@ export function ItemDetailView({
     onTick();
   };
 
-  const commitEditUrl = (idx: number) => {
+  const commitEditUrl = (originalUrl: string) => {
     const parsed = extractAllUrls(editingUrlDraft);
     if (parsed.length === 0) {
-      setEditingUrlIndex(null);
+      setEditingOriginalUrl(null);
       return;
     }
     onUpdateItem((it) => {
       const current = getAllItemUrls(it);
       const next: string[] = [];
-      for (let i = 0; i < current.length; i += 1) {
-        if (i === idx) {
+      for (const cur of current) {
+        if (cur === originalUrl) {
           for (const p of parsed) {
             if (!next.includes(p)) next.push(p);
           }
-        } else if (!next.includes(current[i])) {
-          next.push(current[i]);
+        } else if (!next.includes(cur)) {
+          next.push(cur);
         }
       }
       const [primary, ...rest] = next;
+      const nextNote = replaceUrlToken(it.note, originalUrl, parsed.join("\n"));
       return {
         ...it,
         url: primary,
+        note: nextNote,
         domain: primary ? getDomain(primary) : undefined,
         extraUrls: rest.length > 0 ? rest : undefined,
       };
     });
-    setEditingUrlIndex(null);
+    setEditingOriginalUrl(null);
     onTick();
   };
 
   const removeUrlAt = (idx: number) => {
     onUpdateItem((it) => {
-      const current = getAllItemUrls(it).filter((_, i) => i !== idx);
+      const all = getAllItemUrls(it);
+      const removed = all[idx];
+      const current = all.filter((_, i) => i !== idx);
       const [primary, ...rest] = current;
+      const nextNote =
+        removed && it.note.includes(removed)
+          ? stripUrls(it.note, [removed])
+          : it.note;
       return {
         ...it,
         url: primary,
+        note: nextNote,
         domain: primary ? getDomain(primary) : undefined,
         extraUrls: rest.length > 0 ? rest : undefined,
       };
@@ -964,7 +987,7 @@ export function ItemDetailView({
 
             <div className="space-y-2.5">
               {allUrls.map((u, idx) =>
-                editingUrlIndex === idx ? (
+                editingOriginalUrl === u ? (
                   <div
                     key={`edit-${u}`}
                     className="space-y-2 rounded-[20px] border border-[#d6b22d] bg-white p-3"
@@ -980,11 +1003,11 @@ export function ItemDetailView({
                       onKeyDown={(e) => {
                         if (e.key === "Enter") {
                           e.preventDefault();
-                          commitEditUrl(idx);
+                          commitEditUrl(u);
                         } else if (e.key === "Escape") {
                           e.preventDefault();
                           e.stopPropagation();
-                          setEditingUrlIndex(null);
+                          setEditingOriginalUrl(null);
                         }
                       }}
                       className="min-h-[44px] w-full rounded-xl border border-[#e3dbcd] bg-[#fdfbf6] px-3 text-xs font-medium text-[#24211d] placeholder:text-[#756d61] focus:border-[#d6b22d] focus:outline-none"
@@ -992,14 +1015,14 @@ export function ItemDetailView({
                     <div className="flex items-center justify-end gap-1.5">
                       <button
                         type="button"
-                        onClick={() => setEditingUrlIndex(null)}
+                        onClick={() => setEditingOriginalUrl(null)}
                         className={`inline-flex min-h-[36px] items-center rounded-full px-3 text-xs font-bold ${TACTILE_MINI}`}
                       >
                         Cancel
                       </button>
                       <button
                         type="button"
-                        onClick={() => commitEditUrl(idx)}
+                        onClick={() => commitEditUrl(u)}
                         className={`inline-flex min-h-[36px] items-center rounded-full px-3.5 text-xs font-bold ${TACTILE_DARK}`}
                       >
                         Save
@@ -1013,12 +1036,17 @@ export function ItemDetailView({
                     copied={copiedKey === `url-${idx}`}
                     onCopy={() => copyText(`url-${idx}`, u)}
                     onEdit={() => {
-                      setEditingUrlIndex(idx);
+                      setEditingOriginalUrl(u);
                       setEditingUrlDraft(u);
                     }}
                     onRemove={
                       allUrls.length > 1 || idx > 0
-                        ? () => removeUrlAt(idx)
+                        ? () => {
+                            if (editingOriginalUrl === u) {
+                              setEditingOriginalUrl(null);
+                            }
+                            removeUrlAt(idx);
+                          }
                         : undefined
                     }
                   />
@@ -1167,6 +1195,38 @@ export function ItemDetailView({
               </span>
             </div>
             <AudioStrip memo={item.voiceMemo} />
+            {item.voiceMemo.note?.trim() && (
+              <div className="pt-1">
+                <p className="text-[11px] font-semibold text-[#5c554a]">
+                  Memo note
+                </p>
+                {canRenameAttachments ? (
+                  <InlineEditableText
+                    value={item.voiceMemo.note}
+                    spellCheck
+                    ariaLabel="Voice memo note"
+                    onChange={(next) =>
+                      onUpdateItem((it) =>
+                        it.voiceMemo
+                          ? {
+                              ...it,
+                              voiceMemo: { ...it.voiceMemo, note: next },
+                            }
+                          : it,
+                      )
+                    }
+                    className="mt-1 text-sm leading-relaxed text-[#24211d]"
+                  />
+                ) : (
+                  <p
+                    dir="auto"
+                    className="mt-1 whitespace-pre-line text-sm leading-relaxed text-[#24211d]"
+                  >
+                    {item.voiceMemo.note}
+                  </p>
+                )}
+              </div>
+            )}
           </section>
         )}
 
@@ -1200,7 +1260,7 @@ export function ItemDetailView({
                   imageAttachments.length % 2 === 1 &&
                   idx === 0;
                 const isBroken = Boolean(
-                  att.previewUrl && brokenImgIds[att.id],
+                  att.previewUrl && brokenImgUrls[att.previewUrl],
                 );
                 const isMissingUrl = !att.previewUrl;
                 const viewablePos = viewableImages.findIndex(
@@ -1233,11 +1293,14 @@ export function ItemDetailView({
                           <button
                             type="button"
                             onClick={() => {
-                              setBrokenImgIds((prev) => {
-                                const next = { ...prev };
-                                delete next[att.id];
-                                return next;
-                              });
+                              const failedUrl = att.previewUrl;
+                              if (failedUrl) {
+                                setBrokenImgUrls((prev) => {
+                                  const next = { ...prev };
+                                  delete next[failedUrl];
+                                  return next;
+                                });
+                              }
                               onReloadDetail();
                             }}
                             className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-full px-3 text-[11px] font-bold ${TACTILE_MINI}`}
@@ -1258,12 +1321,14 @@ export function ItemDetailView({
                           <img
                             src={att.previewUrl}
                             alt={att.name}
-                            onError={() =>
-                              setBrokenImgIds((prev) => ({
+                            onError={() => {
+                              const failedUrl = att.previewUrl;
+                              if (!failedUrl) return;
+                              setBrokenImgUrls((prev) => ({
                                 ...prev,
-                                [att.id]: true,
-                              }))
-                            }
+                                [failedUrl]: true,
+                              }));
+                            }}
                             className={`w-full transition-transform duration-200 group-hover:scale-[1.01] motion-reduce:transition-none ${
                               imageAttachments.length === 1
                                 ? "max-h-[300px] min-h-[180px] object-contain"

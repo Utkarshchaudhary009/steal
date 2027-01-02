@@ -27,16 +27,18 @@ function getFileExt(name: string): string {
 }
 
 function GridCardCover({ item }: { item: SavedItem }) {
-  const [failedIds, setFailedIds] = useState<Record<string, boolean>>({});
+  const [failedUrls, setFailedUrls] = useState<Record<string, boolean>>({});
   const imageAttachments =
     item.attachments?.filter((a) => a.kind === "image") ?? [];
   const images = imageAttachments.filter(
-    (a) => a.previewUrl && !failedIds[a.id],
+    (a) => a.previewUrl && !failedUrls[a.previewUrl],
   );
   const files = item.attachments?.filter((a) => a.kind === "file") ?? [];
   const allUrls = getAllItemUrls(item);
-  const markFailed = (id: string) =>
-    setFailedIds((prev) => (prev[id] ? prev : { ...prev, [id]: true }));
+  const markFailed = (url: string | undefined) => {
+    if (!url) return;
+    setFailedUrls((prev) => (prev[url] ? prev : { ...prev, [url]: true }));
+  };
 
   if (
     (imageAttachments.length > 0 || item.kind === "image") &&
@@ -64,7 +66,7 @@ function GridCardCover({ item }: { item: SavedItem }) {
         <img
           src={img.previewUrl}
           alt=""
-          onError={() => markFailed(img.id)}
+          onError={() => markFailed(img.previewUrl)}
           className={
             isSvg
               ? "max-h-full max-w-full rounded-xl object-contain shadow-xs"
@@ -82,14 +84,14 @@ function GridCardCover({ item }: { item: SavedItem }) {
         <img
           src={images[0].previewUrl}
           alt=""
-          onError={() => markFailed(images[0].id)}
+          onError={() => markFailed(images[0].previewUrl)}
           className="h-full min-h-0 w-full rounded-xl border border-black/5 bg-white object-cover"
         />
         {images.length === 2 ? (
           <img
             src={images[1].previewUrl}
             alt=""
-            onError={() => markFailed(images[1].id)}
+            onError={() => markFailed(images[1].previewUrl)}
             className="h-full min-h-0 w-full rounded-xl border border-black/5 bg-white object-cover"
           />
         ) : (
@@ -97,14 +99,14 @@ function GridCardCover({ item }: { item: SavedItem }) {
             <img
               src={images[1].previewUrl}
               alt=""
-              onError={() => markFailed(images[1].id)}
+              onError={() => markFailed(images[1].previewUrl)}
               className="h-full min-h-0 w-full rounded-xl border border-black/5 bg-white object-cover"
             />
             <div className="relative h-full min-h-0 w-full overflow-hidden rounded-xl border border-black/5 bg-white">
               <img
                 src={images[2].previewUrl}
                 alt=""
-                onError={() => markFailed(images[2].id)}
+                onError={() => markFailed(images[2].previewUrl)}
                 className="h-full w-full object-cover"
               />
               {extra > 0 && (
@@ -275,6 +277,8 @@ export function ItemCard({
   onPointerUpOrCancel: () => void;
   onContextMenu: (e: React.MouseEvent) => void;
 }) {
+  const hasImageAttachment =
+    item.attachments?.some((a) => a.kind === "image") ?? false;
   const images =
     item.attachments?.filter((a) => a.kind === "image" && a.previewUrl) ?? [];
   const extraFiles =
@@ -402,17 +406,24 @@ export function ItemCard({
           >
             {item.title}
           </h3>
-          {item.note && !(isGrid && item.kind === "note") && (
-            <p
-              className={`mt-0.5 text-[#5e574c] ${
-                isGrid
-                  ? "line-clamp-2 text-[13px] leading-relaxed"
-                  : "line-clamp-1 text-[12.5px]"
-              }`}
-            >
-              {item.note}
-            </p>
-          )}
+          {item.note &&
+            !(
+              isGrid &&
+              item.kind === "note" &&
+              !hasImageAttachment &&
+              !item.voiceMemo &&
+              !extraFiles
+            ) && (
+              <p
+                className={`mt-0.5 text-[#5e574c] ${
+                  isGrid
+                    ? "line-clamp-2 text-[13px] leading-relaxed"
+                    : "line-clamp-1 text-[12.5px]"
+                }`}
+              >
+                {item.note}
+              </p>
+            )}
         </div>
 
         {!isGrid && !hasStrip && item.status === "queued" && (

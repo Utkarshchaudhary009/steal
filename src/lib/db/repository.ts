@@ -1152,15 +1152,17 @@ export async function moveReferences(
   userId: string,
   ids: string[],
   collectionId: string,
-): Promise<void> {
-  if (ids.length === 0) return;
+): Promise<number> {
+  if (ids.length === 0) return 0;
   await assertCollectionOwnedByUser(supabase, userId, collectionId);
-  const { error } = await supabase
+  const { data, error } = await supabase
     .from("references")
     .update({ collection_id: collectionId })
     .eq("user_id", userId)
-    .in("id", ids);
+    .in("id", ids)
+    .select("id");
   if (error) throw new Error(error.message);
+  return Array.isArray(data) ? data.length : 0;
 }
 
 export async function deleteReferences(

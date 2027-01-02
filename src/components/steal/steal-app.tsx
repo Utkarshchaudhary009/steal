@@ -332,6 +332,9 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
   const saveFadeRef = useRef<number | null>(null);
   const undoTimerRef = useRef<number | null>(null);
   const pendingUndoCommitRef = useRef<(() => void) | null>(null);
+  const pendingMoveCollectionRef = useRef<
+    Map<string, { prevCollectionId: string; nextCollectionId: string }>
+  >(new Map());
   const remotePatchRef = useRef<Map<string, number>>(new Map());
   const selectedIdRef = useRef<string | null>(null);
   const retryingIdsRef = useRef<Set<string>>(new Set());
@@ -925,11 +928,22 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
           missingExtras.length > 0
             ? [next.note.trim(), ...missingExtras].filter(Boolean).join("\n")
             : next.note;
+        const pendingMove = pendingMoveCollectionRef.current.get(id);
+        let patchCollectionId = next.collectionId;
+        if (pendingMove) {
+          if (next.collectionId === pendingMove.nextCollectionId) {
+            // Do not persist a pending undoable batch move via an unrelated edit.
+            patchCollectionId = pendingMove.prevCollectionId;
+          } else {
+            // User explicitly picked a newer collection — drop from the pending batch move.
+            pendingMoveCollectionRef.current.delete(id);
+          }
+        }
         const patchBody: Record<string, unknown> = {
           title: next.title,
           note: persistedNote,
           why: next.why ?? "",
-          collectionId: next.collectionId,
+          collectionId: patchCollectionId,
         };
         const rawUrl = (next.url ?? "").trim();
         if (rawUrl === "" || /^https?:\/\/[^\s]+$/i.test(rawUrl)) {
@@ -1061,16 +1075,33 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
         );
         const topDialog = dialogs[dialogs.length - 1];
         if (!topDialog) return;
-        const focusable = Array.from(
-          topDialog.querySelectorAll<HTMLElement>(
-            'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
-          ),
-        ).filter(
-          (el) =>
-            el.tabIndex >= 0 &&
-            el.getClientRects().length > 0 &&
-            !el.closest('[aria-hidden="true"]'),
+        const toolbar = document.querySelector<HTMLElement>(
+          '[role="toolbar"][aria-label="Selection actions"]',
         );
+        const topLabel = topDialog.getAttribute("aria-label") ?? "";
+        const isCollectionDialog =
+          topLabel !== "New collection" && topLabel.endsWith("collection");
+        const roots =
+          toolbar && isCollectionDialog ? [toolbar, topDialog] : [topDialog];
+        const selector =
+          'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+        const focusable = roots
+          .flatMap((root) =>
+            Array.from(root.querySelectorAll<HTMLElement>(selector)),
+          )
+          .filter(
+            (el) =>
+              el.tabIndex >= 0 &&
+              el.getClientRects().length > 0 &&
+              !el.closest('[aria-hidden="true"]'),
+          )
+          .sort((a, b) =>
+            a === b
+              ? 0
+              : a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING
+                ? -1
+                : 1,
+          );
         if (focusable.length === 0) {
           e.preventDefault();
           return;
@@ -1078,7 +1109,7 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
         const first = focusable[0];
         const last = focusable[focusable.length - 1];
         const active = document.activeElement;
-        if (!topDialog.contains(active)) {
+        if (!roots.some((root) => root.contains(active))) {
           e.preventDefault();
           (e.shiftKey ? last : first).focus();
         } else if (e.shiftKey && active === first) {
@@ -1938,25 +1969,86 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
     if (selectedIds.length === 0) return;
     const targetCol = collectionMap[targetCollectionId];
     const targetName = targetCol?.name ?? "Unsorted";
+    if (isRemoteSynced && !isUuid(targetCollectionId)) {
+      showToast("Collection is still saving — try again in a moment", true);
+      return;
+    }
     const toMove = new Set(selectedIds);
     const actuallyMoved = items.filter(
-      (it) => toMove.has(it.id) && it.collectionId !== targetCollectionId,
+      (it) =>
+        toMove.has(it.id) &&
+        it.collectionId !== targetCollectionId &&
+        (!isRemoteSynced || isUuid(it.id)),
     );
     if (actuallyMoved.length === 0) {
       setMovePickerOpen(false);
-      showToast(`Already in ${targetName}`);
+      showToast(
+        isRemoteSynced &&
+          items.some(
+            (it) => toMove.has(it.id) && it.collectionId !== targetCollectionId,
+          )
+          ? "Selected items are still saving — try again in a moment"
+          : `Already in ${targetName}`,
+        isRemoteSynced &&
+          items.some(
+            (it) => toMove.has(it.id) && it.collectionId !== targetCollectionId,
+          ),
+      );
       return;
     }
-    const moveIds = actuallyMoved.map((it) => it.id).filter((id) => isUuid(id));
+    const prevColById = new Map(
+      actuallyMoved.map((it) => [it.id, it.collectionId]),
+    );
+    const moveIds = actuallyMoved.map((it) => it.id);
+    const movedIdSet = new Set(moveIds);
     const count = actuallyMoved.length;
+
+    if (isRemoteSynced) {
+      // Flush any previous pending undo commit BEFORE overwriting pendingMoveCollectionRef.
+      if (pendingUndoCommitRef.current) {
+        pendingUndoCommitRef.current();
+        pendingUndoCommitRef.current = null;
+      }
+      for (const it of actuallyMoved) {
+        pendingMoveCollectionRef.current.set(it.id, {
+          prevCollectionId: it.collectionId,
+          nextCollectionId: targetCollectionId,
+        });
+      }
+    }
+
     queueUndo(
       `Moved ${count} ${count === 1 ? "item" : "items"} to ${targetName}`,
       items,
       collections,
-      isRemoteSynced && moveIds.length > 0 && isUuid(targetCollectionId)
+      isRemoteSynced && isUuid(targetCollectionId)
         ? () => {
-            for (let i = 0; i < moveIds.length; i += 100) {
-              const chunk = moveIds.slice(i, i + 100);
+            const activeIds = moveIds.filter((id) => {
+              const pending = pendingMoveCollectionRef.current.get(id);
+              if (!pending || pending.nextCollectionId !== targetCollectionId) {
+                return false;
+              }
+              pendingMoveCollectionRef.current.delete(id);
+              return true;
+            });
+            for (let i = 0; i < activeIds.length; i += 100) {
+              const chunk = activeIds.slice(i, i + 100);
+              const revertChunk = () => {
+                const chunkSet = new Set(chunk);
+                setItems((prev) =>
+                  prev.map((it) => {
+                    if (!chunkSet.has(it.id)) return it;
+                    const prevCol = prevColById.get(it.id);
+                    return prevCol && it.collectionId === targetCollectionId
+                      ? { ...it, collectionId: prevCol }
+                      : it;
+                  }),
+                );
+                showToast(
+                  "Failed to move items — restored previous location",
+                  true,
+                );
+              };
               void fetch("/api/references/batch", {
                 method: "PATCH",
                 headers: { "Content-Type": "application/json" },
@@ -1967,16 +2059,18 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
                 }),
               })
                 .then((res) => {
-                  if (!res.ok) showToast("Failed to move items", true);
+                  if (!res.ok) revertChunk();
                 })
-                .catch(() => showToast("Failed to move items", true));
+                .catch(revertChunk);
             }
           }
         : undefined,
     );
     setItems((prev) =>
       prev.map((it) =>
-        toMove.has(it.id) ? { ...it, collectionId: targetCollectionId } : it,
+        movedIdSet.has(it.id)
+          ? { ...it, collectionId: targetCollectionId }
+          : it,
       ),
     );
     clearSelection();
@@ -2031,6 +2125,7 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
     if (!undoState) return;
     if (undoTimerRef.current) window.clearTimeout(undoTimerRef.current);
     pendingUndoCommitRef.current = null;
+    pendingMoveCollectionRef.current.clear();
     setItems(undoState.items);
     setCollections(undoState.collections);
     setUndoState(null);
