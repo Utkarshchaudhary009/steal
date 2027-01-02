@@ -14,6 +14,29 @@ const WAVE_HEIGHTS = [
 
 const SPEEDS = [1, 1.5, 2] as const;
 
+function getAudioDownloadName(url: string): string {
+  const mimeMatch = /^data:audio\/([a-z0-9.+-]+)/i.exec(url);
+  if (mimeMatch) {
+    const sub = mimeMatch[1].toLowerCase();
+    const ext =
+      sub.includes("mpeg") || sub === "mp3"
+        ? "mp3"
+        : sub.includes("mp4") || sub.includes("m4a")
+          ? "m4a"
+          : sub.includes("ogg")
+            ? "ogg"
+            : sub.includes("webm")
+              ? "webm"
+              : sub.includes("wav")
+                ? "wav"
+                : null;
+    return ext ? `voice-memo.${ext}` : "voice-memo";
+  }
+  const pathMatch = /\.(mp3|m4a|wav|ogg|webm|aac|flac)(?:$|[?#])/i.exec(url);
+  if (pathMatch) return `voice-memo.${pathMatch[1].toLowerCase()}`;
+  return "voice-memo";
+}
+
 export function AudioStrip({ memo }: { memo: VoiceMemo }) {
   const [playing, setPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -21,6 +44,7 @@ export function AudioStrip({ memo }: { memo: VoiceMemo }) {
   const [speedIdx, setSpeedIdx] = useState(0);
   const [audioError, setAudioError] = useState<string | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const prevAudioUrlRef = useRef<string | undefined>(memo.audioUrl);
 
   const hasAudio = Boolean(memo.audioUrl) && !audioError;
   const speed = SPEEDS[speedIdx];
@@ -37,8 +61,11 @@ export function AudioStrip({ memo }: { memo: VoiceMemo }) {
     setAudioError(null);
     setPlaying(false);
     setCurrentTime(0);
-    if (audioUrl && audioRef.current) {
-      audioRef.current.load();
+    if (prevAudioUrlRef.current !== audioUrl) {
+      prevAudioUrlRef.current = audioUrl;
+      if (audioUrl && audioRef.current) {
+        audioRef.current.load();
+      }
     }
   }, [audioUrl, memoDuration]);
 
@@ -238,7 +265,7 @@ export function AudioStrip({ memo }: { memo: VoiceMemo }) {
                 {memo.audioUrl && (
                   <a
                     href={memo.audioUrl}
-                    download="voice-memo.wav"
+                    download={getAudioDownloadName(memo.audioUrl)}
                     aria-label="Download audio"
                     title="Download audio"
                     className={`inline-flex h-8 w-8 items-center justify-center rounded-full ${TACTILE_MINI}`}

@@ -918,9 +918,16 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
         const receipt = next.lenses?.find(
           (l) => l.key === "receipts" && l.kind === "evidence",
         );
+        const missingExtras = (next.extraUrls ?? []).filter(
+          (u) => !next.note.includes(u),
+        );
+        const persistedNote =
+          missingExtras.length > 0
+            ? [next.note.trim(), ...missingExtras].filter(Boolean).join("\n")
+            : next.note;
         const patchBody: Record<string, unknown> = {
           title: next.title,
-          note: next.note,
+          note: persistedNote,
           why: next.why ?? "",
           collectionId: next.collectionId,
         };
@@ -1595,6 +1602,10 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
           resolvedCollectionId = realColId;
         }
 
+        const remoteNote = extraUrls?.length
+          ? [noteText, ...extraUrls].filter(Boolean).join("\n")
+          : noteText;
+
         const res = await fetch("/api/references", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -1602,7 +1613,7 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
             kind,
             collectionId: resolvedCollectionId,
             title: derivedTitle,
-            note: noteText,
+            note: remoteNote,
             url: url ?? undefined,
           }),
         });
@@ -1619,6 +1630,8 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
             it.id === tempId
               ? {
                   ...created,
+                  note: extraUrls?.length ? noteText : created.note,
+                  extraUrls: extraUrls ?? created.extraUrls,
                   attachments: capturedAttachments.length
                     ? capturedAttachments
                     : created.attachments,
@@ -2589,7 +2602,7 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
               <div
                 aria-hidden="true"
                 onClick={() => setMovePickerOpen(false)}
-                className="fixed inset-0 z-40"
+                className="fixed inset-0 z-[45]"
               />
             )}
             <div
@@ -2990,6 +3003,7 @@ export function StealApp({ clerkEnabled = false }: { clerkEnabled?: boolean }) {
           key={selectedItem.id}
           item={selectedItem}
           collections={collections}
+          canRenameAttachments={!isRemoteSynced}
           collectionMap={collectionMap}
           saveState={saveState}
           copied={copiedId === selectedItem.id}

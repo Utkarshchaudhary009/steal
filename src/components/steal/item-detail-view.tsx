@@ -288,6 +288,7 @@ export function ItemDetailView({
   detailError = null,
   retrying = false,
   retryFeedback = null,
+  canRenameAttachments = true,
   onReloadDetail,
   onRetry,
   onBack,
@@ -310,6 +311,7 @@ export function ItemDetailView({
   detailError?: string | null;
   retrying?: boolean;
   retryFeedback?: { message: string; error?: boolean } | null;
+  canRenameAttachments?: boolean;
   onReloadDetail?: () => void;
   onRetry?: () => void;
   onBack: () => void;
@@ -1319,15 +1321,17 @@ export function ItemDetailView({
                             <Download className="h-3.5 w-3.5" />
                           </a>
                         )}
-                        <button
-                          type="button"
-                          onClick={() => setRenamingAttachmentId(att.id)}
-                          aria-label={`Rename ${att.name}`}
-                          title={`Rename ${att.name}`}
-                          className="flex h-7 w-7 items-center justify-center rounded-full text-[#7a7266] transition-colors hover:bg-[#f2ede3] hover:text-[#181614]"
-                        >
-                          <Pencil className="h-3.5 w-3.5" />
-                        </button>
+                        {canRenameAttachments && (
+                          <button
+                            type="button"
+                            onClick={() => setRenamingAttachmentId(att.id)}
+                            aria-label={`Rename ${att.name}`}
+                            title={`Rename ${att.name}`}
+                            className="flex h-7 w-7 items-center justify-center rounded-full text-[#7a7266] transition-colors hover:bg-[#f2ede3] hover:text-[#181614]"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => onRemoveAttachment(att)}
@@ -1451,15 +1455,17 @@ export function ItemDetailView({
                           <Download className="h-3.5 w-3.5" />
                         </a>
                       )}
-                      <button
-                        type="button"
-                        onClick={() => setRenamingAttachmentId(att.id)}
-                        aria-label={`Rename ${att.name}`}
-                        title={`Rename ${att.name}`}
-                        className="flex h-9 w-9 items-center justify-center rounded-full text-[#5e574c] transition-colors hover:bg-[#f2ede3] hover:text-[#181614]"
-                      >
-                        <Pencil className="h-3.5 w-3.5" />
-                      </button>
+                      {canRenameAttachments && (
+                        <button
+                          type="button"
+                          onClick={() => setRenamingAttachmentId(att.id)}
+                          aria-label={`Rename ${att.name}`}
+                          title={`Rename ${att.name}`}
+                          className="flex h-9 w-9 items-center justify-center rounded-full text-[#5e574c] transition-colors hover:bg-[#f2ede3] hover:text-[#181614]"
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => onRemoveAttachment(att)}

@@ -13,7 +13,29 @@ type PreviewPayload = {
   faviconUrl: string | null;
 };
 
-const clientPreviewCache = new Map<string, PreviewPayload | null>();
+const CLIENT_CACHE_MAX_ENTRIES = 100;
+const FETCH_DEBOUNCE_MS = 350;
+const clientPreviewCache = new Map<string, PreviewPayload>();
+
+function setClientPreviewCache(url: string, data: PreviewPayload) {
+  if (clientPreviewCache.size >= CLIENT_CACHE_MAX_ENTRIES) {
+    const oldest = clientPreviewCache.keys().next().value;
+    if (oldest) clientPreviewCache.delete(oldest);
+  }
+  clientPreviewCache.set(url, data);
+}
+
+function isFetchablePreviewUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    return (
+      (u.protocol === "http:" || u.protocol === "https:") &&
+      u.hostname.includes(".")
+    );
+  } catch {
+    return false;
+  }
+}
 
 function getReadablePath(rawUrl: string): string {
   try {
@@ -45,35 +67,52 @@ export function LinkPreviewCard({
   const [preview, setPreview] = useState<PreviewPayload | null>(
     () => clientPreviewCache.get(url) ?? null,
   );
-  const [loading, setLoading] = useState(() => !clientPreviewCache.has(url));
+  const [loading, setLoading] = useState(
+    () => !clientPreviewCache.has(url) && isFetchablePreviewUrl(url),
+  );
   const [imgFailed, setImgFailed] = useState(false);
   const [faviconFailed, setFaviconFailed] = useState(false);
 
   useEffect(() => {
     setImgFailed(false);
     setFaviconFailed(false);
-    if (clientPreviewCache.has(url)) {
-      setPreview(clientPreviewCache.get(url) ?? null);
+    const cached = clientPreviewCache.get(url);
+    if (cached) {
+      setPreview(cached);
+      setLoading(false);
+      return;
+    }
+    if (!isFetchablePreviewUrl(url)) {
+      setPreview(null);
       setLoading(false);
       return;
     }
     const controller = new AbortController();
     setLoading(true);
-    void fetch(`/api/link-preview?url=${encodeURIComponent(url)}`, {
-      signal: controller.signal,
-    })
-      .then((res) => (res.ok ? (res.json() as Promise<PreviewPayload>) : null))
-      .then((data) => {
-        if (controller.signal.aborted) return;
-        clientPreviewCache.set(url, data);
-        setPreview(data);
-        setLoading(false);
+    const timer = window.setTimeout(() => {
+      void fetch(`/api/link-preview?url=${encodeURIComponent(url)}`, {
+        signal: controller.signal,
       })
-      .catch(() => {
-        if (controller.signal.aborted) return;
-        setLoading(false);
-      });
-    return () => controller.abort();
+        .then((res) =>
+          res.ok ? (res.json() as Promise<PreviewPayload>) : null,
+        )
+        .then((data) => {
+          if (controller.signal.aborted) return;
+          if (data && (data.title || data.description || data.imageUrl)) {
+            setClientPreviewCache(url, data);
+          }
+          setPreview(data);
+          setLoading(false);
+        })
+        .catch(() => {
+          if (controller.signal.aborted) return;
+          setLoading(false);
+        });
+    }, FETCH_DEBOUNCE_MS);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
   }, [url]);
 
   const showImage = Boolean(preview?.imageUrl && !imgFailed);
