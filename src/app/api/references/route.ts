@@ -1,4 +1,5 @@
-import { NextResponse } from "next/server";
+import { after, NextResponse } from "next/server";
+import { runScheduledProcessing } from "@/lib/ai/processor";
 import {
   createReference,
   ensureUnsortedCollection,
@@ -9,6 +10,8 @@ import {
   parseReferenceCreate,
   parseReferenceListQuery,
 } from "@/lib/validation";
+
+export const maxDuration = 60;
 
 export async function GET(request: Request) {
   const auth = await requireAuthenticatedSupabase({
@@ -86,6 +89,14 @@ export async function POST(request: Request) {
       parsed.data,
       unsorted.id,
     );
+    if (item.kind === "link" && item.status === "queued") {
+      after(() =>
+        runScheduledProcessing({
+          referenceId: item.id,
+          userId: auth.userId,
+        }),
+      );
+    }
     return NextResponse.json({ item }, { status: 201 });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Database error";

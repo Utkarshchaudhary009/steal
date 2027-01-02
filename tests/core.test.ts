@@ -208,6 +208,23 @@ describe("validation & SSRF URL guard", () => {
     assert.equal(validateSafeHttpUrl("http://2130706433/"), null);
     assert.equal(validateSafeHttpUrl("http://127.1/"), null);
     assert.equal(validateSafeHttpUrl("http://[::ffff:7f00:1]/"), null);
+    assert.equal(validateSafeHttpUrl("http://[::127.0.0.1]/"), null);
+    assert.equal(validateSafeHttpUrl("http://[::7f00:1]/"), null);
+    assert.equal(validateSafeHttpUrl("http://[0:0:0:0:0:0:0:1]/"), null);
+    assert.equal(validateSafeHttpUrl("http://[0:0:0:0:0:ffff:7f00:1]/"), null);
+    assert.equal(validateSafeHttpUrl("http://[0064:ff9b::127.0.0.1]/"), null);
+    assert.equal(validateSafeHttpUrl("http://[64:ff9b:1::1]/"), null);
+    assert.equal(validateSafeHttpUrl("http://[2002:7f00:0001::1]/"), null);
+    assert.equal(validateSafeHttpUrl("http://[2002:a9fe:a9fe::]/"), null);
+    assert.equal(validateSafeHttpUrl("http://[2001::1]/"), null);
+    assert.equal(validateSafeHttpUrl("http://192.0.2.1/"), null);
+    assert.equal(validateSafeHttpUrl("http://198.18.0.1/"), null);
+    assert.equal(validateSafeHttpUrl("http://localhost./"), null);
+    assert.equal(
+      validateSafeHttpUrl("http://metadata.google.internal./"),
+      null,
+    );
+    assert.equal(validateSafeHttpUrl("http://[fec0::1]/"), null);
   });
 
   it("validates UUIDs, hex colors, collections, references, and preferences", () => {

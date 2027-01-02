@@ -1,7 +1,10 @@
 import { auth } from "@clerk/nextjs/server";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { connection, NextResponse } from "next/server";
-import { isClerkConfigured } from "../clerk/env.ts";
+import {
+  getClerkSupabaseTokenTemplate,
+  isClerkConfigured,
+} from "../clerk/env.ts";
 import {
   type ApiKeyScope,
   type AuthMethod,
@@ -60,11 +63,13 @@ export async function requireAuthenticatedSupabase(
         };
       }
 
+      const template = getClerkSupabaseTokenTemplate();
       return {
         tokenType: "session_token",
         isAuthenticated: true,
         userId: authObject.userId,
-        getToken: () => authObject.getToken(),
+        getToken: () =>
+          template ? authObject.getToken({ template }) : authObject.getToken(),
       };
     },
     createClient: createSupabaseServerClient,

@@ -270,6 +270,13 @@ const ALLOWED_USER_ID_EXPRS: Record<string, ReadonlySet<string>> = {
     "params.userId",
   ]),
   "src/app/api/webhooks/clerk/route.ts": new Set(["userId"]),
+  "src/lib/ai/processor.ts": new Set([
+    "userId",
+    "params.userId",
+    "params.ref.user_id",
+    "job.user_id",
+    "ref.user_id",
+  ]),
 };
 
 const ASSETS_ROUTE_PATH = "src/app/api/references/[id]/assets/route.ts";

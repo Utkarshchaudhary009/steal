@@ -828,6 +828,8 @@ export async function getReferenceById(
   return hydrated[0] ?? null;
 }
 
+export const STALE_JOB_LOCK_MS = 15 * 60 * 1000;
+
 export async function retryReference(
   supabase: SupabaseClient,
   userId: string,
@@ -869,7 +871,7 @@ export async function retryReference(
 
   const { data: activeJobs, error: activeErr } = await supabase
     .from("processing_jobs")
-    .select("id, status")
+    .select("id, status, locked_at")
     .eq("reference_id", id)
     .eq("user_id", userId)
     .eq("job_type", jobType)
@@ -878,18 +880,47 @@ export async function retryReference(
 
   if (activeErr) throw new Error(activeErr.message);
   const existing = (activeJobs ?? [])[0] as
-    | { id: string; status: string }
+    | { id: string; status: string; locked_at: string | null }
     | undefined;
   if (existing) {
-    return {
-      ok: false,
-      code: "JOB_ALREADY_ACTIVE",
-      message:
-        existing.status === "running"
-          ? "A processing job is already running for this reference"
-          : "A processing job is already queued for this reference",
-      activeJob: { id: existing.id, jobType, status: existing.status },
-    };
+    const isStaleRunning =
+      existing.status === "running" &&
+      existing.locked_at !== null &&
+      Date.now() - Date.parse(existing.locked_at) > STALE_JOB_LOCK_MS;
+    if (!isStaleRunning) {
+      return {
+        ok: false,
+        code: "JOB_ALREADY_ACTIVE",
+        message:
+          existing.status === "running"
+            ? "A processing job is already running for this reference"
+            : "A processing job is already queued for this reference",
+        activeJob: { id: existing.id, jobType, status: existing.status },
+      };
+    }
+    const { data: superseded, error: supersedeErr } = await supabase
+      .from("processing_jobs")
+      .update({
+        status: "failed",
+        last_error: "stale_lock_superseded",
+        locked_at: null,
+        locked_by: null,
+      })
+      .eq("id", existing.id)
+      .eq("user_id", userId)
+      .eq("status", "running")
+      .eq("locked_at", existing.locked_at)
+      .select("id")
+      .maybeSingle();
+    if (supersedeErr) throw new Error(supersedeErr.message);
+    if (!superseded) {
+      return {
+        ok: false,
+        code: "JOB_ALREADY_ACTIVE",
+        message: "A processing job is already running for this reference",
+        activeJob: { id: existing.id, jobType, status: existing.status },
+      };
+    }
   }
 
   const { data: insertedJob, error: jobErr } = await supabase
@@ -1272,7 +1303,9 @@ async function searchReferencesForServiceRole(
         idChunks.map((chunk) =>
           supabase
             .from("extracted_content")
-            .select("reference_id, markdown, ocr_text, image_description")
+            .select(
+              "reference_id, markdown, ocr_text, image_description, image_tags",
+            )
             .eq("user_id", userId)
             .in("reference_id", chunk),
         ),
@@ -1324,6 +1357,7 @@ async function searchReferencesForServiceRole(
       markdown: string | null;
       ocr_text: string | null;
       image_description: string | null;
+      image_tags: string[] | null;
     }
   >();
   for (const res of extractedChunks) {
@@ -1332,6 +1366,7 @@ async function searchReferencesForServiceRole(
       markdown: string | null;
       ocr_text: string | null;
       image_description: string | null;
+      image_tags: string[] | null;
     }[]) {
       extractedByRef.set(e.reference_id, e);
     }
@@ -1417,11 +1452,17 @@ async function searchReferencesForServiceRole(
     if (includesInsensitive(colName, needle)) evidence.push("Collection");
     if (includesInsensitive(r.source_type, needle)) evidence.push("Type");
 
+    const extractedTags = Array.isArray(ec?.image_tags)
+      ? ec.image_tags
+          .filter((t): t is string => typeof t === "string")
+          .join(" ")
+      : "";
     const extractedMatched =
       ec !== undefined &&
       (includesInsensitive(ec.markdown, needle) ||
         includesInsensitive(ec.ocr_text, needle) ||
-        includesInsensitive(ec.image_description, needle));
+        includesInsensitive(ec.image_description, needle) ||
+        includesInsensitive(extractedTags, needle));
     if (extractedMatched) evidence.push("Extracted");
 
     const transcriptMatched = includesInsensitive(transcript, needle);
@@ -1447,7 +1488,14 @@ async function searchReferencesForServiceRole(
         ? ec.image_description
         : includesInsensitive(ec.ocr_text, needle)
           ? ec.ocr_text
-          : ec.markdown || ec.image_description || ec.ocr_text;
+          : includesInsensitive(ec.markdown, needle)
+            ? ec.markdown
+            : includesInsensitive(extractedTags, needle)
+              ? extractedTags
+              : ec.markdown ||
+                ec.image_description ||
+                ec.ocr_text ||
+                extractedTags;
       snippet = source?.slice(0, 220) || undefined;
     } else if (lensMatched && lens?.brief) {
       snippet = lens.brief;

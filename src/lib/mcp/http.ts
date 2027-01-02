@@ -118,6 +118,7 @@ async function readBodyWithLimit(
 export async function handleMcpHttpRequest(
   request: Request,
   authenticate: () => Promise<McpHttpAuthResult>,
+  options?: { onJobQueued?: McpAuthContext["onJobQueued"] },
 ): Promise<Response> {
   if (!isAllowedMcpOrigin(request)) {
     return jsonRpcResponse(
@@ -195,6 +196,7 @@ export async function handleMcpHttpRequest(
     userId: auth.userId,
     authMethod: auth.authMethod,
     scopes: auth.scopes,
+    onJobQueued: options?.onJobQueued,
   });
 
   if (outcome.status === 202) {

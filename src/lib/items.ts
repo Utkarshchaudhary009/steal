@@ -19,18 +19,6 @@ export function isRetryableItemKind(kind: ItemKind): boolean {
   return RETRYABLE_ITEM_KINDS.has(kind);
 }
 
-export function hasVisibleExtractedContent(
-  extracted: SavedItem["extractedContent"],
-): boolean {
-  if (!extracted) return false;
-  return (
-    extracted.markdown.trim().length > 0 ||
-    extracted.ocrText.trim().length > 0 ||
-    extracted.imageDescription.trim().length > 0 ||
-    extracted.imageTags.some((tag) => tag.trim().length > 0)
-  );
-}
-
 export function winkfoldUrl(
   pack: WinkfoldPack,
   seed: string,

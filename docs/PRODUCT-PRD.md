@@ -90,41 +90,31 @@ Migrations `0001`–`0006` in [`supabase/migrations/`](../supabase/migrations/) 
 - Commands include `auth status|login|logout`, `snapshot`/`diff`, `handles`, `list`, `search`, `show`, `get`, `add` (`--wait`, `--dry-run`), `edit`, `rm --yes`, `wait`, `collections`, `skills`, `completions`, `doctor`, and `batch`.
 - Security controls: API keys accepted only via `STEAL_API_KEY` or stdin (`auth login`), SSRF URL guard, `--wrap-untrusted` XML-escaped framing, and secret redaction. See [`cli/README.md`](../cli/README.md).
 
-### Async processing worker (`processor/`, `.github/workflows/steal-processor.yml`)
+### Processing layer (Next.js API routes, `src/lib/ai/`)
 
-- Native Blood `0.0.24` binary (`processor/package.blood` version `0.2.0`, zero external Blood dependencies) behind stdlib Python HTTP bridge [`processor/worker_server.py`](../processor/worker_server.py) requiring `PROCESSOR_SHARED_SECRET` on all routes except `/health`.
-- Bridge endpoints: `GET /health`, `GET /capabilities`, `POST /process-url`, `POST /read-image`, `POST /transcribe`.
-- Processing backends:
-  - **Links:** `blood-browser` (primary) and `agent-browser` (fallback) with per-PID session isolation and post-redirect SSRF validation.
-  - **Vision / LLM:** locked-down local OpenCode server (`OPENCODE_URL`) with optional local CPU fallback (`llama-server` serving `SmolVLM-500M-Instruct-GGUF`).
-  - **Audio STT:** local `transcribe-cpp` (`0.6.0`) with SHA-256-verified `silero-vad-v6.2` and `cohere-transcribe-2.0-nano` models (or optional `STEAL_STT_URL`).
-- Durable queue worker [`processor/job_worker.py`](../processor/job_worker.py) claims and executes `process_link`, `read_image`, and `transcribe_media` jobs with stale-lock recovery and retry backoff for `process_link`/`read_image`.
-- Hosted via a rotating 30-minute GitHub Actions workflow ([`steal-processor.yml`](../.github/workflows/steal-processor.yml)) that publishes its `cloudflared` quick-tunnel URL to `public.processor_runtime`. See [`processor/README.md`](../processor/README.md).
+- The former `processor/` Blood/Python worker and rotating `.github/workflows/steal-processor.yml` workflow were removed and replaced by `src/lib/ai/` using Vercel AI SDK (`@ai-sdk/openai-compatible`), `sharp`, and `zod`, scheduled from link, asset, retry, and MCP routes via Next.js `after()`.
 
 ### CI and verification (`.github/workflows/`, `tests/`)
 
 - **CI workflow ([`ci.yml`](../.github/workflows/ci.yml)):**
   - `web`: `npm ci`, `npm run lint` (Biome), `npm run typecheck`, `npm test`, `npm run build` on Node `24`.
   - `cli`: Blood `v0.0.26` (SHA-256 verified) `blood check`, `blood lint`, `blood test`, `blood build`.
-  - `processor-tests`: Python `3.14` `py_compile` and `python3 -m unittest discover -s processor/tests -v`.
 - **Automated review ([`coderabbit-autoreview.yml`](../.github/workflows/coderabbit-autoreview.yml)):** triggers on `pull_request` (`opened`, `ready_for_review`).
 - **Test suites:**
   - Web/API/MCP (`node --test tests/*.test.ts`): `clerk-auth`, `core`, `extracted-and-retry`, `hardening`, `mcp`, `search-perf`.
-  - Processor Python: `test_link_image_worker.py`, `test_stt_pipeline.py`.
-  - Blood inline tests in `cli/` and `processor/` (`blood test`).
+  - Blood inline tests in `cli/` (`blood test`).
 
 ## 5. Operational and pending follow-ups
 
-- **Apply migration `0006` to live Supabase:** verify whether [`0006_processing_jobs_active_unique.sql`](../supabase/migrations/0006_processing_jobs_active_unique.sql) has been applied to the production database and run `supabase db push` (or equivalent SQL Editor migration) if still pending.
-- **End-to-end live verification of `process_link` and `read_image`:** validate the newly wired `job_worker.py` handlers against live Supabase, external browser binaries (`blood-browser` / `agent-browser`), and configured vision backends (including fallback behavior when OpenCode free-tier limits hit).
-- **CI / processor alignment:** [`ci.yml`](../.github/workflows/ci.yml) pins Blood `v0.0.26` for the CLI while [`steal-processor.yml`](../.github/workflows/steal-processor.yml) pins Blood `v0.0.24`; `processor/` Blood `check`/`lint`/`test` currently runs in `steal-processor.yml` rather than `ci.yml`.
-- **Unwired job types:** `generate_lenses` is allowed in the `processing_jobs.job_type` check constraint (`0001_initial_schema.sql`), while lens generation currently runs inline inside `process-url` via `steal_processor.opencode.generate_lenses`; `file` references can be uploaded, but `processor/job_worker.py` currently supports only `process_link`, `read_image`, and `transcribe_media`.
+- **Configure inference service in Next.js:** set `OLLAMA_BASE_URL` (HTTPS or loopback HTTP only, no embedded credentials) and optional `OLLAMA_MODEL`, `OLLAMA_API_KEY`, `OLLAMA_SUPPORTS_STRUCTURED_OUTPUTS` (see `.env.example`). Any jobs queued while `OLLAMA_BASE_URL` was unset fail as `ollama_not_configured` (or if already pending from before this change, mark them `failed` before retrying).
+- **Apply pending migrations to live Supabase:** run `supabase db push` (or if using the SQL Editor, verify and apply all pending migrations in order — especially [`0006_processing_jobs_active_unique.sql`](../supabase/migrations/0006_processing_jobs_active_unique.sql) and [`0008_index_image_tags.sql`](../supabase/migrations/0008_index_image_tags.sql) so `processing_jobs_active_ref_type_uidx` and `image_tags` FTS are both present).
+- **Audio format support for recorded voice memos:** browser `MediaRecorder` outputs `audio/webm` / `audio/mp4`, while OpenAI-compatible audio processing currently accepts WAV/MP3.
 
 ## 6. Planned / next
 
 - **Semantic search (`pgvector`):** add derived, regenerable `search_chunks`/embeddings on top of PostgreSQL full-text search once an embedding provider decision is made.
 - **Document (`file`) extraction & reprocessing:** extract text, headings, and page references from uploaded documents while keeping original files in Storage.
-- **Background `generate_lenses` orchestration:** wire durable lens-generation jobs into `job_worker.py` as optional, regenerable enrichment.
+- **Background `generate_lenses` orchestration:** wire durable lens-generation jobs into the Next.js API processing layer as optional, regenerable enrichment.
 - **Additional capture surfaces:** browser extension, mobile share sheet / native mobile app, and dedicated voice capture flows.
 
 ## 7. Design and UI exploration workflow

@@ -10,3 +10,12 @@ export function isClerkConfigured(): boolean {
   }
   return true;
 }
+
+// Optional JWT template name for Supabase tokens. Native Clerk/Supabase
+// integration injects `role: authenticated` into session tokens; local or
+// self-hosted instances without that integration can use a JWT template that
+// adds the claim instead.
+export function getClerkSupabaseTokenTemplate(): string | undefined {
+  const template = process.env.CLERK_SUPABASE_JWT_TEMPLATE?.trim();
+  return template || undefined;
+}

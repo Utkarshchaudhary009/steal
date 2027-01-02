@@ -21,9 +21,7 @@ import { useState } from "react";
 import { resolveCollectionColor } from "@/lib/colors";
 import {
   formatBytes,
-  formatRelativeTime,
   getDomain,
-  hasVisibleExtractedContent,
   hasWhyChip,
   isRetryableItemKind,
   toggleWhyChip,
@@ -86,13 +84,9 @@ export function ItemDetailView({
   const [editingReceiptKey, setEditingReceiptKey] = useState<string | null>(
     null,
   );
-  const [markdownExpanded, setMarkdownExpanded] = useState(false);
-  const [ocrExpanded, setOcrExpanded] = useState(false);
   const [transcriptExpanded, setTranscriptExpanded] = useState(false);
 
   const hasAttachments = (item.attachments?.length ?? 0) > 0;
-  const extracted = item.extractedContent;
-  const showExtracted = hasVisibleExtractedContent(extracted);
   const standaloneTranscript =
     !item.voiceMemo && item.transcript?.text.trim() ? item.transcript : null;
   const transcriptMeta = standaloneTranscript
@@ -606,25 +600,6 @@ export function ItemDetailView({
           </section>
         )}
 
-        {detailLoading && !showExtracted && (
-          <section
-            aria-live="polite"
-            aria-label="Loading extracted content"
-            className="space-y-2.5 rounded-[20px] border border-[#e6dfd1] bg-[#fbf8f1] p-4"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11.5px] font-medium text-[#6a6359]">
-                Loading extracted content…
-              </span>
-            </div>
-            <div className="space-y-2" aria-hidden="true">
-              <div className="h-3 w-2/3 animate-pulse rounded-full bg-[#ebe3d5] motion-reduce:animate-none" />
-              <div className="h-3 w-full animate-pulse rounded-full bg-[#efe8db] motion-reduce:animate-none" />
-              <div className="h-3 w-4/5 animate-pulse rounded-full bg-[#efe8db] motion-reduce:animate-none" />
-            </div>
-          </section>
-        )}
-
         {standaloneTranscript && (
           <section className="space-y-2.5 rounded-[20px] border border-[#e6dfd1] bg-[#fbf8f1] p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -659,112 +634,6 @@ export function ItemDetailView({
               >
                 {transcriptExpanded ? "Show less" : "Show full transcript"}
               </button>
-            )}
-          </section>
-        )}
-
-        {showExtracted && extracted && (
-          <section className="space-y-3 rounded-[20px] border border-[#e6dfd1] bg-[#fbf8f1] p-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex min-w-0 flex-wrap items-center gap-2">
-                <p className="text-[12px] font-semibold text-[#181614]">
-                  Extracted content
-                </p>
-                <span className="rounded-full bg-[#efe7d8] px-2 py-0.5 text-[10px] font-medium text-[#5c5344]">
-                  Derived
-                </span>
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#6a6359]">
-                {extracted.extractor && (
-                  <span className="rounded-full border border-[#e3dbcd] bg-white px-2 py-0.5 font-mono text-[10.5px] text-[#4a443b]">
-                    {extracted.extractor}
-                  </span>
-                )}
-                {extracted.extractedAt && (
-                  <span>{formatRelativeTime(extracted.extractedAt)}</span>
-                )}
-              </div>
-            </div>
-
-            {extracted.imageDescription.trim() && (
-              <div className="space-y-1">
-                <p className="text-[11px] font-medium text-[#6a6359]">
-                  Image description
-                </p>
-                <p className="whitespace-pre-wrap break-words text-[13.5px] leading-relaxed text-[#24211d]">
-                  {extracted.imageDescription}
-                </p>
-              </div>
-            )}
-
-            {extracted.imageTags.length > 0 && (
-              <div className="space-y-1.5">
-                <p className="text-[11px] font-medium text-[#6a6359]">Tags</p>
-                <div className="flex flex-wrap gap-1.5">
-                  {[...new Set(extracted.imageTags)].map((tag) => (
-                    <span
-                      key={tag}
-                      className="rounded-full border border-[#e3dbcd] bg-white px-2.5 py-0.5 text-[11px] font-medium text-[#4a443b]"
-                    >
-                      {tag}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {extracted.ocrText.trim() && (
-              <div className="space-y-1.5">
-                <p className="text-[11px] font-medium text-[#6a6359]">
-                  OCR text
-                </p>
-                <div className="max-h-[420px] overflow-y-auto rounded-xl border border-[#e6dfd1] bg-white p-3">
-                  <pre className="whitespace-pre-wrap break-words font-mono text-[12.5px] leading-relaxed text-[#24211d]">
-                    {ocrExpanded ||
-                    extracted.ocrText.length <= EXTRACT_PREVIEW_CHARS
-                      ? extracted.ocrText
-                      : `${extracted.ocrText.slice(0, EXTRACT_PREVIEW_CHARS).trimEnd()}…`}
-                  </pre>
-                </div>
-                {extracted.ocrText.length > EXTRACT_PREVIEW_CHARS && (
-                  <button
-                    type="button"
-                    aria-expanded={ocrExpanded}
-                    onClick={() => setOcrExpanded((v) => !v)}
-                    className="inline-flex min-h-[40px] items-center rounded-full px-2.5 text-[11.5px] font-semibold text-[#4a443b] hover:bg-[#efe7d8]"
-                  >
-                    {ocrExpanded ? "Show less" : "Show full OCR text"}
-                  </button>
-                )}
-              </div>
-            )}
-
-            {extracted.markdown.trim() && (
-              <div className="space-y-1.5">
-                <p className="text-[11px] font-medium text-[#6a6359]">
-                  Page text
-                </p>
-                <div className="max-h-[420px] overflow-y-auto rounded-xl border border-[#e6dfd1] bg-white p-3">
-                  <pre className="whitespace-pre-wrap break-words font-sans text-[13.5px] leading-relaxed text-[#24211d]">
-                    {markdownExpanded ||
-                    extracted.markdown.length <= EXTRACT_PREVIEW_CHARS
-                      ? extracted.markdown
-                      : `${extracted.markdown.slice(0, EXTRACT_PREVIEW_CHARS).trimEnd()}…`}
-                  </pre>
-                </div>
-                {extracted.markdown.length > EXTRACT_PREVIEW_CHARS && (
-                  <button
-                    type="button"
-                    aria-expanded={markdownExpanded}
-                    onClick={() => setMarkdownExpanded((v) => !v)}
-                    className="inline-flex min-h-[40px] items-center rounded-full px-2.5 text-[11.5px] font-semibold text-[#4a443b] hover:bg-[#efe7d8]"
-                  >
-                    {markdownExpanded
-                      ? "Show less"
-                      : "Show full extracted text"}
-                  </button>
-                )}
-              </div>
             )}
           </section>
         )}

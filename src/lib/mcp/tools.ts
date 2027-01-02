@@ -26,6 +26,11 @@ export type McpAuthContext = {
   userId: string;
   authMethod: AuthMethod;
   scopes: string[] | null;
+  onJobQueued?: (job: {
+    referenceId: string;
+    userId: string;
+    jobId?: string;
+  }) => void;
 };
 
 export type McpToolAnnotations = {
@@ -831,6 +836,9 @@ export async function callMcpTool(
         parsed.data,
         unsorted.id,
       );
+      if (item.kind === "link" && item.status === "queued") {
+        auth.onJobQueued?.({ referenceId: item.id, userId: auth.userId });
+      }
       return {
         kind: "result",
         result: okResult({
@@ -891,6 +899,12 @@ export async function callMcpTool(
         },
       };
     }
+
+    auth.onJobQueued?.({
+      referenceId: result.item.id,
+      userId: auth.userId,
+      jobId: result.job.id,
+    });
 
     // Return minimal write confirmation so write-only API keys cannot read stored content.
     return {

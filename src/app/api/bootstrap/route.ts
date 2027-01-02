@@ -1,6 +1,9 @@
 import { auth } from "@clerk/nextjs/server";
 import { connection, NextResponse } from "next/server";
-import { isClerkConfigured } from "@/lib/clerk/env";
+import {
+  getClerkSupabaseTokenTemplate,
+  isClerkConfigured,
+} from "@/lib/clerk/env";
 import {
   getPreferences,
   listCollections,
@@ -26,7 +29,9 @@ export async function GET() {
     const session = await auth();
     userId = session.userId;
     if (userId) {
-      getToken = () => session.getToken();
+      const template = getClerkSupabaseTokenTemplate();
+      getToken = () =>
+        template ? session.getToken({ template }) : session.getToken();
       token = await getToken();
     }
   } catch {

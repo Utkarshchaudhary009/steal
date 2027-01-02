@@ -37,12 +37,10 @@ yarn-error.log*
 # vercel
 .vercel
 
-# blood build artifacts and transient tunnel output
-processor/.blood/
+# blood build artifacts
 cli/.blood/
 __pycache__/
 *.pyc
-tunnel-url.txt
 
 # typescript
 *.tsbuildinfo

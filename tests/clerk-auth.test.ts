@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { isClerkConfigured } from "../src/lib/clerk/env.ts";
+import {
+  getClerkSupabaseTokenTemplate,
+  isClerkConfigured,
+} from "../src/lib/clerk/env.ts";
 import { mapCollectionRow, mapReferenceRow } from "../src/lib/db/mappers.ts";
 import {
   createReference,
@@ -68,6 +71,24 @@ describe("Clerk env detection", () => {
     withClerkEnv({ pk: "pk_test_real", sk: "sk_test_real" }, () =>
       assert.equal(isClerkConfigured(), true),
     );
+  });
+
+  it("reads the optional Supabase JWT template name", () => {
+    const prev = process.env.CLERK_SUPABASE_JWT_TEMPLATE;
+    try {
+      delete process.env.CLERK_SUPABASE_JWT_TEMPLATE;
+      assert.equal(getClerkSupabaseTokenTemplate(), undefined);
+      process.env.CLERK_SUPABASE_JWT_TEMPLATE = "  ";
+      assert.equal(getClerkSupabaseTokenTemplate(), undefined);
+      process.env.CLERK_SUPABASE_JWT_TEMPLATE = " supabase ";
+      assert.equal(getClerkSupabaseTokenTemplate(), "supabase");
+    } finally {
+      if (prev === undefined) {
+        delete process.env.CLERK_SUPABASE_JWT_TEMPLATE;
+      } else {
+        process.env.CLERK_SUPABASE_JWT_TEMPLATE = prev;
+      }
+    }
   });
 });
 

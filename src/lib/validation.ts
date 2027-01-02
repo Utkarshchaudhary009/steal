@@ -39,21 +39,158 @@ export function isHexColor(value: unknown): value is string {
   return typeof value === "string" && HEX_COLOR_RE.test(value);
 }
 
-function isDisallowedIpv4(a: number, b: number): boolean {
-  return (
+function isPublicIpv4Octets(a: number, b: number, c: number): boolean {
+  return !(
     a === 0 ||
     a === 10 ||
     a === 127 ||
     (a === 100 && b >= 64 && b <= 127) ||
     (a === 169 && b === 254) ||
     (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 0 && c === 0) ||
+    (a === 192 && b === 0 && c === 2) ||
     (a === 192 && b === 168) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    (a === 198 && b === 51 && c === 100) ||
+    (a === 203 && b === 0 && c === 113) ||
     a >= 224
   );
 }
 
+function parseIpv4Octets(raw: string): [number, number, number, number] | null {
+  const parts = raw.split(".");
+  if (parts.length !== 4) return null;
+  const nums: number[] = [];
+  for (const part of parts) {
+    if (!/^(?:0|[1-9]\d{0,2})$/.test(part)) return null;
+    const n = Number(part);
+    if (n < 0 || n > 255) return null;
+    nums.push(n);
+  }
+  return [nums[0] ?? 0, nums[1] ?? 0, nums[2] ?? 0, nums[3] ?? 0];
+}
+
+function expandIpv6Hextets(raw: string): number[] | null {
+  if (!raw || raw.includes("%")) return null;
+  let working = raw.toLowerCase();
+
+  // Convert trailing embedded IPv4 dotted-quad into two 16-bit hextets.
+  const lastColon = working.lastIndexOf(":");
+  if (lastColon !== -1 && working.includes(".", lastColon)) {
+    const tail = working.slice(lastColon + 1);
+    const v4 = parseIpv4Octets(tail);
+    if (!v4) return null;
+    const hi = ((v4[0] << 8) | v4[1]).toString(16);
+    const lo = ((v4[2] << 8) | v4[3]).toString(16);
+    working = `${working.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const doubleParts = working.split("::");
+  if (doubleParts.length > 2) return null;
+
+  const parseGroups = (segment: string): number[] | null => {
+    if (!segment) return [];
+    const groups = segment.split(":");
+    const out: number[] = [];
+    for (const g of groups) {
+      if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+      out.push(Number.parseInt(g, 16));
+    }
+    return out;
+  };
+
+  const left = parseGroups(doubleParts[0] ?? "");
+  const right =
+    doubleParts.length === 2 ? parseGroups(doubleParts[1] ?? "") : [];
+  if (!left || !right) return null;
+
+  if (doubleParts.length === 1) {
+    return left.length === 8 ? left : null;
+  }
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+function isPublicIpv6Hextets(h: number[]): boolean {
+  const h0 = h[0] ?? 0;
+  const h1 = h[1] ?? 0;
+  const h2 = h[2] ?? 0;
+  const h3 = h[3] ?? 0;
+  const h4 = h[4] ?? 0;
+  const h5 = h[5] ?? 0;
+  const h6 = h[6] ?? 0;
+  const h7 = h[7] ?? 0;
+
+  // Unspecified (::/128), loopback (::1/128), deprecated IPv4-compatible (::/96)
+  if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) {
+    return false;
+  }
+  // IPv4-mapped (::ffff:0:0/96)
+  if (
+    h0 === 0 &&
+    h1 === 0 &&
+    h2 === 0 &&
+    h3 === 0 &&
+    h4 === 0 &&
+    h5 === 0xffff
+  ) {
+    return isPublicIpv4Octets((h6 >> 8) & 255, h6 & 255, (h7 >> 8) & 255);
+  }
+  // IPv4-translated (::ffff:0:0:0/96)
+  if (
+    h0 === 0 &&
+    h1 === 0 &&
+    h2 === 0 &&
+    h3 === 0 &&
+    h4 === 0xffff &&
+    h5 === 0
+  ) {
+    return isPublicIpv4Octets((h6 >> 8) & 255, h6 & 255, (h7 >> 8) & 255);
+  }
+  // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+  if (h0 === 0x0064 && h1 === 0xff9b) {
+    if (h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) return false;
+    if (h2 === 1) return false;
+  }
+  // Discard-only (100::/64)
+  if (h0 === 0x0100 && h1 === 0 && h2 === 0 && h3 === 0) return false;
+  // Teredo (2001::/32) and documentation (2001:db8::/32)
+  if (h0 === 0x2001 && (h1 === 0 || h1 === 0x0db8)) return false;
+  // 6to4 (2002::/16) — can embed arbitrary private/loopback IPv4
+  if (h0 === 0x2002) return false;
+  // ULA (fc00::/7), link-local (fe80::/10), deprecated site-local (fec0::/10), multicast (ff00::/8)
+  if ((h0 & 0xfe00) === 0xfc00) return false;
+  if ((h0 & 0xffc0) === 0xfe80) return false;
+  if ((h0 & 0xffc0) === 0xfec0) return false;
+  if ((h0 & 0xff00) === 0xff00) return false;
+  return true;
+}
+
+/**
+ * Returns true only for publicly routable IPv4/IPv6 literals.
+ * Canonicalizes IPv6 hextets and blocks embedded/reserved/private ranges.
+ */
+export function isPublicIpAddress(rawIp: string): boolean {
+  const ip = rawIp
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "");
+  if (!ip) return false;
+  if (ip.includes(":")) {
+    const hextets = expandIpv6Hextets(ip);
+    return hextets ? isPublicIpv6Hextets(hextets) : false;
+  }
+  const v4 = parseIpv4Octets(ip);
+  if (!v4) return false;
+  return isPublicIpv4Octets(v4[0], v4[1], v4[2]);
+}
+
 function isPrivateOrDisallowedHost(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const host = hostname
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
   if (
     host === "localhost" ||
     host === "0.0.0.0" ||
@@ -65,32 +202,8 @@ function isPrivateOrDisallowedHost(hostname: string): boolean {
   ) {
     return true;
   }
-  // IPv4 literal checks (canonical dotted quad)
-  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (ipv4) {
-    return isDisallowedIpv4(Number(ipv4[1]), Number(ipv4[2]));
-  }
-  // IPv6 literal checks: ULA (fc00::/7), link-local (fe80::/10), multicast (ff00::/8), IPv4-mapped (::ffff:...)
-  if (host.includes(":")) {
-    if (
-      host.startsWith("fc") ||
-      host.startsWith("fd") ||
-      /^fe[89ab]/i.test(host) ||
-      host.startsWith("ff")
-    ) {
-      return true;
-    }
-    const mappedHex = host.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-    if (mappedHex) {
-      const hi = Number.parseInt(mappedHex[1], 16);
-      return isDisallowedIpv4((hi >> 8) & 255, hi & 255);
-    }
-    const mappedQuad = host.match(
-      /^::ffff:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/,
-    );
-    if (mappedQuad) {
-      return isDisallowedIpv4(Number(mappedQuad[1]), Number(mappedQuad[2]));
-    }
+  if (host.includes(":") || parseIpv4Octets(host) !== null) {
+    return !isPublicIpAddress(host);
   }
   return false;
 }
